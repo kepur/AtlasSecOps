@@ -461,6 +461,57 @@ class Center(unittest.TestCase):
             self.webhook(ALERT)
             self.assertEqual(len(self.state()["events"]), 7)
 
+    def test_db_webhook_config(self):
+        # Generate DB webhook token
+        res = self.post("webhook-config", {"enabled": True, "generate_token": True})
+        self.assertEqual(res.status_code, 200, res.data)
+        tok = res.json["generated"]["token"]
+        self.assertGreaterEqual(len(tok), 32)
+        wh = self.state()["webhookConfig"]
+        self.assertEqual(wh["source"], "db")
+        self.assertTrue(wh["configured"])
+        self.assertNotIn(tok, str(wh))
+        # Old env token no longer works once DB token is configured
+        self.assertEqual(self.webhook(ALERT).status_code, 401)
+        # New DB token works
+        ok_resp = self.client.post(
+            "/webhook",
+            json={"alerts": [ALERT]},
+            headers={"Authorization": "Bearer " + tok},
+        )
+        self.assertEqual(ok_resp.status_code, 200)
+        self.assertEqual(ok_resp.data, b"done")
+        # Disabling inbound webhook returns 403
+        self.assertEqual(
+            self.post("webhook-config", {"enabled": False}).status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(
+                "/webhook",
+                json={"alerts": [ALERT]},
+                headers={"Authorization": "Bearer " + tok},
+            ).status_code,
+            403,
+        )
+        # Invalid short token rejected
+        self.assertEqual(
+            self.post("webhook-config", {"token": "short"}).status_code, 400
+        )
+        # DB legacy /set-channel config works without ENABLE_LEGACY env
+        res2 = self.post(
+            "webhook-config",
+            {"legacy_enabled": True, "legacy_token": "db-legacy-control-token"},
+        )
+        self.assertEqual(res2.status_code, 200, res2.data)
+        self.assertEqual(
+            self.client.get(
+                "/set-channel?channel_id=1",
+                headers={"Authorization": "Bearer db-legacy-control-token"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.state()["channels"], ["telegram"])
+
     def test_edge(self):
         self.publish(asset=ASSET)
         a = self.state()["assets"][0]

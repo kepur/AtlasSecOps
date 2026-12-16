@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -140,6 +141,75 @@ def validate_channel_config(payload, existing):
         }
 
     return {"telegram": tg, "whatsapp": wa}
+
+
+def webhook_config(db):
+    saved = get(db, "webhook_config") or {}
+    return {
+        "enabled": saved.get("enabled", True) is True,
+        "token": str(saved.get("token") or ""),
+        "legacy_enabled": saved.get("legacy_enabled", False) is True,
+        "legacy_token": str(saved.get("legacy_token") or ""),
+    }
+
+
+def effective_webhook_token(db):
+    cfg = webhook_config(db)
+    return cfg["token"] or os.getenv("WEBHOOK_TOKEN", "")
+
+
+def effective_legacy_token(db):
+    cfg = webhook_config(db)
+    return cfg["legacy_token"] or os.getenv("CONTROL_TOKEN", "")
+
+
+def public_webhook_config(db, admin):
+    cfg = webhook_config(db)
+    tok = cfg["token"] or os.getenv("WEBHOOK_TOKEN", "")
+    ltok = cfg["legacy_token"] or os.getenv("CONTROL_TOKEN", "")
+    if not admin:
+        return {"enabled": cfg["enabled"], "configured": bool(tok)}
+    return {
+        "enabled": cfg["enabled"],
+        "configured": bool(tok),
+        "has_token": bool(tok),
+        "token_masked": mask_secret(tok),
+        "source": "db" if cfg["token"] else ("env" if os.getenv("WEBHOOK_TOKEN") else "none"),
+        "legacy_enabled": cfg["legacy_enabled"] or os.getenv("ENABLE_LEGACY") == "1",
+        "legacy_db_enabled": cfg["legacy_enabled"],
+        "has_legacy_token": bool(ltok),
+        "legacy_token_masked": mask_secret(ltok),
+    }
+
+
+def validate_webhook_config(payload, existing):
+    if not isinstance(payload, dict):
+        raise TypeError("Webhook 配置格式无效")
+    updated = dict(existing)
+    generated = {}
+    if "enabled" in payload:
+        updated["enabled"] = payload["enabled"] is True
+    if "legacy_enabled" in payload:
+        updated["legacy_enabled"] = payload["legacy_enabled"] is True
+
+    for key, gen_key, clr_key, label in (
+        ("token", "generate_token", "clear_token", "Webhook Token"),
+        ("legacy_token", "generate_legacy_token", "clear_legacy_token", "旧接口 Control Token"),
+    ):
+        if payload.get(gen_key) is True:
+            val = secrets.token_urlsafe(32)
+            updated[key] = val
+            generated[key] = val
+        elif payload.get(clr_key) is True:
+            updated[key] = ""
+        elif key in payload:
+            raw = _clean_text(payload.get(key), 256)
+            if raw:
+                if len(raw) < 12 or re.search(r"\s", raw):
+                    raise ValueError(f"{label} 需为 12–256 位且不含空格")
+                updated[key] = raw
+
+    return updated, generated
 
 
 def channels(value):

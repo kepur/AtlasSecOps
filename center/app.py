@@ -22,11 +22,16 @@ from notifications import (
     LEGACY,
     channel_config,
     channels,
+    effective_legacy_token,
+    effective_webhook_token,
     enqueue,
     public_channel_config,
+    public_webhook_config,
     suppression_status,
     validate_channel_config,
     validate_suppression,
+    validate_webhook_config,
+    webhook_config,
     webhook_events,
 )
 from store import (
@@ -99,7 +104,16 @@ def headers(response):
 def authorize():
     path = request.path
     if path in MACHINE:
-        key = os.getenv(MACHINE[path])
+        if path == "/webhook":
+            with database() as db:
+                if not webhook_config(db)["enabled"]:
+                    abort(403)
+                key = effective_webhook_token(db)
+        elif path == "/set-channel":
+            with database() as db:
+                key = effective_legacy_token(db)
+        else:
+            key = os.getenv(MACHINE[path])
         if not key or not hmac.compare_digest(
             request.headers.get("Authorization", "").encode(),
             ("Bearer " + key).encode(),
@@ -287,10 +301,11 @@ def webhook():
 @app.get("/set-channel")
 def legacy():
     code = request.args.get("channel_id", "")
-    if (
-        os.getenv("ENABLE_LEGACY") != "1"
-        or not ipaddress.ip_address(request.remote_addr).is_private
-    ):
+    with database() as db:
+        legacy_on = (
+            webhook_config(db)["legacy_enabled"] or os.getenv("ENABLE_LEGACY") == "1"
+        )
+    if not legacy_on or not ipaddress.ip_address(request.remote_addr).is_private:
         abort(403)
     if code not in LEGACY:
         abort(400)
@@ -494,6 +509,7 @@ def state():
             checks=sources.active_local(sources.settings(db)),
             channels=get(db, "channels", ["whatsapp"]),
             channelConfig=public_channel_config(db, g.role == "admin"),
+            webhookConfig=public_webhook_config(db, g.role == "admin"),
             suppression=suppression_status(db),
             routes=rows(db, "SELECT * FROM routes ORDER BY id DESC"),
             events=rows(db, "SELECT * FROM events ORDER BY id DESC LIMIT 200"),
@@ -621,6 +637,31 @@ def update_channel_config():
             "更新渠道接口配置 " + (",".join(changed) or "all"),
         )
         return jsonify(ok=True, channelConfig=public_channel_config(db, True))
+
+
+@app.post("/api/webhook-config")
+def update_webhook_config():
+    if g.role != "admin":
+        abort(403)
+    b = body()
+    with database(True) as db:
+        existing = webhook_config(db)
+        try:
+            updated, generated = validate_webhook_config(b, existing)
+        except (ValueError, TypeError) as exc:
+            return jsonify(error=str(exc)), 400
+        put(db, "webhook_config", updated)
+        audit(
+            db,
+            g.actor,
+            f"更新入站 Webhook 配置 · {'启用' if updated['enabled'] else '停用'}"
+            + (" · 轮换令牌" if generated else ""),
+        )
+        return jsonify(
+            ok=True,
+            webhookConfig=public_webhook_config(db, True),
+            generated=generated,
+        )
 
 
 @app.post("/api/suppression")

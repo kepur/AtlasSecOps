@@ -712,6 +712,50 @@ function render() {
         (admin ? btn("配置 WhatsApp", "cfgWhatsapp") : "") +
         "</div></div></div></div>",
     );
+    const wh = s.webhookConfig || {};
+    const endpoint = location.origin + "/webhook";
+    const srcLabel =
+      wh.source === "db"
+        ? "数据库"
+        : wh.source === "env"
+          ? "环境变量"
+          : "未设置";
+    html += panel(
+      "入站 Webhook 接入（Alertmanager）",
+      '<div class="pad"><p>用于接收 Alertmanager 分组告警 JSON（<code>POST ' +
+        esc(endpoint) +
+        "</code>），鉴权令牌可直接保存在数据库中，无需配置 <code>WEBHOOK_TOKEN</code> 环境变量。</p>" +
+        '<div class="actions">' +
+        badge(wh.enabled ? "入站已启用" : "入站已停用", wh.enabled ? "green" : "amber") +
+        badge(
+          wh.has_token ? "Token 已配置（" + srcLabel + "）" : "未配置 Token",
+          wh.has_token ? "green" : "amber",
+        ) +
+        (wh.legacy_enabled ? badge("兼容 /set-channel", "blue") : "") +
+        "</div>" +
+        (admin
+          ? "<p>当前 Bearer Token：<code>" +
+            esc(wh.has_token ? wh.token_masked : "未设置") +
+            "</code>" +
+            (wh.legacy_enabled
+              ? "　·　旧接口 Control Token：<code>" +
+                esc(wh.has_legacy_token ? wh.legacy_token_masked : "未设置") +
+                "</code>"
+              : "") +
+            "</p><pre>" +
+            esc(
+              "receivers:\n  - name: atlas-secops\n    webhook_configs:\n      - url: '" +
+                endpoint +
+                "'\n        send_resolved: true\n        http_config:\n          authorization:\n            type: Bearer\n            credentials: '<YOUR_WEBHOOK_TOKEN>'",
+            ) +
+            "</pre>"
+          : "") +
+        "</div>",
+      admin
+        ? btn("配置入站 Webhook", "cfgWebhook") +
+            btn("一键生成 / 轮换 Token", "rotateWebhook")
+        : "",
+    );
     html += panel(
       "默认渠道",
       '<div class="pad"><p>按匹配条件数量优先，其次优先项目、分类与最新规则。未匹配时使用默认渠道。取消全部默认渠道将全局停发。</p>' +
@@ -920,6 +964,70 @@ function editRoute(r = {}) {
       '"></label><p class="full">相同匹配条件会更新原有路由。静默期间只记录事件。</p></div>',
     "保存路由",
     (v) => save("route", { ...v, channels: selected(v) }),
+  );
+}
+function configWebhook() {
+  const wh = state.webhookConfig || { enabled: true };
+  modal(
+    "配置入站 Webhook",
+    '<div class="grid"><label class="full check"><input type="checkbox" name="enabled" ' +
+      (wh.enabled !== false ? "checked" : "") +
+      '>启用 POST /webhook 入站告警接收</label><label class="full">入站 Webhook Bearer Token<input type="password" name="token" maxlength="256" autocomplete="new-password" placeholder="' +
+      esc(
+        wh.has_token
+          ? "已配置（" + wh.token_masked + "），留空保持不变"
+          : "输入 12–256 位令牌，或使用外部一键生成",
+      ) +
+      '"></label>' +
+      (wh.source === "db"
+        ? '<label class="full check"><input type="checkbox" name="clear_token">清除数据库中的 Webhook Token</label>'
+        : "") +
+      '<label class="full check"><input type="checkbox" name="legacy_enabled" ' +
+      (wh.legacy_db_enabled ? "checked" : "") +
+      '>兼容旧 GET /set-channel 接口（仅允许私网直连）</label><label class="full">旧接口 Control Token（可选）<input type="password" name="legacy_token" maxlength="256" autocomplete="new-password" placeholder="' +
+      esc(
+        wh.has_legacy_token
+          ? "已配置（" + wh.legacy_token_masked + "），留空保持不变"
+          : "仅启用旧接口时需要，12–256 位",
+      ) +
+      '"></label>' +
+      (wh.has_legacy_token
+        ? '<label class="full check"><input type="checkbox" name="clear_legacy_token">清除数据库中的 Control Token</label>'
+        : "") +
+      '<p class="full">令牌保存在本地数据库中，优先级高于环境变量。保存后立即对 POST /webhook 生效。</p></div>',
+    "保存配置",
+    (v) =>
+      save("webhook-config", {
+        enabled: !!v.enabled,
+        token: v.token,
+        clear_token: !!v.clear_token,
+        legacy_enabled: !!v.legacy_enabled,
+        legacy_token: v.legacy_token,
+        clear_legacy_token: !!v.clear_legacy_token,
+      }),
+  );
+}
+async function rotateWebhook() {
+  const res = await api("webhook-config", {
+    enabled: true,
+    generate_token: true,
+  });
+  await reload();
+  const tok = res.generated?.token || "";
+  const endpoint = location.origin + "/webhook";
+  modal(
+    "已生成新的 Webhook Token",
+    '<p>请立即复制保存，关闭后页面不再显示明文（后续仅展示脱敏掩码）：</p><pre>' +
+      esc(tok) +
+      "</pre><p>Alertmanager 配置示例：</p><pre>" +
+      esc(
+        "webhook_configs:\n  - url: '" +
+          endpoint +
+          "'\n    send_resolved: true\n    http_config:\n      authorization:\n        type: Bearer\n        credentials: '" +
+          tok +
+          "'",
+      ) +
+      "</pre>",
   );
 }
 function configSuppression() {
@@ -1233,6 +1341,8 @@ document.addEventListener("click", async (e) => {
       );
     if (action === "cfgTelegram") configTelegram();
     if (action === "cfgWhatsapp") configWhatsapp();
+    if (action === "cfgWebhook") configWebhook();
+    if (action === "rotateWebhook") await rotateWebhook();
     if (action === "cfgSuppression") configSuppression();
     if (action === "plan") await save("plan", { event_id: +id });
     if (["approve", "reject"].includes(action))
