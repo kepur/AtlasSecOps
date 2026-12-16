@@ -12,12 +12,14 @@ from flask import Flask, abort, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import access_audit
+import baseline_audit
 import endpoint_trials
 import intel_feeds
 import intelligence
 import ip_audit
 import journal
 import layers
+import nginx_audit
 import projects
 import reports
 import sources
@@ -150,12 +152,15 @@ def authorize():
                     "/api/publish",
                     "/api/refresh",
                     "/api/probe-now",
+                    "/api/baseline-scan",
+                    "/api/nginx-audit",
                     "/api/domains",
                     "/api/projects",
                 },
                 "security_analyst": {
                     "/api/plan",
                     "/api/ip-review",
+                    "/api/nginx-audit",
                     "/api/intel",
                     "/api/assessment",
                     "/api/access/import",
@@ -401,6 +406,24 @@ def security():
             routes=profiles,
             routeError=error,
             trials=endpoint_trials.history(db, start, end, project, key),
+            baselineScans=baseline_audit.history(db, project, key),
+            nginxAudits=nginx_audit.history(db),
+            nginxSample=nginx_audit.SAMPLE_CONF,
+        )
+
+
+@app.post("/api/baseline-scan")
+def run_baseline_scan():
+    with database(True) as db:
+        return jsonify(baseline_audit.enqueue_scan(db, g.actor, body().get("id", "")))
+
+
+@app.post("/api/nginx-audit")
+def run_nginx_audit():
+    b = body()
+    with database(True) as db:
+        return jsonify(
+            nginx_audit.save_audit(db, g.actor, b.get("text", ""), b.get("label", "nginx.conf"))
         )
 
 

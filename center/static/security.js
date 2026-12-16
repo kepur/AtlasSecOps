@@ -272,6 +272,56 @@ function secReport(d) {
     (d.trials.length ? panel("接口测试", trialTable(d.trials)) : "")
   );
 }
+const levelBadge = (lvl) =>
+  badge(
+    { pass: "通过", warn: "警告", fail: "风险" }[lvl] || lvl,
+    { pass: "green", warn: "amber", fail: "red" }[lvl] || "blue",
+  );
+function baselinePanel(d, a) {
+  const scans = d.baselineScans || [];
+  const body = scans.length
+    ? table(
+        ["时间", "目标", "状态", "摘要", "通过 / 警告 / 风险", "操作"],
+        scans.map((r, idx) => [
+          tm(r.ts),
+          esc(r.target),
+          badge(
+            { queued: "排队中", running: "核查中", done: "完成", error: "失败" }[r.state] || r.state,
+            r.state === "done" ? (r.fail ? "red" : "green") : r.state === "error" ? "amber" : "blue",
+          ),
+          esc(r.summary),
+          `${r.passed} / ${r.warn} / ${r.fail}`,
+          r.findings?.length ? link("查看明细", "secBaselineDetail", idx) : "—",
+        ]),
+      )
+    : '<p class="muted">尚未运行基线核查。点击右上角「基线与暴露面核查」可逐项验证 /.git、/.env、/actuator、/swagger、.sql、TRACE 方法及安全响应头。</p>';
+  return panel(
+    "敏感路径 / 危险方法 / 安全头基线核查",
+    body,
+    canEdit() && a ? btn("立即核查", "secBaselineRun", a.id, "primary") : "",
+  );
+}
+function nginxAuditPanel(d) {
+  const list = d.nginxAudits || [];
+  const body = list.length
+    ? table(
+        ["时间", "配置名", "评分", "风险 / 警告 / 通过", "操作者", "操作"],
+        list.map((r, idx) => [
+          tm(r.ts),
+          esc(r.label),
+          badge(r.score + " 分", r.fail ? "red" : r.warn ? "amber" : "green"),
+          `${r.fail} / ${r.warn} / ${r.passed}`,
+          esc(r.actor),
+          link("查看报告", "secNginxDetail", idx),
+        ]),
+      )
+    : '<p class="muted">可粘贴 nginx.conf 或 ip.map，离线检查 CF-Connecting-IP / EO-Client-IP / XFF 伪造风险、私有网段覆盖度、敏感路径与 TRACE 拦截规则。</p>';
+  return panel(
+    "Nginx / ip.map 静态安全审计",
+    body,
+    intelEdit() ? btn("粘贴配置审计", "secNginxAudit", "", "primary") : "",
+  );
+}
 function layerView(d, a) {
   if (!a)
     return empty(
@@ -293,6 +343,7 @@ function layerView(d, a) {
     '</div><div class="actions">' +
     link("防伪造 IP", "page", 10) +
     link("接口测试", "page", 11) +
+    (canEdit() ? btn("基线与暴露面核查", "secBaselineRun", a.id) : "") +
     (canEdit() ? btn("开始扫描", "secStart", a.id, "primary") : "") +
     "</div></div>" +
     '<div class="cards">' +
@@ -357,6 +408,7 @@ function layerView(d, a) {
       )
       .join("") +
     "</div>" +
+    baselinePanel(d, a) +
     panel("当前资产评估", riskList(d.risks), link("接入报告", "findings"))
   );
 }
@@ -368,6 +420,7 @@ function ipView(d) {
     (d.edge ? "已配置采集令牌" : "未配置采集令牌") +
     '</span><div class="actions">' +
     (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
+    (intelEdit() ? btn("Nginx / ip.map 审计", "secNginxAudit") : "") +
     btn("规则自测", "secTest", "", "primary") +
     "</div></div>" +
     '<div class="cards">' +
@@ -401,7 +454,8 @@ function ipView(d) {
       link("请求链路", "accessAll") +
         link("日志接入", "edge") +
         (intelEdit() ? btn("导入日志", "secImport") : ""),
-    )
+    ) +
+    nginxAuditPanel(d)
   );
 }
 function trialView(d) {
@@ -484,10 +538,13 @@ async function securityPage() {
         : "");
     if (
       (view === 9 &&
-        secWait?.id === a?.id &&
-        secWait &&
-        !(a.ts > secWait.previous) &&
-        Date.now() - secWait.start < 35000) ||
+        ((secWait?.id === a?.id &&
+          secWait &&
+          !(a.ts > secWait.previous) &&
+          Date.now() - secWait.start < 35000) ||
+          (d.baselineScans || []).some((s) =>
+            ["queued", "running"].includes(s.state),
+          ))) ||
       (view === 11 &&
         d.trials.some((t) => ["queued", "running"].includes(t.state)))
     ) {
@@ -691,4 +748,86 @@ async function securityAction(action, id) {
     await api("trials", { cancel: +id });
     securityPage();
   }
+  if (action === "secBaselineRun") {
+    const a = state.assets.find((r) => r.id === id && r.managed);
+    if (!a) throw Error("请先选择已登记的项目域名");
+    if (!a.approved) throw Error("该域名尚未获管理员授权，请先在「项目与域名」中勾选授权");
+    await api("baseline-scan", { id });
+    toast("已提交敏感路径、危险方法与安全头基线核查，正在执行…");
+    securityPage();
+    return;
+  }
+  if (action === "secBaselineDetail") {
+    const scan = (secData.baselineScans || [])[+id];
+    if (!scan) return;
+    return modal(
+      "基线与暴露面核查明细 · " + scan.target,
+      "<p>" +
+        tm(scan.ts) +
+        " · " +
+        esc(scan.summary) +
+        "</p>" +
+        table(
+          ["分类", "检查项", "结果", "实际响应", "结论与建议"],
+          (scan.findings || []).map((f) => [
+            esc(f.category),
+            esc(f.item),
+            levelBadge(f.level),
+            esc(f.actual),
+            esc(f.detail),
+          ]),
+        ),
+    );
+  }
+  if (action === "secNginxAudit") {
+    modal(
+      "Nginx / ip.map 配置静态安全审计",
+      '<div class="grid"><label class="full">配置名称<input name="label" maxlength="80" value="nginx.conf"></label><label class="full">粘贴 nginx.conf / ip.map 内容<textarea name="text" required placeholder="粘贴 server {}、location、if ($uri ...) 或 map $http_cf_connecting_ip ... 配置"></textarea></label><p class="full">离线静态审计：检查 IP 伪造风险（CF-Connecting-IP / EO-Client-IP / XFF 是否绑定 set_real_ip_from）、内网段覆盖度、敏感路径拦截、TRACE 禁用及 TLS/安全头配置。</p></div>',
+      "开始静态审计",
+      async (v) => {
+        const res = await api("nginx-audit", { label: v.label, text: v.text });
+        dlg.close();
+        await securityPage();
+        showNginxReport(res);
+      },
+    );
+    const fillBtn = document.createElement("button");
+    fillBtn.type = "button";
+    fillBtn.className = "link";
+    fillBtn.textContent = "填入示例配置";
+    fillBtn.onclick = () => {
+      $("#modal").elements.text.value = secData.nginxSample || "";
+    };
+    $("#modal footer").prepend(fillBtn);
+    return;
+  }
+  if (action === "secNginxDetail") {
+    const item = (secData.nginxAudits || [])[+id];
+    if (item) showNginxReport(item);
+    return;
+  }
+}
+function showNginxReport(r) {
+  modal(
+    "Nginx 静态审计报告 · " + r.label + " (" + r.score + " 分)",
+    "<p>" +
+      tm(r.ts) +
+      " · 风险 " +
+      r.fail +
+      " · 警告 " +
+      r.warn +
+      " · 通过 " +
+      r.passed +
+      "</p>" +
+      table(
+        ["类别", "审计项", "级别", "说明", "加固建议"],
+        (r.findings || []).map((f) => [
+          esc(f.category),
+          esc(f.item),
+          levelBadge(f.level),
+          esc(f.detail),
+          esc(f.fix || "—"),
+        ]),
+      ),
+  );
 }

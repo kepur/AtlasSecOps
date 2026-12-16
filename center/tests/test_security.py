@@ -8,9 +8,11 @@ from unittest.mock import Mock, patch
 from test_center import HEAD, app, database, now, store
 from test_intel import CVE, NVD
 
+import baseline_audit
 import endpoint_trials as trials
 import intel_feeds as feeds
 import journal
+import nginx_audit
 
 
 class SecurityTests(unittest.TestCase):
@@ -331,3 +333,77 @@ class SecurityTests(unittest.TestCase):
         with database(True) as db:
             self.assertIsNone(trials.claim(db))
         self.assertFalse(self.get("requests")["items"])
+
+    def test_baseline_scan_and_alert(self):
+        # Unapproved domain rejected
+        d_unapproved = self.post(
+            "domains",
+            {
+                "revision": 3,
+                "project": "丙",
+                "create": True,
+                "authorize": False,
+                "domains": "unapproved.example.org",
+            },
+        )
+        self.assertEqual(self.post("baseline-scan", {"id": d_unapproved.json["ids"][0]}).status_code, 400)
+        # Approved domain queued
+        res = self.post("baseline-scan", {"id": self.key})
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.json["state"], "queued")
+
+        def fake_req(_addr, _host, _netloc, _scheme, _port, method, path):
+            if method == "TRACE":
+                return 200, {}, "", ""
+            if method == "OPTIONS":
+                return 200, {"allow": "GET, HEAD, TRACE"}, "", ""
+            if path == "/":
+                return 200, {"server": "nginx/1.24.0"}, "<html>ok</html>", "TLSv1.2"
+            if path == "/.env":
+                return 200, {"content-type": "text/plain"}, "DB_PASS=secret\n", ""
+            if path == "/.git/HEAD":
+                return 403, {"content-type": "text/html"}, "forbidden", ""
+            return 404, {"content-type": "text/plain"}, "not found", ""
+
+        with (
+            patch.object(baseline_audit, "_resolve_public", return_value=(2, 1, 6, "", ("93.184.216.34", 443))),
+            patch.object(baseline_audit, "_single_request", side_effect=fake_req),
+        ):
+            with database(True) as db:
+                scan = baseline_audit.claim(db)
+            self.assertIsNotNone(scan)
+            report = baseline_audit.run_probe(scan["target"])
+            with database(True) as db:
+                baseline_audit.finish(db, scan, report)
+
+        scans = self.get(f"security?asset={self.key}")["baselineScans"]
+        self.assertEqual(len(scans), 1)
+        self.assertEqual(scans[0]["state"], "done")
+        self.assertGreaterEqual(scans[0]["fail"], 2)  # TRACE 200 + /.env 200
+        events = self.c.get("/api/state").json["events"]
+        self.assertTrue(any(e["category"] == "暴露面基线" and e["status"] == "firing" for e in events))
+
+    def test_nginx_and_ipmap_audit(self):
+        # Empty rejected
+        self.assertEqual(self.post("nginx-audit", {"text": "  "}).status_code, 400)
+        # Unprotected CF-Connecting-IP / EO-Client-IP ip.map flagged as fail
+        ip_map = """
+map $http_cf_connecting_ip $real_ip {
+    default "";
+    "" $http_eo_client_ip;
+    ~.+ $http_cf_connecting_ip;
+}
+map $http_x_forwarded_for $reject_fake_private_xff {
+    default 0;
+    "~^\\s*(?:127(?:\\.\\d{1,3}){3}|192\\.168(?:\\.\\d{1,3}){2}|172\\.(?:1[6-9]|2[0-9]|3[0-1])(?:\\.\\d{1,3}){2}|0\\.0\\.0\\.0)(?:\\s*,|$)" 1;
+}
+"""
+        r1 = self.post("nginx-audit", {"label": "ip.map", "text": ip_map})
+        self.assertEqual(r1.status_code, 200, r1.data)
+        self.assertGreaterEqual(r1.json["fail"], 1)
+        self.assertTrue(any(f["category"] == "IP 伪造风险" and f["level"] == "fail" for f in r1.json["findings"]))
+        # Hardened sample passes with zero fail
+        r2 = self.post("nginx-audit", {"label": "nginx.conf", "text": nginx_audit.SAMPLE_CONF})
+        self.assertEqual(r2.status_code, 200, r2.data)
+        self.assertEqual(r2.json["fail"], 0)
+        self.assertEqual(len(self.get()["nginxAudits"]), 2)

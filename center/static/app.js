@@ -538,7 +538,9 @@ function render() {
     (page <= 1
       ? adds()
       : page === 2 && canEdit()
-        ? btn("指定域名立即探测", "probePicker", "", "primary")
+        ? btn("Nginx 配置审计", "page", 10) +
+          btn("基线与暴露面核查", "page", 9) +
+          btn("指定域名立即探测", "probePicker", "", "primary")
         : page === 4 && admin
           ? btn(icon(7) + " 新增路由", "route", "", "primary")
           : "") +
