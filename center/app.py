@@ -37,6 +37,7 @@ from notifications import (
 from store import (
     asset_id,
     audit,
+    authorized,
     clean,
     config,
     database,
@@ -145,6 +146,7 @@ def authorize():
                     "/api/preview",
                     "/api/publish",
                     "/api/refresh",
+                    "/api/probe-now",
                     "/api/domains",
                     "/api/projects",
                 },
@@ -607,6 +609,57 @@ def refresh():
         put(db, "last_refresh", now())
         put(db, "refresh", True)
     return jsonify(ok=True)
+
+
+@app.post("/api/probe-now")
+def probe_now():
+    b = body()
+    ids = b.get("ids")
+    if ids is None and isinstance(b.get("id"), str):
+        ids = [b["id"]]
+    if (
+        not isinstance(ids, list)
+        or not 1 <= len(ids) <= 50
+        or not all(isinstance(x, str) and x.startswith("a-") for x in ids)
+    ):
+        return jsonify(error="请选择需要立即探测的已授权域名或资产"), 400
+    with database(True) as db:
+        if now() - get(db, "last_probe_now", 0) < 5:
+            abort(429)
+        opts = sources.settings(db)
+        _, assets = config(db)
+        grants = {r[0] for r in db.execute("SELECT asset_id FROM site_grants")}
+        allow_list = None
+        accepted = []
+        for key in dict.fromkeys(ids):
+            a = assets.get(key)
+            if not a or not a.get("enabled"):
+                return jsonify(error="目标不存在或已停用"), 404
+            if a.get("managed"):
+                if key not in grants:
+                    return jsonify(error="该域名尚未获管理员授权，请先在「项目与域名」中勾选授权"), 403
+                if not projects.web_enabled():
+                    return jsonify(error="当前部署未开启站点检查（ATLAS_SITE_CHECKS=1）"), 409
+                if not sources.site_active(opts):
+                    return jsonify(error="当前数据源模式已暂停本地检查，请在「数据源与采集」中启用"), 409
+            else:
+                if allow_list is None:
+                    try:
+                        allow_list = authorized()
+                    except OSError:
+                        allow_list = set()
+                if a.get("kind") not in ("http", "tcp", "dns") or (
+                    a["kind"] + " " + a["target"] not in allow_list
+                ):
+                    return jsonify(error="目标未列入独立授权清单"), 403
+                if not sources.active_local(opts):
+                    return jsonify(error="当前未开启独立高级检查（ATLAS_CHECKS=1）"), 409
+            accepted.append(key)
+        queued = list(dict.fromkeys([*get(db, "probe_now", []), *accepted]))
+        put(db, "probe_now", queued)
+        put(db, "last_probe_now", now())
+        audit(db, g.actor, f"触发立即探测检查 {len(accepted)} 项")
+    return jsonify(ok=True, count=len(accepted))
 
 
 @app.post("/api/channels")

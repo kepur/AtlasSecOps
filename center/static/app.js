@@ -338,6 +338,11 @@ const cert = (r) =>
       )
     : "—";
 const canEdit = () => ["admin", "operator"].includes(me.role);
+const canProbe = (r) =>
+  r.id?.startsWith("a-") &&
+  r.enabled !== false &&
+  ((r.managed && r.approved && state.siteChecks) ||
+    (!r.managed && r.kind !== "observe" && state.checks));
 const adds = () =>
   canEdit()
     ? btn("导入配置", "import") +
@@ -370,6 +375,7 @@ function assetRows(rows) {
         "证书剩余",
         "TLS",
         "基线观察 / 检查结果",
+        ...(canEdit() ? ["操作"] : []),
       ],
       rows.map((r) => [
         ...main(r),
@@ -378,6 +384,9 @@ function assetRows(rows) {
         esc(
           r.error || r.notes?.join("、") || (r.notes ? "本次无提示" : "未检查"),
         ),
+        ...(canEdit()
+          ? [canProbe(r) ? link("立即探测", "probeOne", r.id) : "—"]
+          : []),
       ]),
     );
   return table(
@@ -519,9 +528,11 @@ function render() {
     '</p></div><div class="actions">' +
     (page <= 1
       ? adds()
-      : page === 4 && admin
-        ? btn(icon(7) + " 新增路由", "route", "", "primary")
-        : "") +
+      : page === 2 && canEdit()
+        ? btn("指定域名立即探测", "probePicker", "", "primary")
+        : page === 4 && admin
+          ? btn(icon(7) + " 新增路由", "route", "", "primary")
+          : "") +
     "</div>";
   if (page === 1) {
     projectPage();
@@ -966,6 +977,56 @@ function editRoute(r = {}) {
     (v) => save("route", { ...v, channels: selected(v) }),
   );
 }
+async function runProbe(ids) {
+  await api("probe-now", { ids });
+  toast("已提交立即探测请求，正在采集证书与安全基线…");
+  setTimeout(() => {
+    if (me && !dlg.open) reload().catch(() => {});
+  }, 4000);
+}
+function probePicker() {
+  const ready = state.assets.filter(canProbe);
+  if (!ready.length) {
+    modal(
+      "指定域名立即探测",
+      "<p>当前没有可立即探测的已授权域名。</p><p>请先在「项目与域名」中添加域名并由管理员勾选「允许定期检查」，同时确认部署已开启 <code>ATLAS_SITE_CHECKS=1</code>。</p>",
+      "前往添加域名",
+      () => {
+        dlg.close();
+        domainModal(false);
+      },
+    );
+    return;
+  }
+  modal(
+    "指定域名立即探测",
+    '<div class="grid"><label class="full">选择已授权域名<select name="id" required>' +
+      ready
+        .map(
+          (r) =>
+            '<option value="' +
+            esc(r.id) +
+            '">' +
+            esc(
+              (r.project ? "[" + r.project + "] " : "") +
+                r.target +
+                (r.name ? " · " + r.name : ""),
+            ) +
+            "</option>",
+        )
+        .join("") +
+      '</select></label><p class="full">执行非侵入式安全探测：检查 DNS、HTTP/HTTPS 连通性、TLS 证书有效期、HTTPS/HSTS/CSP 安全响应头基线，不进行主动漏洞利用。CVE 漏洞请前往「漏洞情报库」比对或接入可信扫描报告。</p></div>',
+    "立即开始探测",
+    async (v) => {
+      await api("probe-now", { id: v.id });
+      dlg.close();
+      toast("已提交立即探测请求，约 4 秒后自动刷新结果");
+      setTimeout(() => {
+        if (me && !dlg.open) reload().catch(() => {});
+      }, 4000);
+    },
+  );
+}
 function configWebhook() {
   const wh = state.webhookConfig || { enabled: true };
   modal(
@@ -1344,6 +1405,8 @@ document.addEventListener("click", async (e) => {
     if (action === "cfgWebhook") configWebhook();
     if (action === "rotateWebhook") await rotateWebhook();
     if (action === "cfgSuppression") configSuppression();
+    if (action === "probePicker") probePicker();
+    if (action === "probeOne") await runProbe([id]);
     if (action === "plan") await save("plan", { event_id: +id });
     if (["approve", "reject"].includes(action))
       await save("review", {

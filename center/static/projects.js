@@ -240,7 +240,10 @@ function showDomains() {
           cert(r),
           tm(r.ts),
           ...(write
-            ? [link(r.id.startsWith("p-") ? "分组" : "编辑", "edit", r.id)]
+            ? [
+                (canProbe(r) ? link("立即探测", "probeOne", r.id) + "　" : "") +
+                  link(r.id.startsWith("p-") ? "分组" : "编辑", "edit", r.id),
+              ]
             : []),
         ]),
       )

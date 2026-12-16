@@ -150,6 +150,12 @@ def run():
                 if get(db, "refresh", False):
                     put(db, "refresh", False)
                     next_prom = 0
+                probe_req = get(db, "probe_now", [])
+                if probe_req:
+                    put(db, "probe_now", [])
+                    for key in probe_req:
+                        if key in due:
+                            due[key] = ts
             refresh = ts + 3
         if opts["mode"] != "standalone":
             if opts["url"] and ts >= next_prom and (not prom or prom.done()):

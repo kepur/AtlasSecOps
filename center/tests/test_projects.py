@@ -238,3 +238,33 @@ class ProjectTests(unittest.TestCase):
         store.init()
         store.init()
         self.assertEqual(len(self.c.get("/api/report").json["assets"]), 1)
+
+    def test_probe_now(self):
+        self.add(authorize=False)
+        asset = self.state()["assets"][0]
+        aid = asset["id"]
+        # Unapproved domain rejected
+        self.assertEqual(self.post("probe-now", id=aid).status_code, 403)
+        # Approve domain
+        self.assertEqual(
+            self.post(
+                "domains",
+                project=asset["project"],
+                revision=self.state()["revision"],
+                ids=[aid],
+                authorize=True,
+            ).status_code,
+            200,
+        )
+        # Without ATLAS_SITE_CHECKS=1 -> 409
+        with patch.dict(os.environ, {"ATLAS_SITE_CHECKS": "0"}):
+            self.assertEqual(self.post("probe-now", id=aid).status_code, 409)
+        # With ATLAS_SITE_CHECKS=1 -> 200 and queued in DB
+        with patch.dict(os.environ, {"ATLAS_SITE_CHECKS": "1"}):
+            res = self.post("probe-now", id=aid)
+            self.assertEqual(res.status_code, 200, res.data)
+            self.assertEqual(res.json["count"], 1)
+            with database() as db:
+                self.assertEqual(store.get(db, "probe_now"), [aid])
+            # Immediate retry rate-limited
+            self.assertEqual(self.post("probe-now", id=aid).status_code, 429)
