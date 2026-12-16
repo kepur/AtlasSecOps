@@ -39,6 +39,9 @@ const paths = [
   "M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v10H3zM3 10h18",
   "M3 3v18h18M7 16v-5m5 5V5m5 11V8",
   "M3 5h18v5H3zM3 14h18v5H3zM6 7.5h2M6 16.5h2",
+  "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
+  "M12 2 3 6v6q0 6 9 10 9-4 9-10V6zM12 8v4m0 4h.01",
+  "M7 7l-5 5 5 5M17 7l5 5-5 5M14 4l-4 16",
 ];
 const icon = (i, n = 18) =>
   '<svg width="' +
@@ -89,6 +92,9 @@ const pages = [
   "数据源与采集",
   "数据报表",
   "漏洞情报库",
+  "分层扫描",
+  "防伪造 IP",
+  "接口测试",
 ];
 const desc = [
   "查看探测状态与服务性能",
@@ -100,6 +106,9 @@ const desc = [
   "配置采集模式、只读联动与目标发现",
   "按项目与时间查看业务流量、可用性和风险分布",
   "跟踪公开漏洞、厂商零日预警和项目处置进度",
+  "检查授权域名的首页，按层核对资产评估与请求记录",
+  "核对可信代理、转发链与应用记录的客户端地址",
+  "对已授权的隔离测试接口进行低频采样，查看响应与耗时",
 ];
 let state,
   me,
@@ -502,10 +511,10 @@ function render() {
   const s = state,
     admin = me.role === "admin",
     running = Date.now() / 1000 - s.worker < 15;
-  $("nav").innerHTML = [0, 1, 2, 8, 7, 3, 4, 6, 5]
+  $("nav").innerHTML = [0, 1, 9, 10, 11, 2, 8, 7, 3, 4, 6, 5]
     .map((i) =>
       btn(
-        icon([0, 8, 2, 3, 4, 5, 10, 9, 5][i]) + pages[i],
+        icon([0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13][i]) + pages[i],
         "page",
         i,
         i === page ? "active" : "",
@@ -538,6 +547,7 @@ function render() {
     projectPage();
     return;
   }
+  if (page >= 9) { securityPage(); return; }
   if(page===8){intelPage();return}
   if (page === 7) {
     $("#content").innerHTML = reportShell();
@@ -1300,8 +1310,9 @@ document.addEventListener("click", async (e) => {
     if (action === "findings")
       modal(
         "接入已有安全报告",
-        "<p>由授权的资产清单或审计系统向 POST /ingest/findings 提交 records 数组，使用独立 FINDINGS_TOKEN。记录需包含已登记的 asset_id、cve、component、severity 和 status。支持疑似、确认、修复三种状态。这里展示最近收到的报告，不代表全部资产都已扫描。</p>",
+        "<p>由授权的资产清单或审计系统向 POST /ingest/findings 提交 records 数组，使用独立 FINDINGS_TOKEN。记录需包含已登记的 asset_id、cve、component、severity 和 status。支持疑似、确认、修复三种状态。可附加已脱敏的 request 摘要，关联审计编号、方法、URI 与响应码。也可在公告详情中「关联资产」并填写请求证据。</p>",
       );
+    if (/^sec[A-Z]/.test(action)) await securityAction(action, id);
     if (action === "accessImport") importAccess();
     if (action === "accessHelp") accessHelp();
     if (action === "accessAll") {

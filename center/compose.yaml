@@ -18,6 +18,7 @@ x-common: &common
         create_host_path: false
   environment: &settings
     ATLAS_CHECKS: "${ATLAS_CHECKS:-0}"
+    ATLAS_TEST_ROUTES: /etc/atlas-local/test-routes.json
     ATLAS_ALLOW_FILE: /etc/atlas-local/allow.txt
     ATLAS_LIVE: "0"
     PROM_ORIGINAL_ROOT: "${PROM_ORIGINAL_ROOT:-/usr/local/prometheus}"

@@ -46,5 +46,20 @@ CREATE TABLE IF NOT EXISTS access_traces(
  PRIMARY KEY(asset_id,project,origin,rid)
 );
 CREATE INDEX IF NOT EXISTS trace_time ON access_traces(ts,project);
-PRAGMA user_version=4;
+CREATE TABLE IF NOT EXISTS intel_tags(ref TEXT REFERENCES intel(ref) ON DELETE CASCADE ON UPDATE CASCADE,tag TEXT,manual INTEGER, PRIMARY KEY(ref,tag));
+CREATE INDEX IF NOT EXISTS by_tag ON intel_tags(tag,ref);
+CREATE TABLE IF NOT EXISTS ip_checks(asset_id TEXT,project TEXT,target TEXT,origin TEXT,ts INTEGER,outcome TEXT,summary TEXT,n INTEGER,latest INTEGER,PRIMARY KEY(asset_id,project,origin,ts,outcome,summary));
+CREATE INDEX IF NOT EXISTS ip_check_time ON ip_checks(ts,project);
+CREATE TABLE IF NOT EXISTS ip_seen(id TEXT PRIMARY KEY,ts INTEGER);
+CREATE INDEX IF NOT EXISTS ip_seen_ts ON ip_seen(ts);
+CREATE TABLE IF NOT EXISTS trials(id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,profile TEXT,asset_id TEXT,project TEXT,target TEXT,method TEXT,path TEXT,planned INTEGER,state TEXT,samples TEXT,reason TEXT);
+CREATE INDEX IF NOT EXISTS exposure_asset ON exposure(asset_id,project,ref);
+CREATE TABLE IF NOT EXISTS assessment_snapshots(id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE, body TEXT);
+CREATE TABLE IF NOT EXISTS request_log(id INTEGER PRIMARY KEY, ts INTEGER, asset_id TEXT, project TEXT, target TEXT, method TEXT, uri TEXT, origin TEXT, result TEXT, snapshot INTEGER REFERENCES assessment_snapshots(id));
+CREATE INDEX IF NOT EXISTS log_time ON request_log(ts);
+CREATE INDEX IF NOT EXISTS log_asset ON request_log(asset_id,id);
+CREATE INDEX IF NOT EXISTS log_project ON request_log(project,id);
+CREATE INDEX IF NOT EXISTS log_snapshot ON request_log(snapshot);
+CREATE TABLE IF NOT EXISTS audit_receipts(fingerprint TEXT PRIMARY KEY,ts INTEGER);
+PRAGMA user_version=5;
 COMMIT;

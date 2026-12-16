@@ -5,6 +5,7 @@ __pycache__/
 .env
 *.sqlite*
 center/state/
+center/dist/
 center/prom-config/*
 !center/prom-config/.gitkeep
 center/deploy/allow.txt

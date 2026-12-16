@@ -499,3 +499,128 @@ nav button {
     font-size: 8px;
   }
 }
+.layerBox {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 18px;
+}
+.layerBox .bar {
+  padding-bottom: 8px;
+}
+.layerBox small {
+  color: #3868db;
+  font-weight: 650;
+  letter-spacing: 1px;
+}
+#secBody .panel > p,
+#requestRows .panel > p,
+#reportBody .panel > p,
+.archiveLine {
+  margin: 0 20px 16px;
+  color: #667795;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.layerBox .panel > .actions {
+  margin: 2px 20px 15px;
+  justify-content: space-between;
+}
+.secTags {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  margin: 12px 20px 16px;
+}
+.secTags button {
+  background: #f6f8ff;
+  color: #415577;
+  text-align: left;
+  white-space: normal;
+  font-weight: 500;
+  border-color: #e4ebfa;
+  font-size: 13px;
+}
+.secTags .riskTag {
+  color: #a85c0c;
+  background: #fff8ec;
+  border-color: #ffdfaf;
+}
+.secTags button:hover {
+  border-color: #456fea;
+  color: #3159d3;
+}
+.quickScan {
+  font-size: 12px;
+  padding: 6px 11px;
+  margin-right: 6px;
+}
+.riskText {
+  width: 240px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.riskText summary {
+  color: #335ac6;
+  cursor: pointer;
+  font-weight: 600;
+}
+.riskText p {
+  font-size: 12px;
+  margin: 5px 0;
+}
+#secAsset,
+#intelFilters [name="asset"] {
+  max-width: min(100%, 390px);
+}
+#secBody .info {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#secBody .panel > .info {
+  margin: 0 18px 18px;
+}
+#secBody .cards {
+  margin-top: 14px;
+}
+#secBody .pad,
+#requestRows .pad {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#requestRows a {
+  font-size: 13px;
+  color: #345bc9;
+}
+#intelFilters .link {
+  white-space: nowrap;
+}
+@media (max-width: 1024px) {
+  .layerBox {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 530px) {
+  .secTags {
+    grid-template-columns: 1fr;
+  }
+  .layerBox .panel > .actions {
+    flex-wrap: wrap;
+  }
+  #secAsset {
+    width: 100%;
+  }
+}
+
+.requestEvidence {
+  padding: 12px;
+  background: #f4f7fc;
+  border-radius: 9px;
+}
+.requestEvidence summary {
+  cursor: pointer;
+  color: #335ac6;
+  font-size: 14px;
+}
+.requestEvidence .grid {
+  margin-top: 12px;
+}

@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 
 import requests
 
+import layers
 from checks import event
 from notifications import enqueue
 from projects import InputError
@@ -28,9 +29,31 @@ def enabled():
     return os.getenv("ATLAS_INTEL") == "1"
 
 
+def archive_status(db):
+    return get(db, "nvd_archive", {})
+
+
+def plan_archive(db, days):
+    state = archive_status(db)
+    if type(days) != int or days not in (365, 1095, 1825, 0):
+        raise InputError("回填范围无效")
+    anchor = state.get("anchor") or now()
+    floor = max(915148800, anchor - days * 86400) if days else 915148800
+    if state.get("floor", anchor) <= floor:
+        return
+    if state.get("running", 0) > now():
+        raise InputError("正在保存当前页，请稍后调整范围")
+    state.update(
+        anchor=anchor, floor=floor, end=state.get("end", anchor), days=days, active=True
+    )
+    put(db, "nvd_archive", state)
+
+
 def status(db):
     return {
         "allowed": enabled(),
+        "archive": archive_status(db),
+        "total": db.execute("SELECT COUNT(*) FROM intel").fetchone()[0],
         "auto": get(db, "intel_auto", False),
         "feeds": {k: get(db, "feed_" + k, {}) for k in URLS},
     }
@@ -39,7 +62,10 @@ def status(db):
 def configure(db, actor, body):
     if not enabled():
         raise InputError("部署未开启公开情报源")
-    if type(body.get("auto")) is bool:
+    if "days" in body:
+        plan_archive(db, body["days"])
+        audit(db, actor, "申请 NVD 历史回填")
+    elif type(body.get("auto")) is bool:
         put(db, "intel_auto", body["auto"])
         audit(db, actor, "公开情报定时同步 " + ("开启" if body["auto"] else "关闭"))
     elif body.get("sync") is True:
@@ -52,6 +78,8 @@ def configure(db, actor, body):
         audit(db, actor, "请求同步公开漏洞情报")
     else:
         raise InputError("操作无效")
+    if body.get("sync") or body.get("auto"):
+        plan_archive(db, 365)
     return status(db)
 
 
@@ -59,7 +87,11 @@ def claim(db, ts):
     if not enabled():
         return None
     auto = get(db, "intel_auto", False)
+    if auto and not archive_status(db):
+        plan_archive(db, 365)
     for name in URLS:
+        if name == "nvd" and get(db, "nvd_wait", 0) > ts:
+            continue
         key = "feed_" + name
         info = get(db, key, {})
         if info.get("running", 0) > ts or info.get("retry", 0) > ts:
@@ -69,7 +101,18 @@ def claim(db, ts):
         ):
             info.update(running=ts + 300, pending=False)
             put(db, key, info)
+            if name == "nvd":
+                put(db, "nvd_wait", ts + 10)
             return name
+    a = archive_status(db)
+    if (
+        a.get("active")
+        and max(a.get("retry", 0), a.get("running", 0), get(db, "nvd_wait", 0)) <= ts
+    ):
+        a["running"] = ts + 300
+        put(db, "nvd_archive", a)
+        put(db, "nvd_wait", ts + 10)
+        return "archive"
     return None
 
 
@@ -82,7 +125,7 @@ def download(url, params):
             timeout=(5, 25),
             stream=True,
             allow_redirects=False,
-            headers={"User-Agent": "AtlasSecOps/1.3", "Accept-Encoding": "identity"},
+            headers={"User-Agent": "AtlasSecOps/1.5", "Accept-Encoding": "identity"},
         ) as r:
             if r.status_code != 200:
                 raise ValueError()
@@ -266,17 +309,69 @@ def apply(db, name, data, ts):
            WHERE nvd_at IS NULL OR nvd_at<excluded.nvd_at""",
             [(*r, ts) for r in data],
         )
-        db.execute(
-            """DELETE FROM intel WHERE updated<? AND kev_date IS NULL AND title IS NULL
-            AND NOT EXISTS (SELECT 1 FROM exposure WHERE exposure.ref=intel.ref)""",
-            (ts - 30 * 86400,),
-        )
+
     else:
         db.execute("UPDATE intel SET epss=NULL,epss_date=NULL WHERE epss IS NOT NULL")
         db.executemany("UPDATE intel SET epss=?,epss_date=? WHERE ref=?", data)
 
 
+def index_page(db, data):
+    for item in data:
+        layers.classify(db, item[0])
+
+
+def backfill():
+    with database() as db:
+        a = archive_status(db)
+    if not a.get("active"):
+        return
+    end = a["end"]
+    start = a.get("start") or max(a["floor"], end - 30 * 86400)
+    offset = a.get("offset", 0)
+    try:
+        payload = download(
+            URLS["nvd"],
+            {
+                "pubStartDate": iso(start),
+                "pubEndDate": iso(end),
+                "startIndex": offset,
+                "resultsPerPage": 500,
+            },
+        )
+        data, page = nvd(payload, start, end, offset)
+        more = page["offset"]
+        with database(True) as db:
+            if archive_status(db) != a:
+                return
+            apply(db, "nvd", data, now())
+            index_page(db, data)
+            a.update(
+                count=a.get("count", 0) + len(data),
+                start=start if more else 0,
+                end=end if more else start,
+                offset=more,
+                active=bool(more or start > a["floor"]),
+                running=0,
+                last=now(),
+                retry=now() + 10,
+                errors=0,
+            )
+            put(db, "nvd_archive", a)
+    except Exception:  # noqa: BLE001 - preserve last committed cursor
+        with database(True) as db:
+            if archive_status(db) == a:
+                errors = a.get("errors", 0) + 1
+                a.update(
+                    errors=errors,
+                    running=0,
+                    retry=now() + min(3600, 60 * 2 ** min(6, errors - 1)),
+                )
+                put(db, "nvd_archive", a)
+
+
 def run(name):
+    if name == "archive":
+        return backfill()
     key = "feed_" + name
     with database() as db:
         info = get(db, key, {})
@@ -287,6 +382,8 @@ def run(name):
         ts = now()
         with database(True) as db:
             apply(db, name, data, ts)
+            if name in ("nvd", "kev"):
+                index_page(db, data)
             info.update(
                 running=0,
                 last=ts,

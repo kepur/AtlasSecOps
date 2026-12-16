@@ -1,0 +1,22 @@
+[Unit]
+Description=AtlasSecOps Monitoring and SecOps Center
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=atlasec
+Group=atlasec
+WorkingDirectory=/opt/atlasec/app
+ExecStart=/opt/atlasec/bin/atlasec start --foreground
+ExecReload=/opt/atlasec/bin/atlasec -s reload
+ExecStop=/opt/atlasec/bin/atlasec -s stop
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ReadWritePaths=/opt/atlasec/data /opt/atlasec/run /opt/atlasec/logs
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

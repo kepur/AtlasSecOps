@@ -2,6 +2,10 @@
 
 本期实现项目化监控后台、只读 Prometheus 面板、独立授权检查、两条通知通道及只读安全复核流程。现场差异见 [COMPATIBILITY.md](COMPATIBILITY.md)，验证范围见 [VALIDATION.md](VALIDATION.md)。原有 Prometheus、Blackbox、Alertmanager、Grafana、旧脚本和配置都保持原状。
 
+## 1.5 分层扫描与请求记录
+
+从「项目与域名」直接开始授权首页检查。通过「分层扫描」核对四层情报与资产评估，在「防伪造 IP」查看代理日志或自测规则，按需在「接口测试」采样预先登记的隔离接口。公告库首次同步默认回填近一年。数据报表新增请求响应摘要、关联依据、风险快照和 JSONL 导出。详见 [SECURITY.md](deploy/SECURITY.md)。
+
 ## 1.4 请求链路审计
 
 进入「监控总览 → 请求链路」查看客户端、CDN、网关、上游状态和应用接收记录。可接入现有日志采集器，或手工导入脱敏摘要。详见 [ACCESS.md](deploy/ACCESS.md)。
@@ -19,6 +23,32 @@
 在 Mac 上可直接运行 [docker-start.command](docker-start.command)，然后进入「数据源与采集 → 配置数据源」。支持独立运行、Prometheus 联动和混合运行。只读发现可使用静态配置、file_sd 引用、在线 Targets 或文件与 API 的组合。新目标先审核，已登记资产不会因来源变化而被自动删除。
 
 参见 [数据源与采集](deploy/SOURCES.md)，包含 Docker 联动、授权清单和未来 CDN 节点接口。下方手动 Compose 命令用于隔离测试。新启动脚本使用带 Worker 网络的 Compose 组合。
+
+## Linux 一键安装与 Nginx 风格 CLI
+
+提供类似 Nginx 的统一命令行 `atlasec` 及 Linux 一键安装脚本（默认安装至 `/opt/atlasec/`）：
+
+```bash
+# 方式一：源码目录在线一键安装
+cd center/deploy
+sudo ./install.sh
+
+# 方式二：打包离线安装包并在内网 Linux 服务器安装
+./center/deploy/build-bundle.sh --arch x86_64   # 或 arm64
+tar -xzf center/dist/atlasec-linux-x86_64.tar.gz
+cd atlasec-linux-x86_64 && sudo ./install.sh --offline
+```
+
+安装完成后目录结构固定为 `/opt/atlasec/`（`conf/atlasec.conf`、`conf/allow.txt`、`data/atlas.sqlite`、`logs/`、`run/`），支持以下管理命令：
+
+```bash
+atlasec -t              # 校验配置文件、allow.txt 与 Gunicorn 配置
+atlasec -T              # 校验并打印生效配置
+atlasec start           # 后台启动 Web 与 Worker
+atlasec -s reload       # 先校验配置，再平滑重载 Web 与重启 Worker
+atlasec -s stop         # 优雅停止服务
+atlasec status          # 查看进程状态与本机健康检查
+```
 
 ## 在 Mac 上打开
 

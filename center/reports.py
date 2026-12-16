@@ -10,9 +10,13 @@ from urllib.parse import urlsplit
 from flask import Response, abort
 
 import access_audit
+import endpoint_trials
+import ip_audit
+import journal
+import layers
 from intelligence import totals
 from projects import InputError, project_names
-from store import audit, clean, digest, merged, now, rows
+from store import audit, clean, digest, dump, merged, now, rows
 
 COUNTERS = (
     "requests",
@@ -239,6 +243,11 @@ def report(db, args):
         "step": step,
         "summary": summary,
         "risks": totals(db, project),
+        "assessments": journal.assessments(db, project),
+        "requests": journal.page(db, start, end, project),
+        "coverage": layers.scope(db, project),
+        "addresses": ip_audit.report(db, start, end, project),
+        "trials": endpoint_trials.history(db, start, end, project),
         "access": access_audit.report(db, where, params),
         "sites": sites,
         "series": series,
@@ -309,6 +318,108 @@ def csv_response(data):
         row(r["project"], r["target"], *(r[k] for k in COUNTERS), r["samples"])
     row("当前未关闭资产风险", "已确认", "关联 KEV")
     row(*(data["risks"][k] for k in ("active", "confirmed", "exploited")))
+    row("当前审计分类", "关联评估数（可多标签）", "未关闭", "最近评估 UTC")
+    for r in data["coverage"]:
+        row(r["label"], r["assessed"], r["active"], stamp(r["latest"]))
+    row("防伪造 IP 核验", "项目", "目标", "来源", "结论", "原因", "次数")
+    for r in data["addresses"]["items"]:
+        row(
+            stamp(r["latest"]),
+            r["project"],
+            r["target"],
+            r["origin"],
+            r["outcome"],
+            r["summary"],
+            r["n"],
+        )
+    row(
+        "测试接口采样 UTC",
+        "项目",
+        "接口",
+        "方法",
+        "状态",
+        "计划次数",
+        "成功次数",
+        "响应码",
+        "平均 ms",
+        "P95 ms",
+        "说明",
+    )
+    for r in data["trials"]:
+        row(
+            stamp(r["ts"]),
+            r["project"],
+            r["target"].rstrip("/") + r["path"],
+            r["method"],
+            r["state"],
+            r["planned"],
+            r["ok"],
+            " / ".join(map(str, r["codes"])),
+            r["avg"],
+            r["p95"],
+            r["reason"],
+        )
+    row(
+        "当前资产评估 UTC",
+        "项目",
+        "目标",
+        "CVE / 公告",
+        "组件",
+        "状态",
+        "资产风险",
+        "CVSS",
+        "KEV",
+        "EPSS",
+        "依据",
+        "修复建议",
+        "已撤回",
+    )
+    for r in data["assessments"]:
+        row(
+            stamp(r["updated"]),
+            r["project"],
+            r["target"],
+            r["ref"],
+            r["component"],
+            r["status"],
+            r["severity"],
+            r["cvss"],
+            r["kev_date"],
+            r["epss"],
+            r["evidence"],
+            r["fix"],
+            r["withdrawn"],
+        )
+    row(
+        "最近 20 次检查 UTC（全量见请求明细 JSONL）",
+        "编号",
+        "项目",
+        "域名",
+        "方式",
+        "方法",
+        "URI",
+        "响应码",
+        "耗时 ms",
+        "TLS",
+        "响应摘要",
+        "当时资产关联及评估",
+    )
+    for r in data["requests"]["items"]:
+        v = r["result"]
+        row(
+            stamp(r["ts"]),
+            r["id"],
+            r["project"],
+            r["target"],
+            r["origin"],
+            r["method"],
+            r["uri"],
+            v.get("status"),
+            v.get("ms"),
+            v.get("tls"),
+            dump(v),
+            dump(r["risks"]),
+        )
     access_audit.export(data["access"], row, stamp)
     row("风险", "事件数")
     for k, n in data["risk"].items():

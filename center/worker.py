@@ -2,7 +2,9 @@ import fcntl
 import time
 from concurrent import futures
 
+import endpoint_trials
 import intel_feeds
+import journal
 from checks import evaluate
 from notifications import deliver
 from probes import LocalProvider, observation_key, observe
@@ -74,6 +76,8 @@ def run():
     checks = futures.ThreadPoolExecutor(16)
     services = futures.ThreadPoolExecutor(3)
     feeds = futures.ThreadPoolExecutor(1, thread_name_prefix="advisories")
+    trials = futures.ThreadPoolExecutor(1, thread_name_prefix="endpoint-sample")
+    trial_job = None
     sync_job = None
     provider = LocalProvider()
     discovery = opts = None
@@ -84,6 +88,7 @@ def run():
     next_prom = cleanup = refresh = 0
     rev = None
     budget_ts, budget = 0, 0
+    manual = set()
     while True:
         ts = now()
         if ts >= refresh:
@@ -95,6 +100,10 @@ def run():
                     rev = None
                     next_prom = next_scan = 0
                     put(db, "source_ack", opts["version"])
+                if not trial_job or trial_job.done():
+                    trial = endpoint_trials.claim(db)
+                    if trial:
+                        trial_job = trials.submit(endpoint_trials.run, trial)
                 if not sync_job or sync_job.done():
                     job = intel_feeds.claim(db, ts)
                     if job:
@@ -146,6 +155,10 @@ def run():
                     db.execute(
                         "DELETE FROM access_traces WHERE ts<?", (ts - 7 * 86400,)
                     )
+                    db.execute("DELETE FROM ip_checks WHERE ts<?", (ts - 604800,))
+                    db.execute("DELETE FROM ip_seen WHERE ts<?", (ts - 604800,))
+                    db.execute("DELETE FROM trials WHERE ts<?", (ts - 604800,))
+                    journal.cleanup(db, ts)
                     cleanup = ts + 600
                 if get(db, "refresh", False):
                     put(db, "refresh", False)
@@ -156,6 +169,7 @@ def run():
                     for key in probe_req:
                         if key in due:
                             due[key] = ts
+                            manual.add(key)
             refresh = ts + 3
         if opts["mode"] != "standalone":
             if opts["url"] and ts >= next_prom and (not prom or prom.done()):
@@ -191,6 +205,8 @@ def run():
                     if row is None:
                         continue
                     record(db, observation_key(key, provider.site), row)
+                    if assets[key].get("managed"):
+                        journal.record(db, key, assets[key], row, task.origin)
                     evaluate(db, key, assets[key], row)
         if active_local(opts) or site_active(opts):
             if ts != budget_ts:
@@ -207,6 +223,8 @@ def run():
                 if asset.get("kind") in ("http", "tcp", "dns") and asset["enabled"]:
                     budget -= 1
                     future = checks.submit(local_task, provider, asset, rev, opts)
+                    future.origin = "manual" if key in manual else "scheduled"
+                    manual.discard(key)
                     future.options = opts
                     future.revision = rev
                     ongoing[key] = future

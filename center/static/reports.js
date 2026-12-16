@@ -477,14 +477,18 @@ function ipForm(record = {}) {
   );
 }
 function summaryCharts(d) {
+  const engine =
+    d.summary.transactions != null || d.summary.connections != null;
   return (
-    '<div class="chartGrid">' +
+    (engine ? '<div class="chartGrid">' : '<div class="duo">') +
     panel("事件风险分布", donut(d.risk)) +
     panel("事件类型排行", barChart(d.categories)) +
-    panel(
-      "引擎 TPS / CPS",
-      trend(d, ["transactions", "connections"], ["TPS", "CPS"]),
-    ) +
+    (engine
+      ? panel(
+          "引擎 TPS / CPS",
+          trend(d, ["transactions", "connections"], ["TPS", "CPS"]),
+        )
+      : "") +
     "</div>"
   );
 }
@@ -499,20 +503,36 @@ function reportPageBody(d) {
       2,
       "red",
     ) +
-    card(
-      "站点访问次数",
-      numberLabel(d.summary.visits),
-      "由接入端上报访问次数",
-      8,
-      "blue",
-    ) +
-    card(
-      "业务请求",
-      numberLabel(d.summary.requests),
-      "错误请求 " + numberLabel(d.summary.errors),
-      0,
-      "amber",
-    ) +
+    (d.summary.visits == null
+      ? card(
+          "未关闭风险",
+          d.risks.active,
+          "当前确认 " + d.risks.confirmed + " 条",
+          2,
+          "blue",
+        )
+      : card(
+          "站点访问次数",
+          numberLabel(d.summary.visits),
+          "由接入端上报访问次数",
+          8,
+          "blue",
+        )) +
+    (d.summary.requests == null
+      ? card(
+          "IP 待复核",
+          outcomeTotal(d.addresses, "review"),
+          "证据不足 " + outcomeTotal(d.addresses, "unknown") + " 条",
+          1,
+          "amber",
+        )
+      : card(
+          "业务请求",
+          numberLabel(d.summary.requests),
+          "错误请求 " + numberLabel(d.summary.errors),
+          0,
+          "amber",
+        )) +
     card(
       "在线目标",
       d.assets.filter((r) => r.ok === 1).length,
@@ -553,12 +573,19 @@ function reportPageBody(d) {
       link("查看项目风险", "intelProject") +
       "</div>" +
       summaryCharts(d) +
-      accessPanel(d.access, true) +
-      '<div class="duo">' +
-      business() +
-      traffic() +
-      "</div>" +
-      panel("站点访问量汇总", siteTable(d)) +
+      secReport(d) +
+      (d.access.stats.length ? accessPanel(d.access, true) : "") +
+      (d.summary.samples
+        ? '<div class="duo">' +
+          (d.summary.requests != null || d.summary.errors != null
+            ? business()
+            : "") +
+          (d.summary.bytes_in != null || d.summary.bytes_out != null
+            ? traffic()
+            : "") +
+          "</div>" +
+          panel("站点访问量汇总", siteTable(d))
+        : "") +
       server() +
       (d.assets.some((a) => a.kind === "node")
         ? panel("系统负载 · 最新采集", systemTable())
@@ -604,8 +631,8 @@ function reportPageBody(d) {
     out +
     '<div class="reportFoot"><span>最近刷新 ' +
     tm(d.end) +
-    "　·　每 30 秒刷新</span><span>业务流量样本 " +
-    tm(d.summary.last) +
+    "　·　每 30 秒刷新</span><span>" +
+    (d.summary.last ? "业务流量样本 " + tm(d.summary.last) : "") +
     "　·　缺失值显示为 —</span></div>"
   );
 }

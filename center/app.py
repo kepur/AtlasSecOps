@@ -12,12 +12,15 @@ from flask import Flask, abort, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import access_audit
+import endpoint_trials
 import intel_feeds
 import intelligence
+import ip_audit
+import journal
+import layers
 import projects
 import reports
 import sources
-from checks import event, forwarding_flags
 from notifications import (
     LEGACY,
     channel_config,
@@ -156,6 +159,7 @@ def authorize():
                     "/api/intel",
                     "/api/assessment",
                     "/api/access/import",
+                    "/api/ip-audit/import",
                 },
                 "approver": {"/api/review", "/api/ip-review"},
             }
@@ -342,26 +346,89 @@ def import_access():
 
 @app.post("/ingest/edge")
 def edge():
-    records = body().get("records")
-    if not isinstance(records, list) or not 1 <= len(records) <= 500:
-        abort(400)
-    events = []
     with database(True) as db:
-        assets = {a["id"]: a for a in merged(db)}
-        for r in records:
-            if (
-                not isinstance(r, dict)
-                or not isinstance(r.get("asset_id"), str)
-                or not isinstance(r.get("peer"), str)
-            ):
-                abort(400)
-            a = assets.get(r["asset_id"])
-            if not a:
-                abort(400)
-            for flag in forwarding_flags(r):
-                events.append(event(a, "代理链", flag, a["id"] + flag, source="edge"))
+        events, _ = ip_audit.collect(db, body().get("records"))
         enqueue(db, events)
     return jsonify(flags=len(events))
+
+
+@app.get("/api/requests")
+def request_history():
+    args = request.args
+    end = now()
+    hours = int(args.get("hours", 168))
+    if hours not in (1, 24, 168):
+        abort(400)
+    scope = (end - 3600 * hours, end, args.get("project", ""), args.get("asset", ""))
+    if args.get("format") == "jsonl":
+        return journal.export(*scope)
+    with database() as db:
+        return jsonify(journal.page(db, *scope, int(args.get("before", 0))))
+
+
+@app.get("/api/security")
+def security():
+    project = request.args.get("project", "")
+    key = request.args.get("asset", "")
+    end = now()
+    start = end - 604800
+    with database() as db:
+        try:
+            nets = [str(n) for n in ip_audit.configured(db)]
+            problem = ""
+        except projects.InputError as e:
+            nets = []
+            problem = str(e)
+        admin = g.role == "admin"
+        profiles = []
+        error = ""
+        try:
+            profiles = [
+                {k: v for k, v in p.items() if k != "body"}
+                for p in endpoint_trials.profiles(db)
+            ]
+        except projects.InputError as e:
+            error = str(e)
+        return jsonify(
+            risks=journal.assessments(db, project, key),
+            layers=layers.LAYERS,
+            coverage=layers.scope(db, project, key),
+            proxyCount=len(nets),
+            proxies=nets if admin else [],
+            proxyError=problem,
+            edge=bool(os.getenv("EDGE_TOKEN")),
+            addresses=ip_audit.report(db, start, end, project, key),
+            routes=profiles,
+            routeError=error,
+            trials=endpoint_trials.history(db, start, end, project, key),
+        )
+
+
+@app.get("/api/ip-audit/self-test")
+def check_ip_rules():
+    return jsonify(ip_audit.self_check())
+
+
+@app.post("/api/ip-audit/settings")
+def set_trust():
+    with database(True) as db:
+        return jsonify(ip_audit.configure(db, g.actor, body()))
+
+
+@app.post("/api/ip-audit/import")
+def import_ip_records():
+    with database(True) as db:
+        _, saved = ip_audit.collect(db, body().get("records"), g.actor)
+        return jsonify(saved=saved)
+
+
+@app.post("/api/trials")
+def trial():
+    b = body()
+    with database(True) as db:
+        if "cancel" in b:
+            return jsonify(endpoint_trials.cancel(db, g.actor, int(b["cancel"])))
+        return jsonify(endpoint_trials.submit(db, g.actor, b))
 
 
 @app.post("/ingest/findings")
@@ -377,6 +444,8 @@ def findings():
             if not isinstance(finding, dict):
                 abort(400)
             e = intelligence.assess(db, finding, assets)
+            if "request" in finding:
+                journal.from_audit(db, finding, assets[finding["asset_id"]])
             if e:
                 events.append(e)
         enqueue(db, events)
@@ -404,9 +473,11 @@ def save_intel():
 @app.post("/api/assessment")
 def assessment():
     with database(True) as db:
-        item = intelligence.assess(
-            db, body(), {a["id"]: a for a in merged(db)}, g.actor
-        )
+        b = body()
+        assets = {a["id"]: a for a in merged(db)}
+        item = intelligence.assess(db, b, assets, g.actor)
+        if "request" in b:
+            journal.from_audit(db, b, assets[b["asset_id"]], manual=True)
         if item:
             enqueue(db, [item])
     return jsonify(ok=True)

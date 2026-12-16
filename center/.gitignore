@@ -1,4 +1,5 @@
 state/
+dist/
 .env
 .venv/
 __pycache__/
@@ -7,3 +8,4 @@ __pycache__/
 prom-config/*
 !prom-config/.gitkeep
 deploy/allow.txt
+deploy/test-routes.json

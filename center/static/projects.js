@@ -135,11 +135,22 @@ function domainModal(batch = false, asset = null) {
       toast(
         (asset ? "已保存" : "已添加 " + result.count + " 个域名") +
           (result.skipped ? "，跳过 " + result.skipped + " 个重复项" : "") +
-          (v.authorize && state.siteChecks ? "，等待调度采集" : ""),
+          (v.authorize && state.siteChecks ? "，首轮扫描已交给调度器" : ""),
       );
     },
   );
   if (!asset) {
+    const grant = $("#modal").elements.authorize;
+    if (grant && state.siteChecks) {
+      grant.onchange = () => {
+        $("#modal footer .primary").textContent = grant.checked
+          ? "保存并开始扫描"
+          : batch
+            ? "仅导入域名"
+            : "仅保存域名";
+      };
+      grant.onchange();
+    }
     if (!batch) {
       const switcher = document.createElement("button");
       switcher.type = "button";
@@ -151,6 +162,10 @@ function domainModal(batch = false, asset = null) {
         for (const name of ["project", "newName", "domains", "note"])
           $("#modal").elements[name].value = v[name] || "";
         $("#modal").elements.project.onchange();
+        if (v.authorize && $("#modal").elements.authorize) {
+          $("#modal").elements.authorize.checked = true;
+          $("#modal").elements.authorize.onchange?.();
+        }
         $("#modal").elements.domains.oninput({
           target: $("#modal").elements.domains,
         });
@@ -220,13 +235,16 @@ function showDomains() {
                   : "—",
               ]
             : []),
-          link(
-            r.managed
-              ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
-              : r.target,
-            "detail",
-            r.id,
-          ),
+          (write && r.managed
+            ? btn("开始扫描", "secStart", r.id, "primary quickScan") + " "
+            : "") +
+            link(
+              r.managed
+                ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
+                : r.target,
+              r.managed ? "secOpen" : "detail",
+              r.id,
+            ),
           esc(r.name || "—"),
           esc(r.project || "未分组"),
           projectHealth(r),
@@ -241,7 +259,14 @@ function showDomains() {
           tm(r.ts),
           ...(write
             ? [
-                (canProbe(r) ? link("立即探测", "probeOne", r.id) + "　" : "") +
+                (r.managed
+                  ? link("扫描记录", "secOpen", r.id) +
+                    "　" +
+                    link("详情", "detail", r.id) +
+                    "　"
+                  : canProbe(r)
+                    ? link("立即探测", "probeOne", r.id) + "　"
+                    : "") +
                   link(r.id.startsWith("p-") ? "分组" : "编辑", "edit", r.id),
               ]
             : []),

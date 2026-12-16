@@ -8,6 +8,7 @@ import ssl
 import time
 from urllib.parse import urlsplit
 
+import journal
 import projects
 from store import asset_id, authorized, database, digest, now
 
@@ -77,7 +78,9 @@ def check(asset):
                         u.path or "/",
                         headers={"Host": u.netloc, "Connection": "close"},
                     )
+                    result["sent"] = True
                     with conn.getresponse() as resp:
+                        result["headers"] = journal.headers(resp)
                         result.update(
                             status=resp.status,
                             ok=int(200 <= resp.status < 300),
@@ -117,43 +120,10 @@ def check(asset):
 
 def forwarding_flags(record):
     """Use the logged original socket peer. Never trust client-provided provenance."""
-    nets = [
-        ipaddress.ip_network(x.strip())
-        for x in os.getenv("TRUSTED_PROXIES", "").split(",")
-        if x.strip()
-    ]
-    peer = ipaddress.ip_address(record["peer"])
-    chain = record.get("xff", "")
-    if not isinstance(chain, str) or len(chain) > 2048 or chain.count(",") > 30:
-        return ["转发链长度异常"]
-    if not nets:
-        return ["未配置可信代理，无法判定"]
+    from ip_audit import UNKNOWN, analyze, networks
 
-    def trusted(addr):
-        return any(addr in net for net in nets)
-
-    if not trusted(peer):
-        return ["非可信直连携带转发头"] if chain or record.get("real_ip") else []
-    if not chain:
-        return ["可信代理缺少转发链"]
-    try:
-        hops = [ipaddress.ip_address(x.strip()) for x in chain.split(",")]
-        while hops and trusted(hops[-1]):
-            hops.pop()
-        if not hops:
-            return ["缺少可判定的客户端地址"]
-        client = hops.pop()
-        flags = []
-        if hops:
-            flags.append("可信边界外存在额外前缀")
-        if not public_ip(client):
-            flags.append("公网入口出现非公网客户端地址")
-        for k, label in [("real_ip", "Real-IP"), ("client_ip", "应用客户端地址")]:
-            if record.get(k) and ipaddress.ip_address(record[k]) != client:
-                flags.append(label + " 与可信链不一致")
-        return flags
-    except ValueError:
-        return ["转发地址格式异常"]
+    state, flags = analyze(record, networks(os.getenv("TRUSTED_PROXIES", "")))
+    return [] if state == "unknown" and flags != [UNKNOWN] else flags
 
 
 def event(a, category, summary, key, status="firing", source="atlas"):

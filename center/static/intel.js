@@ -63,6 +63,7 @@ async function intelPage() {
   root.innerHTML = '<div id="intelList"><p>正在读取漏洞情报…</p></div>';
   const el = $("#intelList");
   $("#title .actions").innerHTML =
+    link("分层扫描", "secIntel") +
     link("报告接入", "findings") +
     (me.role === "admin" ? btn("同步设置", "intelSettings") : "") +
     (intelEdit() ? btn(icon(7) + " 登记预警", "intelAdd", "", "primary") : "");
@@ -73,6 +74,11 @@ async function intelPage() {
     intelQuery.page = d.page;
     const stats = d.stats,
       s = d.sync;
+    const tags = Object.assign({}, ...d.layers.map((x) => x[2])),
+      available = intelQuery.layer
+        ? d.layers.find((x) => x[0] === intelQuery.layer)?.[2] || {}
+        : tags,
+      archive = s.archive;
     const list = d.items.length
       ? table(
           [
@@ -86,6 +92,8 @@ async function intelPage() {
           d.items.map((a) => [
             '<div class="intelBrief">' +
               link(a.ref, "intelDetail", a.ref) +
+              " " +
+              a.tags.map((t) => badge(tags[t], "blue")).join(" ") +
               "<p>" +
               esc(
                 a.title ||
@@ -95,12 +103,7 @@ async function intelPage() {
               ) +
               "</p></div>",
             intelTags(a),
-            a.cvss == null
-              ? "—"
-              : badge(
-                  a.cvss.toFixed(1),
-                  a.cvss >= 9 ? "red" : a.cvss >= 7 ? "amber" : "blue",
-                ),
+            cvssLabel(a.cvss),
             esc(epssLabel(a.epss)),
             a.linked
               ? badge(a.active + " / " + a.linked, a.active ? "amber" : "green")
@@ -122,7 +125,13 @@ async function intelPage() {
     ].filter(Boolean);
     el.innerHTML =
       '<div class="cards">' +
-      card("情报条目", stats.total, "当前项目与搜索范围", 5, "blue") +
+      card(
+        "筛选结果",
+        stats.total,
+        "全库共 " + s.total + " 条公告",
+        5,
+        "blue",
+      ) +
       card("零日预警", stats.zero, "按公告人工标记", 2, "amber") +
       card("已知在野利用", stats.kev, "CISA KEV 收录", 3, "red") +
       card("待处置条目", stats.affected, "存在未关闭的资产风险", 8, "blue") +
@@ -132,6 +141,21 @@ async function intelPage() {
       "</div><span>" +
       (!s.allowed ? "离线模式" : s.auto ? "定时同步已开启" : "手动同步") +
       "</span></div>" +
+      (archive.anchor
+        ? '<p class="archiveLine">NVD 历史回填　' +
+          (archive.errors
+            ? "失败，等待重试"
+            : archive.active
+              ? "进行中"
+              : "已完成") +
+          "　·　已处理 " +
+          (archive.count || 0) +
+          " 条　·　完整窗口回填至 " +
+          tm(archive.end) +
+          "　·　目标 " +
+          tm(archive.floor) +
+          "</p>"
+        : "") +
       '<div class="subtabs">' +
       Object.entries(intelTabs)
         .map(([k, v]) =>
@@ -143,6 +167,15 @@ async function intelPage() {
         "情报清单　<small>" + d.total + " 条</small>",
         '<form id="intelFilters" class="filters"><select aria-label="项目" name="project"><option value="">全部项目</option>' +
           options(projects, intelQuery.project) +
+          '</select><select name="asset" aria-label="域名"><option value="">全部目标</option>' +
+          domainOptions(intelQuery.project, intelQuery.asset) +
+          '</select><select name="layer" aria-label="层级"><option value="">全部层级</option>' +
+          selectItems(
+            [...d.layers.map(([k, v]) => [k, v]), ["other", "未分类"]],
+            intelQuery.layer,
+          ) +
+          '</select><select name="tag" aria-label="类别"><option value="">全部类别</option>' +
+          selectItems(Object.entries(available), intelQuery.tag) +
           '</select><input aria-label="搜索情报" name="q" maxlength="100" value="' +
           esc(intelQuery.q) +
           '" placeholder="搜索 CVE、公告编号或摘要"><button>搜索</button>' +
@@ -168,7 +201,16 @@ async function intelPage() {
       Object.assign(intelQuery, values(form), { page: 1 });
       intelPage();
     };
-    form.elements.project.onchange = () => form.requestSubmit();
+    form.elements.project.onchange = () => {
+      form.elements.asset.value = "";
+      form.requestSubmit();
+    };
+    form.elements.layer.onchange = () => {
+      form.elements.tag.value = "";
+      form.requestSubmit();
+    };
+    form.elements.tag.onchange = form.elements.asset.onchange = () =>
+      form.requestSubmit();
   } catch (e) {
     if (el.isConnected) el.textContent = e.message;
   }
@@ -189,6 +231,24 @@ function intelForm(a = {}) {
       '<label class="full check"><input type="checkbox" name="zero_day" ' +
       (a.zero_day ? "checked" : "") +
       ">公告明确披露为零日漏洞</label>" +
+      '<div class="full"><p>补充分类 · 保留自动标签</p><div class="secTags">' +
+      intelSnapshot.layers
+        .map(([, , t]) =>
+          Object.entries(t)
+            .map(
+              ([key, label]) =>
+                '<label class="check"><input type="checkbox" name="intelTag" value="' +
+                key +
+                '" ' +
+                (a.manualTags?.includes(key) ? "checked" : "") +
+                ">" +
+                esc(label) +
+                "</label>",
+            )
+            .join(""),
+        )
+        .join("") +
+      "</div></div>" +
       '<label class="full">修复版本或缓解建议<textarea name="fix" maxlength="400">' +
       esc(a.fix) +
       "</textarea></label></div>",
@@ -197,6 +257,7 @@ function intelForm(a = {}) {
       const r = await api("intel", {
         ...v,
         ref: a.ref,
+        tags: all("#fields [name=intelTag]:checked").map((t) => t.value),
         zero_day: !!v.zero_day,
       });
       dlg.close();
@@ -208,7 +269,9 @@ function intelForm(a = {}) {
 function intelAssess(old = {}) {
   const a = intelDetail.item;
   const choices = state.assets.filter(
-    (r) => !intelQuery.project || intelQuery.project === r.project,
+    (r) =>
+      (!intelQuery.project || intelQuery.project === r.project) &&
+      (!intelQuery.asset || r.id === intelQuery.asset),
   );
   if (
     !choices.length ||
@@ -263,12 +326,31 @@ function intelAssess(old = {}) {
       '"></label>' +
       '<label class="full">评估依据或复测记录<textarea name="evidence" maxlength="400" required placeholder="填写版本、补丁状态与审计依据，不填密钥">' +
       esc(old.evidence) +
-      '</textarea></label><p class="full">状态变更会按项目路由生成告警或恢复。' +
+      '</textarea></label><details class="full requestEvidence"><summary>附加已脱敏的请求证据（可选，仅限已登记域名）</summary><div class="grid"><label>原审计编号<input name="rid" maxlength="80"></label><label>发生时间（本地，7 天内）<input type="datetime-local" name="when"></label><label>方法<select name="method">' +
+      options(
+        ["GET", "POST", "PUT", "HEAD", "OPTIONS", "PATCH", "DELETE"],
+        "GET",
+      ) +
+      '</select></label><label>HTTP 状态码<input type="number" name="code" min="100" max="599"></label><label class="full">URI 路径模板<input name="uri" maxlength="200" placeholder="/orders/{id}"></label><label>耗时 ms<input name="latency" type="number" min="0" step="any"></label><label>响应类型<input name="mime" placeholder="application/json"></label></div><p>只保存已有审计证据，去除账号、参数和密钥。相同编号与组件的同一公告保留首条请求摘要。</p></details><p class="full">状态变更会按项目路由生成告警或恢复。' +
       (state.live ? "当前为真实投递。" : "当前为模拟投递。") +
       "</p></div>",
     "保存评估",
     async (v) => {
-      await api("assessment", { ...v, cve: a.ref });
+      const { rid, when, method, code, uri, latency, mime, ...assessment } = v;
+      if (rid || when || code || uri || latency || mime) {
+        if (!rid || !when || !code || !uri)
+          throw Error("需要完整的审计编号、时间、状态码与路径模板");
+        assessment.request = {
+          request_id: rid,
+          ts: Math.floor(new Date(when).getTime() / 1000),
+          status: +code,
+          method,
+          uri,
+          ...(latency ? { ms: +latency } : {}),
+          ...(mime ? { type: mime } : {}),
+        };
+      }
+      await api("assessment", { ...assessment, cve: a.ref });
       dlg.close();
       await reload();
       await showIntel(a.ref);
@@ -277,7 +359,12 @@ function intelAssess(old = {}) {
 }
 async function showIntel(ref) {
   const d = await api(
-    "intel/detail?" + new URLSearchParams({ ref, project: intelQuery.project }),
+    "intel/detail?" +
+      new URLSearchParams({
+        ref,
+        project: intelQuery.project,
+        asset: intelQuery.asset || "",
+      }),
   );
   if (page !== 8) return;
   intelDetail = d;
@@ -394,11 +481,12 @@ async function intelAction(action, id) {
         (s.allowed
           ? '<label class="check"><input type="checkbox" name="auto" ' +
             (s.auto ? "checked" : "") +
-            ">开启定时同步</label>"
+            '>开启定时同步</label><label>历史回填范围<select name="days"><option value="">保持当前范围</option><option value="365">近一年</option><option value="1095">近三年</option><option value="1825">近五年</option><option value="0">1999 年起</option></select></label><p>首次同步默认回填一年。选定范围后提交后台任务，仅扩展已有范围，按页断点续传。历史库会占用额外磁盘。</p>'
           : "<p>请在 Web 和 Worker 设置 ATLAS_INTEL=1 后重启。</p>") +
         "<p>未公开的零日漏洞无法通过订阅获知。EPSS 表示未来 30 天的利用概率。KEV 表示已有在野利用记录。</p><p>本产品使用 NVD API，未经 NVD 认可或认证。</p>",
       s.allowed ? "保存设置" : "",
       async (v) => {
+        if (v.days) await api("intel/sync", { days: +v.days });
         await api("intel/sync", { auto: !!v.auto });
         dlg.close();
         await intelPage();

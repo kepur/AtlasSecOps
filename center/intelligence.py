@@ -4,6 +4,7 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
+import layers
 from checks import event
 from intel_feeds import CVE, status
 from projects import InputError
@@ -74,6 +75,10 @@ def bulletin(db, b, actor):
             ).fetchone():
                 raise InputError("两条记录已有相同资产和组件的评估，需先人工核对")
             db.execute("UPDATE exposure SET ref=? WHERE ref=?", (ref, prior))
+            db.execute(
+                "INSERT OR REPLACE INTO intel_tags SELECT ?,tag,manual FROM intel_tags WHERE ref=? AND manual=1",
+                (ref, prior),
+            )
             db.execute("DELETE FROM intel WHERE ref=?", (prior,))
         else:
             db.execute("UPDATE intel SET ref=? WHERE ref=?", (ref, prior))
@@ -88,6 +93,10 @@ def bulletin(db, b, actor):
         actor,
         "登记厂商公告 " + (prior + " → " if prior and prior != ref else "") + ref,
     )
+    if "tags" in b:
+        layers.save_tags(db, ref, b["tags"])
+    else:
+        layers.classify(db, ref)
     return {"ref": ref}
 
 
@@ -137,6 +146,7 @@ def assess(db, b, assets, actor=None):
             ts,
         ),
     )
+    layers.classify(db, ref)
     if old and tuple(old) == (state, severity) and actor is None:
         return None
     audit(
@@ -193,11 +203,34 @@ def catalog(db, args):
     }
     if tab not in filter_sql:
         raise InputError("筛选项无效")
+    asset = args.get("asset", "")
     params = [project] if project else []
     scope = "WHERE project=?" if project else ""
+    if asset:
+        scope += (" AND " if scope else " WHERE ") + "asset_id=?"
+        params.append(asset)
     base = f"""FROM intel i LEFT JOIN (SELECT ref, COUNT(*) linked,
         SUM({OPEN}) active FROM exposure {scope} GROUP BY ref) j USING(ref)
-        WHERE """ + ("linked>0" if project else "1")
+        WHERE """ + ("linked>0" if project or asset else "1")
+    layer = args.get("layer", "")
+    tag = args.get("tag", "")
+    tags = (
+        next((t for k, _, t in layers.LAYERS if k == layer), {})
+        if layer
+        else layers.TAGS
+    )
+    if layer == "other":
+        base += " AND NOT EXISTS(SELECT 1 FROM intel_tags t WHERE t.ref=i.ref)"
+    elif layer or tag:
+        if not tags or (tag and tag not in tags):
+            raise InputError("无效的情报层级")
+        chosen = [tag] if tag else list(tags)
+        base += (
+            " AND i.ref IN (SELECT ref FROM intel_tags WHERE tag IN ("
+            + ",".join("?" for _ in chosen)
+            + "))"
+        )
+        params.extend(chosen)
     if search:
         base += " AND instr(lower(i.ref||' '||coalesce(i.title,'')||' '||coalesce(kev_title,'')||' '||coalesce(nvd_title,'')),lower(?))>0"
         params.append(search)
@@ -221,7 +254,8 @@ def catalog(db, args):
         "stats": stats,
         "total": total,
         "page": page,
-        "items": items,
+        "items": layers.labels(db, items),
+        "layers": layers.LAYERS,
         "sync": status(db),
         "projects": [
             r[0]
@@ -244,4 +278,6 @@ def details(db, args):
         "SELECT * FROM exposure WHERE ref=?" + where + " ORDER BY updated DESC,target",
         (ref, project) if project else (ref,),
     )
-    return {"item": info[0], "items": items}
+    if args.get("asset"):
+        items = [r for r in items if r["asset_id"] == args.get("asset")]
+    return {"item": layers.labels(db, info)[0], "items": items}

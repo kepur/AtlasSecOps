@@ -1,0 +1,10 @@
+[
+  {
+    "sandbox": true,
+    "project": "测试",
+    "domain": "stage.example.org",
+    "method": "GET",
+    "path": "/health",
+    "repeat_safe": true
+  }
+]

@@ -73,6 +73,7 @@ if __name__ == "__main__":
                 2,
                 3,
                 4,
+                5,
             ):
                 raise ValueError("备份校验失败")
             with sqlite3.connect(DB) as dst:

@@ -242,6 +242,7 @@ def enroll(db, actor, admin, b):
     return {
         "project": name,
         "count": count,
+        "ids": sorted(changed),
         "skipped": skipped,
         "revision": rev,
     }

@@ -29,6 +29,11 @@ for row in sys.stdin:
     res=client.open(url,method=method,data=body,headers=headers)
     if url=="/api/domains" and res.status_code==200 and res.json["count"]==2:
         populate(client)
+    if url=="/api/probe-now" and res.status_code==200:
+        import journal
+        with store.database(True) as db:
+            key=json.loads(body)["id"]
+            journal.record(db,key,store.config(db)[1][key],{"status":200,"headers":{"Server":"fixture"}},"manual")
     if url=="/api/discover" and res.status_code==200:
         with store.database() as db: opts=sources.settings(db)
         sources.discover(opts)
@@ -93,7 +98,7 @@ const submit = (s) =>
   $(s).dispatchEvent(new w.Event("submit", { cancelable: true }));
 (async () => {
   w.eval(
-    ["projects", "access", "reports", "intel", "app"]
+    ["projects", "access", "reports", "intel", "security", "app"]
       .map((f) => fs.readFileSync("static/" + f + ".js", "utf-8"))
       .join("\n"),
   );
@@ -131,6 +136,7 @@ const submit = (s) =>
   $("#fields [name=domains]").value = "Shop.example.org";
   $("#fields [name=note]").value = "主站";
   $("#fields [name=authorize]").click();
+  assert.equal($("#modal footer .primary").textContent, "保存并开始扫描");
   submit("#modal");
   await until(() => $("#list").textContent.includes("主站"));
   click("addDomain");
@@ -238,6 +244,7 @@ const submit = (s) =>
   $("#fields [name=title]").value = "样本厂商预警";
   $("#fields [name=url]").value = "https://example.org/bulletin";
   $("#fields [name=zero_day]").click();
+  $("#fields [value=xss]").click();
   submit("#modal");
   await until(() => $(".intelBrief"));
   assert.match($(".intelBrief").textContent, /ADV-/);
@@ -254,6 +261,39 @@ const submit = (s) =>
   click("close");
   click("intelTab", "open");
   await until(() => $(".intelBrief"));
+  assert.match($(".intelBrief").textContent, /XSS/);
+  click("page", 1);
+  click("secStart");
+  await until(() => $("#secBody .layerBox") && $("[data-do=secLog]"));
+  assert.equal(d.querySelectorAll(".layerBox .panel").length, 4);
+  click("secLog");
+  assert.match($("#fields").textContent, /fixture/);
+  click("close");
+  click("secCatalog", "web");
+  await until(() => $("#intelFilters") && $(".intelBrief"));
+  assert.equal($("#intelFilters [name=layer]").value, "web");
+  $("#intelFilters [name=tag]").value = "sqli";
+  $("#intelFilters [name=tag]").dispatchEvent(new w.Event("change"));
+  await until(() => $("#intelFilters") && !$(".intelBrief"));
+  click("page", 10);
+  await until(() => $("[data-do=secTest]"));
+  click("secTest");
+  await until(() => $("dialog h2").textContent.includes("10 / 10"));
+  click("close");
+  click("page", 11);
+  await until(() => $("#secBody .panel"));
+  assert.match($("#secBody").textContent, /test-routes.json/);
+  click("page", 7);
+  await until(() => $("#requestRows"));
+  $("#projectSelect").value = "new-project";
+  $("#projectSelect").dispatchEvent(new w.Event("change"));
+  await until(() => $("#requestRows"));
+  assert.doesNotMatch(
+    $("#reportBody").textContent,
+    /接口吞吐量|站点访问量汇总|业务负载/,
+  );
+  $("#projectSelect").value = "";
+  $("#projectSelect").dispatchEvent(new w.Event("change"));
   click("page", 6);
   click("configure");
   const mode = $("#sourceform [name=mode]");
@@ -288,7 +328,7 @@ const submit = (s) =>
   await until(() => $("dialog pre"));
   assert.match($("dialog pre").textContent, /new-project/);
   console.log(
-    "PASS: login, rotation, preview, import, edit, 9 panels + intel / asset assessment + project creation / domain / batch / reports / 9 monitoring views and access audit, discovery review, dual routing, detail",
+    "PASS: login, rotation, preview, import, edit, 12 panels + layers / launch / journal / IP rules / trials / conditional reports / intel / asset assessment + project creation / domain / batch / reports / 9 monitoring views and access audit, discovery review, dual routing, detail",
   );
 })()
   .catch((e) => {

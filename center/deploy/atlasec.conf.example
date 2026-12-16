@@ -1,0 +1,40 @@
+# AtlasSecOps 主配置文件（默认路径 /opt/atlasec/conf/atlasec.conf）
+# 修改后执行：atlasec -t && atlasec -s reload
+
+[server]
+bind = 127.0.0.1:4186
+workers = 1
+threads = 4
+local_login = 1
+atlas_secure = 0
+
+[checks]
+atlas_site_checks = 1
+atlas_checks = 0
+atlas_intel = 1
+atlas_live = 0
+atlas_allow_file = /opt/atlasec/conf/allow.txt
+
+[prometheus]
+prom_config_root = /opt/atlasec/conf/prom-config
+prom_original_root = /usr/local/prometheus
+prom_allowed_urls =
+prom_url =
+prom_token =
+prom_interval = 60
+prom_ca =
+
+[notifications]
+# Telegram / WhatsApp / 入站 Webhook Token / 告警抑制均在后台网页配置并写入数据库
+whatsapp_daily_limit = 100
+telegram_daily_limit = 100
+message_limit = 800
+repeat_seconds = 3600
+
+[tokens]
+# 如需外部系统推送访问日志或监控指标，可在此填写对应 Bearer Token
+telemetry_token =
+findings_token =
+edge_token =
+metrics_token =
+trusted_proxies =
