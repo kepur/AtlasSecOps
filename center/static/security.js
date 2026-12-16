@@ -280,29 +280,63 @@ const levelBadge = (lvl) =>
   );
 function baselinePanel(d, a) {
   const scans = d.baselineScans || [];
-  const body = scans.length
-    ? table(
-        ["时间", "目标", "状态", "摘要", "通过 / 警告 / 风险", "操作"],
-        scans.map((r, idx) => [
-          tm(r.ts),
-          esc(r.target),
-          badge(
-            { queued: "排队中", running: "核查中", done: "完成", error: "失败" }[r.state] || r.state,
-            r.state === "done" ? (r.fail ? "red" : "green") : r.state === "error" ? "amber" : "blue",
-          ),
-          esc(r.summary),
-          `${r.passed} / ${r.warn} / ${r.fail}`,
-          (r.findings?.length ? link("查看明细", "secBaselineDetail", idx) : "—") +
-            (r.findings?.length && r.state === "done" && intelEdit()
-              ? "　" + link("对比复测", "secRetestBaseline", r.id)
-              : ""),
-        ]),
+  const latestDone = scans.find((s) => s.state === "done" && s.findings?.length);
+  const layerNameMap = {
+    network: "L3/L4 网络·CDN",
+    platform: "L5 系统·K8s",
+    runtime: "L6 中间件·框架",
+    web: "L7 Web安全",
+  };
+  const inlineFindings = latestDone
+    ? "<h3>最新完成扫描明细（" +
+      esc(latestDone.layerLabel || "全局扫描") +
+      " · " +
+      esc(latestDone.summary) +
+      "）</h3>" +
+      table(
+        ["层级", "分类", "检查项", "结果", "实际响应", "结论与建议"],
+        [...latestDone.findings]
+          .sort(
+            (x, y) =>
+              ({ fail: 0, warn: 1, pass: 2 }[x.level] ?? 9) -
+              ({ fail: 0, warn: 1, pass: 2 }[y.level] ?? 9),
+          )
+          .map((f) => [
+            badge(layerNameMap[f.layer] || f.layer, "blue"),
+            esc(f.category),
+            esc(f.item),
+            levelBadge(f.level),
+            esc(f.actual),
+            esc(f.detail),
+          ]),
       )
-    : '<p class="muted">尚未运行基线核查。点击右上角「基线与暴露面核查」可逐项验证 /.git、/.env、/actuator、/package.json、/composer.json、/requirements.txt、/@vite/client、SourceMap、调试堆栈、TRACE 及安全响应头。</p>';
+    : "";
+  const body =
+    (scans.length
+      ? table(
+          ["时间", "层级", "目标", "状态", "摘要", "通过 / 警告 / 风险", "操作"],
+          scans.map((r, idx) => [
+            tm(r.ts),
+            badge(r.layerLabel || r.layer || "全局", "blue"),
+            esc(r.target),
+            badge(
+              { queued: "排队中", running: "扫描中", done: "完成", error: "失败" }[r.state] || r.state,
+              r.state === "done" ? (r.fail ? "red" : "green") : r.state === "error" ? "amber" : "blue",
+            ),
+            esc(r.summary),
+            `${r.passed} / ${r.warn} / ${r.fail}`,
+            (r.findings?.length ? link("全部明细", "secBaselineDetail", idx) : "—") +
+              (r.findings?.length && r.state === "done" && intelEdit()
+                ? "　" + link("对比复测", "secRetestBaseline", r.id)
+                : ""),
+          ]),
+        )
+      : '<p class="muted">尚未运行扫描。点击上方「全局扫描」或任意层级按钮，即可立即检查网络/TLS、Kubernetes、前后端框架、Web 安全及 CDN/IP 伪造边界。</p>') +
+    inlineFindings;
   return panel(
-    "敏感路径 / 危险方法 / 安全头基线核查",
+    "全局与分层安全扫描结果",
     body,
-    canEdit() && a ? btn("立即核查", "secBaselineRun", a.id, "primary") : "",
+    canEdit() && a ? btn("立即全局扫描", "secBaselineRun", a.id, "primary") : "",
   );
 }
 function retestPanel(d) {
@@ -412,10 +446,16 @@ function layerView(d, a) {
     "　" +
     esc(summary) +
     '</div><div class="actions">' +
-    link("XFF 核验", "secXffAsset", a.id) +
-    link("接口测试", "page", 11) +
-    (canEdit() ? btn("基线与暴露面核查", "secBaselineRun", a.id) : "") +
-    (canEdit() ? btn("开始扫描", "secStart", a.id, "primary") : "") +
+    (canEdit()
+      ? btn("全局扫描 (L3–L7 + IP边界)", "secStart", a.id, "primary") +
+        btn("L3/L4 网络", "secBaselineLayer", "network") +
+        btn("L5 系统与环境", "secBaselineLayer", "platform") +
+        btn("Kubernetes", "secBaselineLayer", "k8s") +
+        btn("L6 中间件/框架", "secBaselineLayer", "runtime") +
+        btn("L7 Web安全", "secBaselineLayer", "web") +
+        btn("CDN / IP伪造核查", "secBaselineLayer", "cdn")
+      : "") +
+    link("XFF 日志", "secXffAsset", a.id) +
     "</div></div>" +
     '<div class="cards">' +
     card("DNS 耗时", fmt(a.dns, " ms"), "最近一次解析", 0, "blue") +
@@ -482,6 +522,11 @@ function layerView(d, a) {
     "</div>" +
     baselinePanel(d, a) +
     retestPanel(d) +
+    panel(
+      "外部扫描结果 · Nuclei / OWASP ZAP",
+      scannerTable(d),
+      intelEdit() ? btn("导入扫描结果", "secScannerImport", "", "primary") : "",
+    ) +
     panel("当前资产评估", riskList(d.risks), link("接入报告", "findings"))
   );
 }
@@ -536,9 +581,9 @@ function ipView(d) {
     esc(d.proxyError || "已配置 " + d.proxyCount + " 个可信代理网段") +
     "　·　" +
     (d.edge ? "已配置采集令牌" : "未配置采集令牌") +
-    "　·　本页核验已有日志；虚拟 DNS 与主动回源探测请前往「主动验证」" +
+    "　·　此处可管理 CDN 厂商网段与转发日志边界，并在「分层扫描」直接执行全层与 IP 伪造边界核查" +
     '</span><div class="actions">' +
-    btn("虚拟 DNS / 主动验证", "page", 12) +
+    btn("前往分层扫描", "page", 9) +
     (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
     (intelEdit() ? btn("Nginx / ip.map 审计", "secNginxAudit") : "") +
     btn("规则自测", "secTest") +
@@ -830,7 +875,7 @@ async function securityPage() {
       secTimer = setTimeout(() => {
         if (root.isConnected && !dlg.open)
           reload().catch((e) => toast(e.message));
-      }, 3500);
+      }, 2000);
     }
   } catch (e) {
     if (root.isConnected) root.textContent = e.message;
@@ -942,9 +987,9 @@ async function securityAction(action, id) {
           .map((r) => r.id);
     if (!ids.length) throw Error("请先勾选需要扫描的已授权域名");
     await api("probe-now", { ids: ids.slice(0, 50) });
-    if (ids.length === 1)
-      await api("baseline-scan", { id: ids[0], layer: "all" }).catch(() => {});
-    toast("已提交 " + Math.min(ids.length, 50) + " 个域名的立即扫描请求");
+    for (const aid of ids.slice(0, 10))
+      await api("baseline-scan", { id: aid, layer: "all" }).catch(() => {});
+    toast("已启动 " + Math.min(ids.length, 50) + " 个域名的全局扫描（L3–L7 / K8s / IP边界）");
     return;
   }
   if (action === "secBaselineLayer") {

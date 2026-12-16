@@ -134,13 +134,13 @@ function domainModal(batch = false, asset = null) {
       await reload();
       if (v.authorize && state.siteChecks && result.ids?.length) {
         api("probe-now", { ids: result.ids.slice(0, 50) }).catch(() => {});
-        if (result.ids.length === 1)
-          api("baseline-scan", { id: result.ids[0], layer: "all" }).catch(() => {});
+        for (const aid of result.ids.slice(0, 10))
+          api("baseline-scan", { id: aid, layer: "all" }).catch(() => {});
       }
       toast(
         (asset ? "已保存" : "已添加 " + result.count + " 个域名") +
           (result.skipped ? "，跳过 " + result.skipped + " 个重复项" : "") +
-          (v.authorize && state.siteChecks ? "，已触发立即扫描与四层基线核查" : ""),
+          (v.authorize && state.siteChecks ? "，已自动启动全局扫描（L3–L7 / K8s / IP边界）" : ""),
       );
     },
   );
@@ -240,7 +240,7 @@ function showDomains() {
                   : "—",
               ]
             : []),
-          (r.managed ? btn("XFF 核验", "secXffAsset", r.id, "quickScan") + " " : "") + link(
+          link(
             r.managed
               ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
               : r.target,
@@ -262,9 +262,11 @@ function showDomains() {
           ...(write
             ? [
                 (r.managed
-                  ? btn("开始扫描", "secStart", r.id, "primary quickScan") +
-                    "　" +
-                    link("扫描记录", "secOpen", r.id) +
+                  ? btn("全局扫描", "secStart", r.id, "primary quickScan") +
+                    ' <select class="layerPick" aria-label="指定层扫描" data-asset-id="' +
+                    esc(r.id) +
+                    '"><option value="">按层扫描…</option><option value="network">L3/L4 网络与TLS</option><option value="platform">L5 系统与环境</option><option value="k8s">Kubernetes 专项</option><option value="runtime">L6 中间件与框架</option><option value="web">L7 Web 安全</option><option value="cdn">CDN / IP 伪造边界</option></select>　' +
+                    link("结果", "secOpen", r.id) +
                     "　" +
                     link("详情", "detail", r.id) +
                     "　"
@@ -294,6 +296,34 @@ function showDomains() {
   if ($("#allDomains"))
     $("#allDomains").onchange = (e) =>
       all("[name=selected]").forEach((x) => (x.checked = e.target.checked));
+  all(".layerPick").forEach((sel) => {
+    sel.onchange = async () => {
+      const layer = sel.value,
+        assetId = sel.dataset.assetId;
+      sel.value = "";
+      if (!layer || !assetId) return;
+      const asset = state.assets.find((x) => x.id === assetId);
+      if (!asset) return;
+      if (!asset.approved) {
+        if (me.role !== "admin") throw Error("请管理员先授权该域名");
+        await api("domains", {
+          project: asset.project,
+          id: asset.id,
+          note: asset.name || "",
+          revision: state.revision,
+          authorize: true,
+        });
+        state = await api("state");
+      }
+      await api("baseline-scan", { id: assetId, layer });
+      secProject = asset.project;
+      secAsset = assetId;
+      secWait = { id: assetId, previous: asset.ts || 0, start: Date.now() };
+      page = 9;
+      render();
+      toast("已启动指定层级扫描，正在实时刷新结果…");
+    };
+  });
 }
 function projectPage() {
   if (currentProject && !projectChoices().includes(currentProject))

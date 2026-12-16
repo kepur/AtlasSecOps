@@ -544,10 +544,10 @@ function render() {
   const s = state,
     admin = me.role === "admin",
     running = Date.now() / 1000 - s.worker < 15;
-  $("nav").innerHTML = [0, 1, 9, 10, 11, 12, 2, 8, 7, 3, 4, 6, 5]
+  $("nav").innerHTML = [0, 1, 9, 10, 11, 2, 8, 7, 3, 4, 6, 5]
     .map((i) =>
       btn(
-        icon([0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 12][i]) + pages[i],
+        icon([0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13][i] ?? 2) + pages[i],
         "page",
         i,
         i === page ? "active" : "",

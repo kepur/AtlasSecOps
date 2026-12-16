@@ -468,6 +468,66 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(items["Content-Security-Policy (XSS 缓解)"]["level"], "warn")
         self.assertTrue(any("Django Debug 页面" in k and v["level"] == "fail" for k, v in items.items()))
 
+        # K8s layer and CDN/IP boundary layer + finish() XFF/policy correlation
+        def k8s_cdn_req(_addr, _host, _netloc, _scheme, _port, method, path):
+            if path == "/":
+                return (
+                    200,
+                    {
+                        "cf-ray": "123456-SJC",
+                        "access-control-allow-origin": "*",
+                        "access-control-allow-credentials": "true",
+                        "set-cookie": "sid=xyz; Path=/",
+                    },
+                    "<html>ok</html>",
+                    "TLSv1.3",
+                )
+            if path == "/metrics":
+                return 200, {"content-type": "text/plain"}, "# HELP go_goroutines Number of goroutines\n", ""
+            if path == "/version":
+                return 200, {"content-type": "application/json"}, '{"gitVersion":"v1.29.0","goVersion":"go1.21"}', ""
+            return 404, {"content-type": "text/plain"}, "not found", ""
+
+        with (
+            patch.object(baseline_audit, "_resolve_public", return_value=(2, 1, 6, "", ("93.184.216.34", 443))),
+            patch.object(baseline_audit, "_single_request", side_effect=k8s_cdn_req),
+        ):
+            k8s_rep = baseline_audit.run_probe("https://k8s.example.org/", "k8s")
+            cdn_rep = baseline_audit.run_probe("https://k8s.example.org/", "cdn")
+        k8s_items = {f["item"]: f for f in k8s_rep["findings"]}
+        self.assertEqual(k8s_items["/metrics"]["level"], "fail")
+        self.assertEqual(k8s_items["/version"]["level"], "fail")
+        self.assertTrue(all(f["tag"] in ("k8s", "container") for f in k8s_rep["findings"]))
+        cdn_items = {f["item"]: f for f in cdn_rep["findings"]}
+        self.assertEqual(cdn_items["CDN 边缘响应识别"]["level"], "pass")
+        self.assertIn("Cloudflare", cdn_items["CDN 边缘响应识别"]["actual"])
+        self.assertEqual(cdn_items["CORS 策略 (ACAO / ACAC)"]["level"], "fail")
+        self.assertEqual(cdn_items["Set-Cookie 安全属性"]["level"], "warn")
+
+        # Enqueue and finish CDN layer scan, checking DB XFF/policy correlation
+        with database(True) as db:
+            db.execute("DELETE FROM baseline_scans")
+            db.execute(
+                """INSERT INTO xff_evidence(asset_id,project,target,env,entry,ts,origin,rid,outcome,present,boundary,compared,status,recomputed_ts,raw_meta,detail)
+                   VALUES(?,?,?,?,?,?,?,?,?,1,1,1,200,0,'{}','{}')""",
+                (self.key, "支付", "https://example.org/", "", "", now(), "edge", "r-200", "review"),
+            )
+        res_cdn = self.post("baseline-scan", {"id": self.key, "layer": "cdn"})
+        self.assertEqual(res_cdn.status_code, 200, res_cdn.data)
+        with (
+            patch.object(baseline_audit, "_resolve_public", return_value=(2, 1, 6, "", ("93.184.216.34", 443))),
+            patch.object(baseline_audit, "_single_request", side_effect=k8s_cdn_req),
+        ):
+            with database(True) as db:
+                scan_cdn = baseline_audit.claim(db)
+            rep_cdn = baseline_audit.run_probe(scan_cdn["target"], scan_cdn["layer"])
+            with database(True) as db:
+                baseline_audit.finish(db, scan_cdn, rep_cdn)
+        latest_cdn = self.get(f"security?asset={self.key}")["baselineScans"][0]
+        cdn_fin = {f["item"]: f for f in latest_cdn["findings"]}
+        self.assertEqual(cdn_fin["IP 伪造放行日志核验 (7 天)"]["level"], "fail")
+        self.assertEqual(cdn_fin["可信代理策略边界"]["level"], "warn")
+
     def test_nginx_and_ipmap_audit(self):
         # Empty rejected
         self.assertEqual(self.post("nginx-audit", {"text": "  "}).status_code, 400)

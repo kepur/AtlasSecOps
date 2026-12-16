@@ -8,6 +8,8 @@ import socket
 import ssl
 from urllib.parse import urlsplit
 
+import cdn_nodes
+import ip_audit
 import projects
 import sources
 from checks import event, public_ip
@@ -20,12 +22,24 @@ TIMEOUT = 4
 NONEXISTENT_PATH = "/_atlas_baseline_404_probe_check"
 
 LAYER_LABELS = {
-    "all": "全四层基线核查",
+    "all": "全维度全局扫描",
     "network": "L3/L4 网络与传输层",
     "platform": "L5 系统、容器与环境层",
+    "k8s": "Kubernetes / 容器专项",
     "runtime": "L6 中间件、语言与框架层",
     "web": "L7 Web 应用与防护层",
+    "cdn": "CDN 与 IP 伪造边界核查",
 }
+
+CDN_SIGNAL_HEADERS = (
+    ("cf-ray", "Cloudflare"),
+    ("eo-log-uuid", "腾讯云 EdgeOne"),
+    ("ali-swift-global-savetime", "阿里云 CDN"),
+    ("x-amz-cf-id", "AWS CloudFront"),
+    ("fastly-debug-digest", "Fastly"),
+    ("x-azure-ref", "Azure Front Door / CDN"),
+    ("x-ws-request-id", "网宿 CDN"),
+)
 
 SENSITIVE_PATHS = [
     # L5 系统、容器与环境层
@@ -36,6 +50,10 @@ SENSITIVE_PATHS = [
     ("platform", "env", "环境与凭据配置", "/.aws/credentials", re.compile(r"\[default\]|aws_access_key_id", re.I)),
     ("platform", "k8s", "容器与编排凭据", "/.kube/config", re.compile(r"\b(apiVersion|clusters|kubeconfig|contexts)\b", re.I)),
     ("platform", "container", "容器与编排凭据", "/.docker/config.json", re.compile(r'"auths"\s*:', re.I)),
+    ("platform", "k8s", "Kubernetes / 指标暴露", "/metrics", re.compile(r"^#\s*(?:HELP|TYPE)\s+[a-zA-Z0-9_:]+", re.M)),
+    ("platform", "k8s", "Kubernetes API / 版本信息", "/version", re.compile(r'"gitVersion"\s*:|"goVersion"\s*:', re.I)),
+    ("platform", "container", "容器编排定义泄露", "/docker-compose.yml", re.compile(r"^\s*services\s*:", re.M)),
+    ("platform", "container", "容器构建脚本泄露", "/Dockerfile", re.compile(r"^\s*FROM\s+[^\s]+", re.M)),
     # L6 中间件与服务器层
     ("runtime", "nginx", "Web 服务器配置", "/nginx.conf", re.compile(r"\b(http|server|location)\s*\{")),
     ("runtime", "java", "Java / Spring 端点", "/actuator", re.compile(r'"_links"|"status"\s*:', re.I)),
@@ -106,7 +124,7 @@ def _single_request(addr_info, hostname: str, netloc: str, scheme: str, port: in
 
 def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[str]):
     items = []
-    if "network" in wanted:
+    if "network" in wanted or "cdn" in wanted:
         if scheme != "https":
             items.append(("network", "tls", "协议与传输", "HTTPS 加密", "fail", scheme.upper(), "未启用 HTTPS，明文传输存在窃听与篡改风险"))
         elif tls_ver in ("TLSv1", "TLSv1.1", "SSLv3"):
@@ -114,16 +132,30 @@ def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[
         else:
             items.append(("network", "tls", "协议与传输", "TLS 协议版本", "pass", tls_ver or "HTTPS", "传输协议安全"))
 
+        detected = [label for hdr, label in CDN_SIGNAL_HEADERS if hdr in hdrs]
+        via = hdrs.get("via", "")
+        xcache = hdrs.get("x-cache", "")
+        edge_detail = "、".join(detected) if detected else (f"Via/Cache ({(via or xcache)[:60]})" if (via or xcache) else "未识别公开 CDN 头")
+        items.append((
+            "network",
+            "cdn",
+            "CDN 与边缘边界",
+            "CDN 边缘响应识别",
+            "pass" if (detected or via or xcache) else "warn",
+            edge_detail,
+            "已识别前置 CDN/缓存层，需同步在 Nginx 配置 set_real_ip_from 信任代理网段" if (detected or via or xcache) else "未检测到常见 CDN 边缘响应头，若站点直连源站请确认防绕过与回源白名单",
+        ))
+
     server_hdr = hdrs.get("server", "")
     powered = hdrs.get("x-powered-by", "")
-    if "platform" in wanted or "runtime" in wanted:
+    if "platform" in wanted or "runtime" in wanted or "cdn" in wanted:
         leaks = []
         if server_hdr and re.search(r"/\d+\.\d+", server_hdr):
             leaks.append(f"Server: {server_hdr}")
         if powered:
             leaks.append(f"X-Powered-By: {powered}")
         items.append((
-            "runtime" if "runtime" in wanted else "platform",
+            "runtime" if "runtime" in wanted else ("network" if "cdn" in wanted else "platform"),
             "info_leak",
             "信息泄露",
             "服务端版本号隐藏",
@@ -131,6 +163,25 @@ def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[
             "; ".join(leaks) if leaks else (server_hdr or "已隐藏"),
             "建议关闭 server_tokens 并移除 X-Powered-By" if leaks else "未暴露精确版本",
         ))
+
+    if "web" in wanted or "cdn" in wanted:
+        acao = hdrs.get("access-control-allow-origin", "").strip()
+        acac = hdrs.get("access-control-allow-credentials", "").strip().lower()
+        if acao == "*" and acac == "true":
+            items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO / ACAC)", "fail", f"{acao} + credentials=true", "存在高危通配符跨域且允许携带凭据，请收敛可信 Origin 白名单"))
+        elif acao == "*":
+            items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO)", "warn", acao, "CORS 允许任意来源访问，如非纯公开静态资源建议收敛白名单"))
+
+        set_cookie = hdrs.get("set-cookie", "")
+        if set_cookie:
+            sc_low = set_cookie.lower()
+            missing_flags = [
+                flag
+                for flag, pat in (("HttpOnly", "httponly"), ("Secure", "secure") if scheme == "https" else ())
+                if pat not in sc_low
+            ]
+            if missing_flags:
+                items.append(("web", "access", "会话安全基线", "Set-Cookie 安全属性", "warn", "缺少 " + "/".join(missing_flags), "建议为敏感会话 Cookie 配置 HttpOnly 与 Secure（HTTPS）"))
 
     if "web" in wanted:
         hsts = hdrs.get("strict-transport-security", "")
@@ -254,7 +305,12 @@ def _inspect_debug_trace(path: str, body: str, wanted: set[str], seen: set[str])
 def run_probe(target: str, layer: str = "all") -> dict:
     if layer not in LAYER_LABELS:
         layer = "all"
-    wanted = {"network", "platform", "runtime", "web"} if layer == "all" else {layer}
+    if layer == "all":
+        wanted = {"network", "platform", "runtime", "web", "cdn"}
+    elif layer == "k8s":
+        wanted = {"k8s"}
+    else:
+        wanted = {layer}
     u = urlsplit(target)
     port = u.port or (443 if u.scheme == "https" else 80)
     try:
@@ -381,7 +437,12 @@ def run_probe(target: str, layer: str = "all") -> dict:
             pass
 
     # Sensitive path exposure checks for selected layers
-    target_paths = [p for p in SENSITIVE_PATHS if p[0] in wanted]
+    if layer == "k8s":
+        target_paths = [p for p in SENSITIVE_PATHS if p[1] in ("k8s", "container")]
+    elif layer == "cdn":
+        target_paths = []
+    else:
+        target_paths = [p for p in SENSITIVE_PATHS if p[0] in wanted]
     if target_paths:
         spa_fallback = False
         spa_sample = ""
@@ -525,7 +586,108 @@ def claim(db):
     return dict(row)
 
 
+def _cdn_ip_audit_findings(db, scan: dict):
+    items = []
+    project = scan.get("project", "")
+    asset_id = scan.get("asset_id", "")
+    _, assets = config(db)
+    env_val = (assets.get(asset_id) or {}).get("env", "")
+    nets, pmeta = ip_audit.resolve_policy(db, project, env_val, "")
+    if nets:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "可信代理策略边界",
+            "level": "pass",
+            "actual": f"{len(nets)} 个网段 ({pmeta.get('scopeLabel', '全局')})",
+            "detail": "已配置可信代理/CDN CIDR 边界，可隔离非可信来源的 XFF/真实 IP 头",
+        })
+    else:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "可信代理策略边界",
+            "level": "warn",
+            "actual": "未配置可信网段",
+            "detail": "未为该资产配置可信代理 CIDR，网关与 Nginx 无法分辨外部伪造 XFF / Real-IP 头，请在「防伪造 IP」同步 CDN 网段",
+        })
+
+    cdn_registered = cdn_nodes.active_for_profile(db, project)
+    items.append({
+        "layer": "network",
+        "tag": "cdn",
+        "category": "CDN 与 IP 伪造边界",
+        "item": "已绑定 CDN 节点规则",
+        "level": "pass" if cdn_registered else "warn",
+        "actual": f"{len(cdn_registered)} 个启用节点" if cdn_registered else "0 个节点",
+        "detail": "已登记 CDN 厂商节点与真实 IP 头规则" if cdn_registered else "建议在「防伪造 IP」导入所接入 CDN 厂商规则，以对齐真实 IP 取值头",
+    })
+
+    since = now() - 7 * 86400
+    stats = db.execute(
+        """SELECT count(*) total,
+                  sum(outcome='review') flagged,
+                  sum(outcome='review' AND status=200) review200
+           FROM xff_evidence WHERE asset_id=? AND ts>=?""",
+        (asset_id, since),
+    ).fetchone()
+    total = int(stats["total"] or 0)
+    flagged = int(stats["flagged"] or 0)
+    review200 = int(stats["review200"] or 0)
+    if review200 > 0:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造放行日志核验 (7 天)",
+            "level": "fail",
+            "actual": f"异常放行 200 共 {review200} 条 / 共 {total} 条",
+            "detail": "存在携带回环或不可信 XFF 仍返回 HTTP 200 的记录，请立即核查 Nginx ip.map 与 set_real_ip_from 规则",
+        })
+    elif flagged > 0:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造日志核验 (7 天)",
+            "level": "warn",
+            "actual": f"待复核 {flagged} 条 / 共 {total} 条",
+            "detail": "最近 7 天 XFF 日志存在异常链或不一致待复核记录",
+        })
+    elif total > 0:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造日志核验 (7 天)",
+            "level": "pass",
+            "actual": f"{total} 条日志均正常",
+            "detail": "最近 7 天转发日志未检出伪造 IP 放行风险",
+        })
+    else:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造日志核验 (7 天)",
+            "level": "warn",
+            "actual": "暂未接入转发日志",
+            "detail": "已完成线上响应与代理策略边界检查；如需验证应用实际 IP 取值是否被跳过，可导入 Nginx/Elastic 日志",
+        })
+    return items
+
+
 def finish(db, scan: dict, result: dict):
+    if result.get("state") == "done" and scan.get("layer") in ("all", "cdn"):
+        extra = _cdn_ip_audit_findings(db, scan)
+        result["findings"] = list(result.get("findings") or []) + extra
+        result["passed"] = sum(1 for f in result["findings"] if f["level"] == "pass")
+        result["warn"] = sum(1 for f in result["findings"] if f["level"] == "warn")
+        result["fail"] = sum(1 for f in result["findings"] if f["level"] == "fail")
+        label = LAYER_LABELS.get(scan.get("layer", "all"), "基线核查")
+        result["summary"] = f"[{label}] 通过 {result['passed']} / 警告 {result['warn']} / 风险 {result['fail']}"
     db.execute(
         """UPDATE baseline_scans SET ts=?, state=?, summary=?, passed=?, warn=?, fail=?, findings=? WHERE id=?""",
         (
