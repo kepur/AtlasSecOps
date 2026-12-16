@@ -45,7 +45,7 @@ def database(write=False):
 def init():
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with database() as db:
-        if db.execute("PRAGMA user_version").fetchone()[0] > 9:
+        if db.execute("PRAGMA user_version").fetchone()[0] > 10:
             raise RuntimeError("数据库版本过高")
         db.executescript((ROOT / "schema.sql").read_text())
     with database(True) as db:

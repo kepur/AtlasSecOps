@@ -485,17 +485,65 @@ function layerView(d, a) {
     panel("当前资产评估", riskList(d.risks), link("接入报告", "findings"))
   );
 }
+function cdnNodePanel(d) {
+  const nodes = d.cdnNodes || [];
+  const catalog = d.cdnCatalog || [];
+  const nodeTable = nodes.length
+    ? table(
+        ["名称 / 厂商", "范围", "虚拟 DNS 节点 IP", "节点 Host", "自动真实 IP 头", "状态", "操作"],
+        nodes.map((n) => [
+          esc(n.name) + "<br><small>" + esc(n.vendorLabel || n.vendor) + "</small>",
+          esc(n.project || "全部项目"),
+          esc(n.connect_ip || "—"),
+          esc(n.node_host || "—"),
+          "<code>" + esc((n.headers || []).join("、")) + "</code>",
+          badge(n.enabled ? "已启用" : "已停用", n.enabled ? "green" : ""),
+          me.role === "admin"
+            ? link(n.enabled ? "停用" : "启用", "secCdnToggle", n.id) +
+              " " +
+              link("删除", "secCdnDel", n.id)
+            : "仅管理员",
+        ]),
+      )
+    : '<p class="muted">尚未添加自定义 CDN 节点。添加后可在授权隔离环境中通过虚拟 DNS 绑定节点 IP 并自动附带对应真实 IP 头探测。</p>';
+  const presetTable = catalog.length
+    ? "<details><summary>内置常见 CDN 厂商与真实 IP 头规则库（" +
+      catalog.length +
+      " 家）</summary>" +
+      table(
+        ["厂商", "真实 IP 头", "边缘域名模式", "操作"],
+        catalog.map((c) => [
+          esc(c.label),
+          "<code>" + esc((c.headers || []).join("、")) + "</code>",
+          "<code>" + esc(c.host_hint || "—") + "</code>",
+          me.role === "admin"
+            ? link("快速添加节点", "secCdnPreset", c.vendor) +
+              (c.cidrs ? " " + link("同步网段为代理策略", "secCdnSync", c.vendor) : "")
+            : "—",
+        ]),
+      ) +
+      "</details>"
+    : "";
+  return panel(
+    "常见 CDN 节点与虚拟 DNS 绑定库",
+    nodeTable + presetTable,
+    me.role === "admin" ? btn("添加 CDN 节点", "secCdnAdd", "", "primary") : "",
+  );
+}
 function ipView(d) {
   return (
     '<div class="info line"><span>' +
     esc(d.proxyError || "已配置 " + d.proxyCount + " 个可信代理网段") +
     "　·　" +
     (d.edge ? "已配置采集令牌" : "未配置采集令牌") +
+    "　·　本页核验已有日志；虚拟 DNS 与主动回源探测请前往「主动验证」" +
     '</span><div class="actions">' +
+    btn("虚拟 DNS / 主动验证", "page", 12) +
     (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
     (intelEdit() ? btn("Nginx / ip.map 审计", "secNginxAudit") : "") +
     btn("规则自测", "secTest") +
     "</div></div>" +
+    cdnNodePanel(d) +
     xffPanel(d.addresses.xff) +
     policyPanel(d) +
     panel(
@@ -599,7 +647,9 @@ function labProfileTable(d) {
         (p.paramCount ? "<br>" + esc(p.paramNames.join("、")) : ""),
       esc((p.uriParams || []).join("、") || "默认") +
         (p.cdnHosts?.length
-          ? "<br>Host：" + esc(p.cdnHosts.join("、"))
+          ? "<br>节点：" +
+            esc(p.cdnHosts.join("、")) +
+            (p.virtualDnsCount ? "（虚拟 DNS " + p.virtualDnsCount + " 个）" : "")
           : ""),
       p.hasLogin
         ? badge("登录后", "green")
@@ -692,10 +742,11 @@ function scannerTable(d) {
 }
 function labView(d) {
   return (
-    '<div class="info line"><span>仅对配置声明的隔离授权域名发送低频单线程请求；不保存响应正文、凭据或 Cookie。检测结果仅作为证据候选，需人工复核。</span></div>' +
+    '<div class="info line"><span>仅对配置声明的隔离授权域名发送低频单线程请求；绑定虚拟 DNS 将直接连接所选公网 CDN 节点 IP 并保持目标域名 Host 与 SNI。检测结果仅作为证据候选，需人工复核。</span></div>' +
+    cdnNodePanel(d) +
     panel(
       "IP 伪造主动验证与输入注入验证",
-      "<p>向沙箱接口发送伪造 X-Forwarded-For / CF-Connecting-IP 等头、URI IP 参数及 CDN 节点 Host 请求，检测响应回显或访问限制绕过；并对查询、表单与 JSON 中枚举出的参数逐项验证 SQL 注入（含布尔与时间盲注）、XSS、模板注入、路径遍历和命令注入。</p>" +
+      "<p>向沙箱接口发送伪造 X-Forwarded-For / CF-Connecting-IP 等头、URI IP 参数及已关联 CDN 节点的虚拟 DNS 绑定请求，检测是否可跳过 IP 访问限制、回源隔离或回显伪造地址；并对查询、表单与 JSON 参数逐项验证 SQL 注入、XSS、模板注入、路径遍历与命令注入。</p>" +
         labProfileTable(d),
       link("配置示例", "secLabExample"),
     ) +
@@ -1260,6 +1311,66 @@ async function securityAction(action, id) {
         );
       },
     );
+  }
+  if (action === "secCdnAdd" || action === "secCdnPreset") {
+    if (!admin) return;
+    const preset =
+      action === "secCdnPreset"
+        ? (secData.cdnCatalog || []).find((c) => c.vendor === id)
+        : null;
+    const vendorOpts = [
+      ...(secData.cdnCatalog || []).map((c) => [c.vendor, c.label]),
+      ["custom", "自定义 CDN"],
+    ];
+    modal(
+      "添加 CDN 节点与虚拟 DNS 绑定",
+      '<div class="grid"><label>CDN 厂商<select name="vendor">' +
+        selectItems(vendorOpts, preset?.vendor || "cloudflare") +
+        '</select></label><label>节点名称<input name="name" maxlength="80" value="' +
+        esc(preset ? preset.label + " 节点" : "Cloudflare 节点") +
+        '" required></label><label>节点公网 IP（虚拟 DNS 连接目标）<input name="connect_ip" maxlength="64" placeholder="如 104.16.132.229（禁填内网 IP）"></label><label>或节点 CNAME / Host<input name="node_host" maxlength="200" placeholder="如 edge.cdn.cloudflare.net"></label><label class="full">自动携带的真实 IP 头（逗号分隔）<input name="headers" maxlength="200" value="' +
+        esc((preset?.headers || ["CF-Connecting-IP", "CF-Connection-IP"]).join(", ")) +
+        '"></label><label class="full">适用项目（留空对全部项目有效）<input name="project" maxlength="100" value="' +
+        esc(secProject) +
+        '"></label><p class="full">启用后，在「主动验证」针对授权隔离接口发起 IP 探测时，系统会自动通过虚拟 DNS 将请求连向此处公网节点 IP（保持目标 Host 与 SNI）并携带对应厂商真实 IP 头。</p></div>',
+      "保存节点",
+      async (v) => {
+        await api("cdn-nodes", v);
+        dlg.close();
+        securityPage();
+        toast("已添加 CDN 节点");
+      },
+    );
+    const vSel = $("#fields [name=vendor]");
+    if (vSel) {
+      vSel.onchange = () => {
+        const hit = (secData.cdnCatalog || []).find((c) => c.vendor === vSel.value);
+        if (hit) {
+          $("#fields [name=headers]").value = (hit.headers || []).join(", ");
+          $("#fields [name=name]").value = hit.label + " 节点";
+        }
+      };
+    }
+    return;
+  }
+  if (action === "secCdnToggle" && admin) {
+    await api("cdn-nodes", { toggle: +id });
+    securityPage();
+    return;
+  }
+  if (action === "secCdnDel" && admin) {
+    await api("cdn-nodes", { delete: +id });
+    securityPage();
+    toast("已删除 CDN 节点");
+    return;
+  }
+  if (action === "secCdnSync" && admin) {
+    const preset = (secData.cdnCatalog || []).find((c) => c.vendor === id);
+    if (!preset || !preset.cidrs) return;
+    await api("ip-audit/policies", { project: secProject, networks: preset.cidrs });
+    securityPage();
+    toast("已将 " + preset.label + " 官方参考网段同步至可信代理策略");
+    return;
   }
   if (action === "secScannerDetail") {
     const item = (secData.scannerResults || [])[+id];

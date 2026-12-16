@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+import cdn_nodes
 import projects
 import sources
 from checks import public_ip
@@ -230,12 +231,18 @@ def _ip_spec(raw):
     parsed = []
     for entry in hosts:
         if isinstance(entry, str):
-            host, headers = entry, None
-        elif isinstance(entry, dict) and set(entry) <= {"host", "headers"}:
-            host, headers = entry.get("host"), entry.get("headers")
+            host, connect_ip, headers = entry, "", None
+        elif isinstance(entry, dict) and set(entry) <= {"host", "connect_ip", "headers"}:
+            host = entry.get("host") or ""
+            connect_ip = entry.get("connect_ip") or ""
+            headers = entry.get("headers")
         else:
             raise ValueError()
-        if not isinstance(host, str) or not HOST_RE.fullmatch(host):
+        if host and (not isinstance(host, str) or not HOST_RE.fullmatch(host)):
+            raise ValueError()
+        if connect_ip:
+            connect_ip = cdn_nodes._validate_connect_ip(connect_ip)
+        if not host and not connect_ip:
             raise ValueError()
         if headers is not None:
             if (
@@ -248,7 +255,11 @@ def _ip_spec(raw):
             ):
                 raise ValueError()
             headers = tuple(headers)
-        parsed.append({"host": host, "headers": headers or cdn_headers(host)})
+        parsed.append({
+            "host": host,
+            "connect_ip": connect_ip,
+            "headers": headers or (cdn_headers(host) if host else ("X-Forwarded-For",)),
+        })
     return {
         "enabled": enabled,
         "uri_params": list(dict.fromkeys(uri_params)),
@@ -314,11 +325,38 @@ def _base_spec(profile):
     }
 
 
-def _planned(profile, kind):
+def _merged_cdn_nodes(profile, db_nodes=None):
+    merged_list = [dict(n, source="profile") for n in profile["ip"]["cdn_hosts"]]
+    seen = {
+        (n.get("connect_ip", ""), n.get("host", ""))
+        for n in merged_list
+    }
+    for d in db_nodes or []:
+        if not d.get("enabled", True):
+            continue
+        key = (d.get("connect_ip", ""), d.get("node_host", ""))
+        if key in seen or (not key[0] and not key[1]):
+            continue
+        seen.add(key)
+        merged_list.append(
+            {
+                "name": d.get("name") or d.get("vendorLabel") or d.get("vendor", "CDN"),
+                "host": d.get("node_host", ""),
+                "connect_ip": d.get("connect_ip", ""),
+                "headers": tuple(d.get("headers") or ("X-Forwarded-For",)),
+                "source": "db",
+            }
+        )
+        if len(merged_list) >= 10:
+            break
+    return merged_list
+
+
+def _planned(profile, kind, db_nodes=None):
     total = 1 if profile["login"] else 0
     if kind == "ip" and profile["ip"]["enabled"]:
         total += 1 + len(IP_HEADERS) + len(profile["ip"]["uri_params"])
-        total += sum(1 + len(node["headers"]) for node in profile["ip"]["cdn_hosts"])
+        total += sum(1 + len(node["headers"]) for node in _merged_cdn_nodes(profile, db_nodes))
     if kind == "input" and profile["params"]:
         total += 1 + len(profile["params"]) * INJECTION_TESTS
     return total
@@ -423,8 +461,11 @@ def profiles(db):
 
 
 def public_profiles(db):
+    all_nodes = cdn_nodes.list_nodes(db, enabled_only=True)
     result = []
     for p in profiles(db):
+        scoped_nodes = [n for n in all_nodes if not n["project"] or n["project"] == p["project"]][:8]
+        merged_cdn = _merged_cdn_nodes(p, scoped_nodes)
         result.append(
             {
                 "profile": p["profile"],
@@ -438,11 +479,12 @@ def public_profiles(db):
                 "paramNames": [item[0] for item in p["params"]],
                 "ipEnabled": p["ip"]["enabled"],
                 "uriParams": p["ip"]["uri_params"],
-                "cdnHosts": [node["host"] for node in p["ip"]["cdn_hosts"]],
+                "cdnHosts": [node.get("name") or node.get("host") or node.get("connect_ip") for node in merged_cdn],
+                "virtualDnsCount": sum(1 for node in merged_cdn if node.get("connect_ip") or node.get("source") == "db"),
                 "hasLogin": bool(p["login"]),
                 "hasHeaders": bool(p["headers"]),
-                "plannedIp": _planned(p, "ip") if p["ip"]["enabled"] else 0,
-                "plannedInput": _planned(p, "input") if p["params"] else 0,
+                "plannedIp": _planned(p, "ip", scoped_nodes) if p["ip"]["enabled"] else 0,
+                "plannedInput": _planned(p, "input", scoped_nodes) if p["params"] else 0,
             }
         )
     return result
@@ -468,7 +510,8 @@ def submit(db, actor, b):
         raise InputError("该配置未启用 IP 伪造验证")
     if kind == "input" and not p["params"]:
         raise InputError("该配置没有可枚举的注入参数")
-    planned = _planned(p, kind)
+    db_nodes = cdn_nodes.active_for_profile(db, p["project"])
+    planned = _planned(p, kind, db_nodes=db_nodes)
     if planned < 1 or planned > MAX_PLANNED:
         raise InputError("验证请求数量超出上限")
     if db.execute(
@@ -606,9 +649,20 @@ class Prober:
         return result
 
     def raw_request(self, req):
-        if self._addr_info is None:
-            self._addr_info = _resolve_public(self.host, self.port)
-        family, typ, proto, _, addr = self._addr_info
+        connect_ip = req.get("connect_ip", "")
+        connect_host = req.get("connect_host", "")
+        if connect_ip:
+            ip_obj = ipaddress.ip_address(connect_ip)
+            if not public_ip(ip_obj):
+                raise ProbeStop("解析地址超出允许范围")
+            family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+            typ, proto, addr = socket.SOCK_STREAM, 6, (connect_ip, self.port)
+        elif connect_host:
+            family, typ, proto, _, addr = _resolve_public(connect_host, self.port)
+        else:
+            if self._addr_info is None:
+                self._addr_info = _resolve_public(self.host, self.port)
+            family, typ, proto, _, addr = self._addr_info
         start = time.monotonic()
         with socket.socket(family, typ, proto) as sock:
             sock.settimeout(TIMEOUT)
@@ -616,7 +670,7 @@ class Prober:
             conn = http.client.HTTPConnection(self.host, self.port, timeout=TIMEOUT)
             if self.scheme == "https":
                 conn.sock = ssl.create_default_context().wrap_socket(
-                    sock, server_hostname=self.host
+                    sock, server_hostname=req.get("sni") or self.host
                 )
             else:
                 conn.sock = sock
@@ -717,6 +771,9 @@ class Prober:
             "headers": base_headers,
             "body": body,
             "host": spec.get("host"),
+            "sni": spec.get("sni", ""),
+            "connect_ip": spec.get("connect_ip", ""),
+            "connect_host": spec.get("connect_host", ""),
         }
         response = self.raw_request(req)
         self.sent += 1
@@ -783,7 +840,7 @@ def _finding(category, item, state, evidence, technique):
     }
 
 
-def probe_ip(prober, profile):
+def probe_ip(prober, profile, db_nodes=None):
     if not profile["ip"]["enabled"]:
         return {"findings": [], "checked": 0, "sent": prober.sent}
     base_spec = _base_spec(profile)
@@ -822,7 +879,86 @@ def probe_ip(prober, profile):
                         "uri_ip",
                     )
                 )
-        for host_index, node in enumerate(profile["ip"]["cdn_hosts"]):
+        for host_index, node in enumerate(_merged_cdn_nodes(profile, db_nodes)):
+            is_virtual = bool(node.get("connect_ip") or node.get("source") == "db")
+            if is_virtual:
+                conn_opts = (
+                    {"connect_ip": node["connect_ip"]}
+                    if node.get("connect_ip")
+                    else {"connect_host": node["host"]}
+                )
+                label = node.get("name") or node.get("host") or node.get("connect_ip")
+                target_addr = node.get("connect_ip") or node.get("host")
+                try:
+                    node_base = prober.send(dict(base_spec, **conn_opts))
+                    checked += 1
+                except ProbeStop:
+                    raise
+                except Exception:  # noqa: BLE001
+                    checked += 1
+                    findings.append(
+                        _finding(
+                            "CDN 虚拟 DNS 节点",
+                            f"{label} ({target_addr})",
+                            "review",
+                            "虚拟 DNS 节点连接或证书校验未通过，需人工核实节点路由",
+                            "cdn_virtual_dns",
+                        )
+                    )
+                    continue
+                if base["status"] in (401, 403) and 200 <= node_base["status"] < 400:
+                    findings.append(
+                        _finding(
+                            "CDN 虚拟 DNS 节点",
+                            f"{label} ({target_addr})",
+                            "risk",
+                            f"直连为 HTTP {base['status']}，虚拟 DNS 绑定节点后返回 {node_base['status']}，疑似可跳过 IP/回源访问控制",
+                            "cdn_virtual_dns",
+                        )
+                    )
+                elif 200 <= node_base["status"] < 300:
+                    findings.append(
+                        _finding(
+                            "CDN 虚拟 DNS 节点",
+                            f"{label} ({target_addr})",
+                            "review",
+                            f"虚拟 DNS 绑定节点返回 HTTP {node_base['status']}，请核实回源/节点白名单隔离",
+                            "cdn_virtual_dns",
+                        )
+                    )
+                elif node_base["status"] >= 500:
+                    findings.append(
+                        _finding(
+                            "CDN 虚拟 DNS 节点",
+                            f"{label} ({target_addr})",
+                            "review",
+                            f"虚拟 DNS 绑定节点返回 HTTP {node_base['status']}，需人工确认",
+                            "cdn_virtual_dns",
+                        )
+                    )
+                for header_index, header in enumerate(node["headers"]):
+                    sentinel = f"{SENTINEL}{50 + host_index * 4 + header_index}"
+                    response = prober.send(
+                        dict(
+                            base_spec,
+                            headers={**base_spec["headers"], header: sentinel},
+                            **conn_opts,
+                        )
+                    )
+                    checked += 1
+                    state, evidence = _ip_verdict(node_base, response, sentinel)
+                    if state:
+                        findings.append(
+                            _finding(
+                                "CDN 节点 IP 伪造",
+                                f"{label} · {header}",
+                                state,
+                                evidence,
+                                "cdn_ip",
+                            )
+                        )
+                continue
+
             node_base = prober.send(dict(base_spec, host=node["host"]))
             checked += 1
             if 200 <= node_base["status"] < 300:
@@ -1044,6 +1180,7 @@ def run(task):
     try:
         with database() as db:
             profile = resolve(db, task["profile"])
+            db_nodes = cdn_nodes.active_for_profile(db, profile["project"])
 
         def before():
             with database() as db:
@@ -1056,7 +1193,7 @@ def run(task):
         prober = Prober(profile, before=before)
         prober.login()
         if task["kind"] == "ip":
-            result = probe_ip(prober, profile)
+            result = probe_ip(prober, profile, db_nodes=db_nodes)
         else:
             result = probe_input(prober, profile)
         findings = result["findings"]

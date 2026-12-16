@@ -111,5 +111,13 @@ CREATE TABLE IF NOT EXISTS xff_recompute_runs(
  hours INTEGER NOT NULL DEFAULT 168,total INTEGER NOT NULL,updated INTEGER NOT NULL,
  unchanged INTEGER NOT NULL,requires_reimport INTEGER NOT NULL,detail TEXT NOT NULL DEFAULT '{}');
 CREATE INDEX IF NOT EXISTS xff_recompute_ts ON xff_recompute_runs(ts,id);
-PRAGMA user_version=9;
+CREATE TABLE IF NOT EXISTS cdn_nodes(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ project TEXT NOT NULL DEFAULT '',vendor TEXT NOT NULL DEFAULT 'custom',
+ name TEXT NOT NULL,node_host TEXT NOT NULL DEFAULT '',connect_ip TEXT NOT NULL DEFAULT '',
+ headers TEXT NOT NULL DEFAULT '[]',cidr_refs TEXT NOT NULL DEFAULT '',
+ enabled INTEGER NOT NULL DEFAULT 1,actor TEXT NOT NULL,ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cdn_node_scope ON cdn_nodes(project,enabled,id);
+PRAGMA user_version=10;
 COMMIT;

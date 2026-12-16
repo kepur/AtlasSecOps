@@ -543,6 +543,84 @@ class LabTests(unittest.TestCase):
             400,
         )
 
+    def test_cdn_nodes_and_virtual_dns_binding(self):
+        os.environ["ATLAS_LAB_TOKEN"] = "token-1"
+        self.addCleanup(os.environ.pop, "ATLAS_LAB_TOKEN", None)
+        # Built-in CDN catalog present
+        sec = self.get("security")
+        self.assertGreaterEqual(len(sec["cdnCatalog"]), 8)
+        self.assertTrue(any(c["vendor"] == "cloudflare" for c in sec["cdnCatalog"]))
+
+        # Private/loopback IPs rejected (SSRF guard)
+        self.assertEqual(
+            self.post(
+                "cdn-nodes",
+                {"vendor": "cloudflare", "name": "Bad Local", "connect_ip": "127.0.0.1"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.post(
+                "cdn-nodes",
+                {"vendor": "cloudflare", "name": "Bad Meta", "connect_ip": "169.254.169.254"},
+            ).status_code,
+            400,
+        )
+
+        # Non-admin denied
+        self.c.set_cookie("atlas", "security_analyst")
+        self.assertEqual(
+            self.post(
+                "cdn-nodes",
+                {"vendor": "cloudflare", "name": "CF Edge", "connect_ip": "104.16.132.229"},
+            ).status_code,
+            403,
+        )
+        self.c.set_cookie("atlas", "admin")
+
+        # Add valid Cloudflare CDN node with public Virtual DNS IP
+        added = self.post(
+            "cdn-nodes",
+            {
+                "vendor": "cloudflare",
+                "name": "CF Edge 1",
+                "connect_ip": "104.16.132.229",
+                "project": "甲",
+            },
+        )
+        self.assertEqual(added.status_code, 200, added.data)
+        sec2 = self.get("security")
+        self.assertEqual(len(sec2["cdnNodes"]), 1)
+        self.assertIn("CF-Connection-IP", sec2["cdnNodes"][0]["headers"])
+        self.assertGreaterEqual(sec2["labProfiles"][0]["virtualDnsCount"], 1)
+
+        # Probe with DB CDN node performs Virtual DNS connection and detects bypass
+        profile = dict(self.profile(), ip={"enabled": True, "uri_params": [], "cdn_hosts": []})
+        db_nodes = sec2["cdnNodes"]
+
+        def vdns_handler(req):
+            if req.get("connect_ip") == "104.16.132.229":
+                if req["headers"].get("CF-Connection-IP"):
+                    return response(200, "allowed " + req["headers"]["CF-Connection-IP"])
+                return response(200, "bypassed via cdn node")
+            return response(403, "origin forbidden")
+
+        res = lab.probe_ip(FakeProber(profile, vdns_handler), profile, db_nodes=db_nodes)
+        techniques = {f["technique"] for f in res["findings"]}
+        self.assertIn("cdn_virtual_dns", techniques)
+        self.assertIn("cdn_ip", techniques)
+        self.assertTrue(any(f["technique"] == "cdn_virtual_dns" and f["state"] == "risk" for f in res["findings"]))
+
+        # Verify Prober.raw_request rejects private connect_ip at runtime too
+        real_prober = lab.Prober(profile, interval=0)
+        with self.assertRaises(lab.ProbeStop):
+            real_prober.raw_request({"method": "GET", "path": "/", "headers": {}, "body": b"", "connect_ip": "10.0.0.1"})
+
+        # Toggle and delete CDN node
+        nid = added.json["id"]
+        self.assertFalse(self.post("cdn-nodes", {"toggle": nid}).json["enabled"])
+        self.assertTrue(self.post("cdn-nodes", {"delete": nid}).json["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

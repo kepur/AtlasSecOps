@@ -13,6 +13,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import access_audit
 import baseline_audit
+import cdn_nodes
 import endpoint_trials
 import intel_feeds
 import intelligence
@@ -459,6 +460,8 @@ def security():
             scannerResults=scanner_results.history(db, project, key),
             sbom=sbom_match.evaluate(db, project, key),
             retests=retest.history(db, project, key),
+            cdnCatalog=cdn_nodes.CDN_PRESETS,
+            cdnNodes=cdn_nodes.list_nodes(db, project),
         )
 
 
@@ -513,6 +516,14 @@ def proxy_policy():
         abort(403)
     with database(True) as db:
         return jsonify(ip_audit.save_policy(db, g.actor, body()))
+
+
+@app.post("/api/cdn-nodes")
+def manage_cdn_nodes():
+    if g.role != "admin":
+        abort(403)
+    with database(True) as db:
+        return jsonify(cdn_nodes.save(db, g.actor, body()))
 
 
 @app.post("/api/ip-audit/recompute")
