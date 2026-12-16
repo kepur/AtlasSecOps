@@ -1,0 +1,95 @@
+# AtlasSecOps · 单机监控与告警中心
+
+本期实现项目化监控后台、只读 Prometheus 面板、独立授权检查、两条通知通道及只读安全复核流程。现场差异见 [COMPATIBILITY.md](COMPATIBILITY.md)，验证范围见 [VALIDATION.md](VALIDATION.md)。原有 Prometheus、Blackbox、Alertmanager、Grafana、旧脚本和配置都保持原状。
+
+## 1.4 请求链路审计
+
+进入「监控总览 → 请求链路」查看客户端、CDN、网关、上游状态和应用接收记录。可接入现有日志采集器，或手工导入脱敏摘要。详见 [ACCESS.md](deploy/ACCESS.md)。
+
+## 1.3 漏洞情报库
+
+运行 `./docker-start.command` 后进入「漏洞情报库 → 同步设置」。支持 NVD 增量、CISA KEV 和 FIRST EPSS，定时同步默认关闭。厂商零日预警可先登记临时编号，补录 CVE 后保留项目评估。参见 [INTEL.md](deploy/INTEL.md)。
+
+## 1.2 项目与报表
+
+在现有 center 目录运行 `./docker-start.command` 重建 Web 和 Worker，复用原数据卷。登录后选择「项目与域名 → 新建项目 → 添加域名」，或选项目后粘贴多行域名和备注。默认每 5 分钟检查一次，管理员需勾选授权。总览提供风险、事件、业务和系统负载、接口流量、IP 复核、访问量、存活状态八个视图。数据报表支持按项目和时间筛选、打印和导出 CSV。使用说明和上报字段见 [REPORTS.md](deploy/REPORTS.md)。
+
+## 1.1 更新
+
+在 Mac 上可直接运行 [docker-start.command](docker-start.command)，然后进入「数据源与采集 → 配置数据源」。支持独立运行、Prometheus 联动和混合运行。只读发现可使用静态配置、file_sd 引用、在线 Targets 或文件与 API 的组合。新目标先审核，已登记资产不会因来源变化而被自动删除。
+
+参见 [数据源与采集](deploy/SOURCES.md)，包含 Docker 联动、授权清单和未来 CDN 节点接口。下方手动 Compose 命令用于隔离测试。新启动脚本使用带 Worker 网络的 Compose 组合。
+
+## 在 Mac 上打开
+
+工作区内已为 ainerops 初始化一次性密码，数据库只保存带盐哈希。双击本目录的 `start.command`，或在此目录执行 `./start.command`，然后打开 [本地工作台](http://127.0.0.1:4186)。首次登录需设置至少 12 位的新密码。关闭终端或 Ctrl+C 停止本地服务。该入口固定仅本机访问、模拟通知、仅对管理员勾选授权的项目域名开放首页检查。高级资产另读 deploy/allow.txt 的授权行。设置过 PROM_URL 时，调度器仍会读取该数据源。
+
+源码压缩包不含账号库。新环境使用 Python 3.12，在本目录运行以下命令，按提示输入初始密码。遗忘密码可离线执行 `python manage.py reset`，此操作注销所有现有会话。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+./start.command
+```
+
+Linux 原生部署使用下文的独立进程。Docker 测试环境首次启动需给初始化容器传入密码，可用 Bash 的隐藏输入。不要把凭据放进命令行、版本库或构建上下文。
+
+```bash
+read -rs -p "Initial password: " ATLAS_INITIAL_PASSWORD
+export ATLAS_INITIAL_PASSWORD
+docker compose up --build -d
+unset ATLAS_INITIAL_PASSWORD
+docker compose ps
+```
+
+测试 Compose 只绑定本机 4186，非 root、独立数据卷，基础配置下 Worker 仅连接内部网络，Web 另接 local 网络，默认没有生产数据源和真实通知。初始化容器的变量可被 Docker 管理员读取，首次登录即换密，完成后可移除已退出的 init 容器。持久卷中已存在用户时不会覆盖密码。停止使用 `docker compose down`，保留数据卷。
+
+## 对接现有数据
+
+1. 在 Web 与 Worker 使用一致的 `PROM_URL`、`PROM_INTERVAL`，由 Worker 持有 `PROM_TOKEN` 和可选内网 CA 路径 `PROM_CA`。优先使用受限的 HTTPS 只读查询入口。Mac 临时运行可在同一终端设置环境变量再运行启动脚本。不要把 Prometheus 直接对公网开放。
+2. 联动 API 时调度器默认每 60 秒发起 5 次固定的 GET /api/v1/query，不按域名逐个查询。读取所有 job 的 up 和 probe_*、1 小时 probe_success 样本均值、主机 CPU、内存和负载。单次响应上限 24 MiB。缺少主机指标时保留空态。查询失败保留上次结果并标出过期。使用率是有样本时的均值，无法补齐断采期间的真实可用率。
+3. 页面每 30 秒读本地缓存。实例详情提供本地采样起算的最近 24 小时曲线、阶段耗时和额外指标。采集失败不计为业务离线。不同 job、项目、环境、机房等维度分开。非标准标签需在 prometheus.py 和 store.py 中扩展映射。额外指标按指标名保留数值，同名多维自定义指标可能合并。面板没有通用 PromQL 编辑、历史回填或 Grafana 插件，暂保留原 Grafana 对照。
+4. 在「项目与域名」中对已读取目标点「分组」填写项目、分类、公司、机房等字段。编辑只存本地覆盖项，源标签变化导致序列标识改变时需重新确认。Webhook 优先按原始实例和标签唯一匹配本地分组，歧义时保留来报标签。项目回退到 team，分类依次采用 category、group、type、module、job。
+5. 离线可粘贴 [targets.example.yml](deploy/targets.example.yml)、static_configs 或完整配置中的静态段，预览去重后发布。手动粘贴仅处理输入内容，不读取引用文件，不解析 relabel 规则。YAML 默认仅登记，已有 Prometheus 数据不重复外发。导出 JSON 的 assets 可导入，overrides 用于核对，完整恢复用数据库备份。独立资产拒绝带查询串、片段或凭据的 URL，Prometheus 展示时掩盖参数。路径本身也应避免私密值。
+
+## 告警和项目分类
+
+- 仅 WhatsApp 与 Telegram。后台默认按现场选择 WhatsApp，外发关闭。项目、分类、环境、级别可组合匹配，空字段通配，匹配条件多的优先，同等优先级依次考虑项目、分类、最新规则。相同条件再次提交会替换原规则。默认渠道清空时全局停止新通知。每个渠道当前一个目标群，项目控制渠道选择与消息内容。
+- 例如项目「收银台」、类别「tcp-port」、环境「prd」可只发 Telegram，类别「证书」可双发。静默规则仅存事件，不补发。通知默认按 UTC+8 展示，800 字符分片，重复抑制 3600 秒，可用 MESSAGE_LIMIT、REPEAT_SECONDS 调整。相同状态不同起止时间或不同摘要会分组投递。
+- POST /webhook 兼容 Alertmanager 分组 JSON，逐条检查标签与状态，事务提交后返回 done。只读面板不重发原 Prometheus 告警，必须有 Webhook 输入才会接收原告警。接入需要 WEBHOOK_TOKEN。旧发送方不支持机器鉴权时需通过现有内网受限代理注入，未完成前保留旧链路。
+- GET /set-channel 仅 ENABLE_LEGACY=1、私网直连且 CONTROL_TOKEN 正确时提供。映射 0 全停、1 默认 Telegram、2 默认 WhatsApp、4 只保留 WhatsApp，3 拒绝。旧 Bot 的 startall 不能复用 3。受限代理不得把此路径公开转发。双发请在后台勾选。默认路由变化不覆盖既有明确匹配规则。
+- 现有版本在后台「通知路由」配置 Telegram 和 WhatsApp，并保存在 SQLite。WhatsApp 支持 HTTPS 完整路径或网关根地址，根地址自动追加 /api/v1/message/send/whatsapp，令牌按配置使用 Cookie 或 Bearer。Telegram 使用 Bot Token 和 Chat ID。请保护数据库及备份，不要将其随源码分发。
+- outbox 独立领取、60 秒租约，失败指数退避，最多 5 次。各渠道每天 UTC+8 零点按新日期计数，示例上限各 100 条，需按合同调节。失败退回额度，超额记录 quota，最终失败记 failed。外部超时后存在重复投递风险。mock 不会转为真实发送，held 不自动补发。开启投递需 Web 和 Worker 同时设置 ATLAS_LIVE=1，切换前核对待处理项与额度。当前未实现跨渠道自动降级或失败队列批量重放。
+
+## 独立检查与安全结果
+
+仅为获准的固定端点添加独立 HTTP、TCP、DNS 检查。Web 和 Worker 使用同一只读 ATLAS_ALLOW_FILE，每行由类型、一个空格和精确目标组成。授权由管理员在后台之外维护。以下是格式样例，不随安装激活。
+
+```text
+http https://example.org/health
+tcp example.org:443
+dns example.org
+```
+
+两进程均配置 ATLAS_CHECKS=1 后，通过「项目与域名 → 高级资产」选择相应检查、设置项目和周期，确认差异后发布。Worker 每 3 秒读取版本，确认表示已加载，实际运行结果以实例时间为准。检查连接锁定解析后的公网地址，不跟随跳转，不请求额外路径。拒绝私网、回环、云元数据等目标，仍应配置出口 ACL。GET 仅用于确认无副作用的健康路径。HTTP 预期 2xx，TLS 使用系统信任库校验并显示叶证书到期时间。独立 HTTPS 证书预警阈值为 30 天。已有 Blackbox 则展示其上报的最早到期指标。连续两次异常后告警、连续两次正常后恢复。独立 DNS 只确认解析，TCP 只确认授权服务连通。检查 HSTS、HTML 的 CSP 和明文 HTTP 提示，不能据此断言存在漏洞。没有自动发起公网漏洞扫描、伪造 IP 请求、主动利用或写生产配置。
+
+所有机器端点均使用独立的 Authorization Bearer 令牌，缺省不授权。GET /metrics 使用 METRICS_TOKEN，读本地缓存，无需改已有抓取任务。下列两种输入均为 POST JSON，顶层 records 数组，每次最多 500 条。asset_id 来自实例详情，未知资产拒绝。只导入可信来源已脱敏的结果。
+
+| 入口 | 令牌 | 每条记录 |
+| --- | --- | --- |
+| /ingest/edge | EDGE_TOKEN | asset_id、peer、xff、可选 real_ip 与 client_ip |
+| /ingest/findings | FINDINGS_TOKEN | asset_id、cve、component、severity、status |
+
+- peer 必须来自原始 TCP 对端日志。TRUSTED_PROXIES 为逗号分隔的实际可信代理 CIDR。按可信边界从右向左解析，提示不可信直连携带转发头、转发链缺失或格式异常、多余前缀、非公网客户端、地址不一致。没有可信范围时报告无法判定。日志线索不能认定 IP 伪造，也不能单凭 403 判定拦截层。按资产和异常类型去重，不保存整条访问日志。
+- 漏洞报告接收已有软件清单或审计结果。component 使用稳定软件名，cve 采用 CVE 标识，severity 为 info、warning、critical，status 为 suspected、confirmed、fixed。同一资产、组件及 CVE 使用同一指纹，疑似升级为确认会再通知，修复产生恢复。状态来自报告方或人工复核。独立情报库可同步公开 CVE，资产需要评估证据。
+- 修复建议关联事件，提交者不能自批。复核只更新计划状态。未来可在 plans 后接独立执行服务，另行实现版本化差异、限定权限、预检查、灰度与回滚。当前没有任何生产写入适配器。
+
+## 部署、容量和回滚
+
+- Python + Flask、Gunicorn 单进程四线程、独立 Worker、SQLite WAL 和静态前端。没有 Node 运行时或额外数据库服务依赖。单机从 4 核 8 GB 开始。若已经有 Blackbox，优先复用数据。500 个额外独立检查按 60 秒周期约 8.3 次/秒，限 16 并发与每秒 12 次启动，平均耗时接近 1.9 秒时会占满并发。全为 5 秒超时时单轮约需 160 秒，先延长周期或拆分 Worker 负载，单纯加内存无法解决慢响应。DNS 受系统解析器影响，套接字 5 秒超时不代表任务总时限。500 个目标按分钟采样约 72 万行/日，样本留 24 小时，普通事件 30 天，审计 90 天，有计划或待处理的事件保留。定期监测数据库、WAL、版本表、磁盘余量和队列。
+- 上线之前先在独立端口做 24 小时影子运行，观察主机总 CPU、可用内存、Prometheus 查询耗时、检查陈旧率及积压。如果 CPU 持续高于 70% 或可用内存持续低于 1.5 GB，建议拆分或升级至 8 核 16 GB，作为运维触发值。未来有实测并发瓶颈时，保留现有控制台和通知逻辑，优先拆出独立 Go 采集器。
+- 使用专用 atlas 用户，把本目录代码置于 /opt/atlas，创建 .venv 安装依赖。按 [example.env](deploy/example.env) 分离 /etc/atlas/web.env 和 worker.env，凭据仅授权对应进程读取。参考 [Web 服务](deploy/atlas-web.service) 和 [Worker 服务](deploy/atlas-worker.service)，使用 /var/lib/atlas 存储状态。Web 默认生产示例关闭本地登录，只通过现有 TLS 反代和企业认证代理访问。由代理移除客户端同名头，再向 POST /api/sso 注入 RS256 签名 X-Atlas-Assertion。校验公钥、issuer、audience、sub、iat、exp 和 groups，最长 15 分钟。组映射支持 viewer、operator、security_analyst、approver、admin。尚无直接 LDAP、OIDC 或 SAML 客户端。
+- 用 `python manage.py backup` 创建一致性快照。停新进程后在全新状态目录运行 `ATLAS_STATE=/path/to/new-state python manage.py restore /path/to/backup.sqlite`，验证后切换新进程的数据路径。恢复会撤销会话、挂起未完成通知，先人工核对投递状态。
+- 生产切换须另行批准。先核实原端口、调用方、模板、网关响应、规则、收件人、群额度和已有代理身份。备份旧服务与配置，影子验证成功后仅切换告警入口，防止旧新双发。异常时停止新投递、恢复旧入口，核对未发送事件与重复风险。不要修改、重启或 reload 既有 Prometheus。截图与旧 INI 内的凭据应在接入前轮换。
+
+参考 [Prometheus HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/)、[多目标采集](https://prometheus.io/docs/guides/multi-target-exporter/)、[Telegram Bot API](https://core.telegram.org/bots/api#sendmessage) 和 [X-Forwarded-For](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For)。

@@ -1,0 +1,9 @@
+state/
+.env
+.venv/
+__pycache__/
+*.sqlite*
+.DS_Store
+prom-config/*
+!prom-config/.gitkeep
+deploy/allow.txt

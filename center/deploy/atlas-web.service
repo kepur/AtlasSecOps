@@ -1,0 +1,19 @@
+[Unit]
+Description=AtlasSecOps web
+After=network.target
+[Service]
+User=atlas
+WorkingDirectory=/opt/atlas
+EnvironmentFile=/etc/atlas/web.env
+Environment=ATLAS_STATE=/var/lib/atlas ATLAS_SECURE=1 LOCAL_LOGIN=0
+StateDirectory=atlas
+StateDirectoryMode=0700
+ExecStart=/opt/atlas/.venv/bin/python -m gunicorn --bind 127.0.0.1:4186 --workers 1 --threads 4 app:app
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+[Install]
+WantedBy=multi-user.target

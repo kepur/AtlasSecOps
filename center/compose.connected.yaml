@@ -1,0 +1,15 @@
+# Only the worker needs outbound access. The web port remains on host loopback.
+services:
+  worker:
+    networks: [collector]
+    environment:
+      ATLAS_INTEL: "${ATLAS_INTEL:-1}"
+      ATLAS_SITE_CHECKS: "${ATLAS_SITE_CHECKS:-1}"
+      PROM_ALLOWED_URLS: "${PROM_ALLOWED_URLS:-http://host.docker.internal:9090}"
+  web:
+    environment:
+      ATLAS_INTEL: "${ATLAS_INTEL:-1}"
+      ATLAS_SITE_CHECKS: "${ATLAS_SITE_CHECKS:-1}"
+      PROM_ALLOWED_URLS: "${PROM_ALLOWED_URLS:-http://host.docker.internal:9090}"
+networks:
+  collector: {}

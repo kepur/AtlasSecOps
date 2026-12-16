@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.sqlite*
+center/state/
+center/prom-config/*
+!center/prom-config/.gitkeep
+center/deploy/allow.txt

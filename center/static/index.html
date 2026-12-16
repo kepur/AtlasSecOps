@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>AtlasSecOps · 监控中心</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/console.css" />
+    <script src="/static/projects.js" defer></script>
+    <script src="/static/access.js" defer></script>
+    <script src="/static/reports.js" defer></script>
+    <script src="/static/intel.js" defer></script>
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <template id="mark"
+      ><svg
+        viewBox="0 0 36 36"
+        width="34"
+        height="34"
+        fill="none"
+        aria-hidden="true"
+      >
+        <rect width="36" height="36" rx="10" fill="#386afa" />
+        <path
+          d="M6 25 15 8h5l-9 17zm15-12 9 12h-6l-6-8zm-4 8 3 4h-6z"
+          fill="white"
+        /></svg
+      >Atlas<span>SecOps</span></template
+    >
+    <section id="login">
+      <article class="hero">
+        <div class="logo"></div>
+        <div class="orb" aria-hidden="true">
+          <svg id="globe" viewBox="0 0 540 380"></svg>
+        </div>
+        <div class="intro">
+          <small>ATLAS &nbsp; / &nbsp; OPERATIONS</small>
+          <h1>监控与安全运维中心</h1>
+          <p>按项目查看服务状态、证书风险与告警投递。</p>
+        </div>
+      </article>
+      <div class="access">
+        <form id="auth">
+          <div class="logo"></div>
+          <small>WORKSPACE &nbsp; / &nbsp; 01</small>
+          <h1>登录工作台</h1>
+          <p>使用管理员账号或企业身份登录</p>
+          <label
+            >用户名<input
+              name="username"
+              autocomplete="username"
+              value="ainerops"
+              required
+          /></label>
+          <label
+            >密码<input
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="输入密码"
+              required
+          /></label>
+          <button class="primary">登录工作台　→</button
+          ><button type="button" data-do="sso">企业 SSO 登录</button>
+        </form>
+        <form id="rotate" hidden>
+          <h1>更新初始密码</h1>
+          <p>设置至少 12 位的新密码后进入工作台</p>
+          <label
+            >新密码<input
+              type="password"
+              name="password"
+              autocomplete="new-password"
+              minlength="12"
+              required /></label
+          ><label
+            >确认密码<input
+              type="password"
+              name="confirm"
+              autocomplete="new-password"
+              required /></label
+          ><button class="primary">保存并进入</button>
+        </form>
+      </div>
+    </section>
+    <section id="shell" hidden>
+      <aside>
+        <div class="logo"></div>
+        <small>工作空间</small>
+        <nav></nav>
+        <div id="identity"></div>
+      </aside>
+      <main>
+        <header>
+          <div id="crumb"></div>
+          <div class="actions" id="tools"></div>
+        </header>
+        <div id="workspace">
+          <div id="title"></div>
+          <div id="content"></div>
+        </div>
+      </main>
+    </section>
+    <dialog>
+      <form id="modal">
+        <div class="heading">
+          <h2></h2>
+          <button type="button" data-do="close" aria-label="关闭">✕</button>
+        </div>
+        <div id="fields"></div>
+        <footer></footer>
+      </form>
+    </dialog>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

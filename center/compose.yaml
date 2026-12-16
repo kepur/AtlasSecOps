@@ -1,0 +1,75 @@
+name: atlas-secops-test
+x-common: &common
+  build: .
+  image: atlas-secops:local
+  volumes:
+    - atlas-data:/var/lib/atlas
+    - type: bind
+      source: ${ATLAS_PROM_DIR:-./prom-config}
+      target: /opt/atlas/prom-config
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./deploy
+      target: /etc/atlas-local
+      read_only: true
+      bind:
+        create_host_path: false
+  environment: &settings
+    ATLAS_CHECKS: "${ATLAS_CHECKS:-0}"
+    ATLAS_ALLOW_FILE: /etc/atlas-local/allow.txt
+    ATLAS_LIVE: "0"
+    PROM_ORIGINAL_ROOT: "${PROM_ORIGINAL_ROOT:-/usr/local/prometheus}"
+    PROM_URL: "${PROM_URL:-}"
+    PROM_ALLOWED_URLS: "${PROM_ALLOWED_URLS:-}"
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs: [/tmp]
+  networks: [sandbox]
+services:
+  init:
+    <<: *common
+    volumes:
+      - atlas-data:/var/lib/atlas
+    environment:
+      ATLAS_INITIAL_PASSWORD: ${ATLAS_INITIAL_PASSWORD:-}
+    command: ["python","manage.py","ensure"]
+  web:
+    <<: *common
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    networks: [sandbox, local]
+    environment:
+      <<: *settings
+      TELEMETRY_TOKEN: "${TELEMETRY_TOKEN:-}"
+      FINDINGS_TOKEN: "${FINDINGS_TOKEN:-}"
+      ACCESS_CLIENT_TOKEN: "${ACCESS_CLIENT_TOKEN:-}"
+      ACCESS_EDGE_TOKEN: "${ACCESS_EDGE_TOKEN:-}"
+      ACCESS_GATEWAY_TOKEN: "${ACCESS_GATEWAY_TOKEN:-}"
+      ACCESS_APP_TOKEN: "${ACCESS_APP_TOKEN:-}"
+      EDGE_TOKEN: "${EDGE_TOKEN:-}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+    ports: ["127.0.0.1:4186:4186"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:4186/',timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+  worker:
+    <<: *common
+    environment:
+      <<: *settings
+      PROM_TOKEN: "${PROM_TOKEN:-}"
+    command: ["python","worker.py"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+volumes:
+  atlas-data:
+networks:
+  sandbox:
+    internal: true
+  local: {}

@@ -1,0 +1,1493 @@
+"use strict";
+const $ = (s) => document.querySelector(s),
+  all = (s) => Array.from(document.querySelectorAll(s));
+const esc = (v) =>
+  String(v ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const tm = (t) =>
+  t ? new Date(t * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
+const fmt = (v, s = "") => (v == null ? "—" : Number(v.toFixed(2)) + s);
+const days = (r) =>
+  r.expiry == null ? null : Math.floor((r.expiry - Date.now() / 1000) / 86400);
+const badge = (s, c = "") =>
+  '<span class="badge ' + c + '">' + esc(s) + "</span>";
+const btn = (s, action, id = "", c = "") =>
+  '<button type="button" class="' +
+  c +
+  '" data-do="' +
+  action +
+  '" data-id="' +
+  esc(id) +
+  '">' +
+  s +
+  "</button>";
+const link = (s, action, id) => btn(esc(s), action, id, "link");
+const paths = [
+  "M3 12h4l3-8 4 16 3-8h4",
+  "M3 5h18v6H3zM3 15h18v5H3zM7 8h1m-1 10h1",
+  "M12 2 3 6v6q0 6 9 10 9-4 9-10V6zM8 12l3 3 5-6",
+  "M4 17h16l-2-3V9a6 6 0 1 0-12 0v5zM10 20q2 2 4 0",
+  "M3 6h18M3 12h18M3 18h18M7 4v4m10 2v4M9 16v4",
+  "M4 4h16v16H4zM8 8h8M8 12h8M8 16h4",
+  "M20 7v5h-5M4 17v-5h5M5 9a8 8 0 0 1 14-2l1 5M4 12l1 5a8 8 0 0 0 14-2",
+  "M3 12h18M12 3v18",
+  "M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v10H3zM3 10h18",
+  "M3 3v18h18M7 16v-5m5 5V5m5 11V8",
+  "M3 5h18v5H3zM3 14h18v5H3zM6 7.5h2M6 16.5h2",
+];
+const icon = (i, n = 18) =>
+  '<svg width="' +
+  n +
+  '" height="' +
+  n +
+  '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' +
+  paths[i] +
+  '"/></svg>';
+all(".logo").forEach((el) => (el.innerHTML = $("#mark").innerHTML));
+let orb =
+  '<g transform="translate(270 190) rotate(-19)" fill="none" stroke="#609aff" stroke-opacity=".39">';
+for (let i = -8; i <= 8; i++) {
+  const y = i * 17;
+  orb +=
+    '<ellipse cy="' +
+    y +
+    '" rx="' +
+    Math.sqrt(148 ** 2 - y * y) +
+    '" ry="12"/><ellipse rx="' +
+    Math.max(1, Math.abs(i) * 18.5) +
+    '" ry="148"/>';
+}
+orb +=
+  '<ellipse rx="225" ry="68" stroke="#8ddfff" stroke-opacity="1"/><ellipse rx="195" ry="178" stroke-dasharray="2 9"/>';
+for (let i of [0.45, 1.9, 3.6, 5.5]) {
+  const x = 225 * Math.cos(i),
+    y = 68 * Math.sin(i);
+  orb +=
+    '<circle cx="' +
+    x +
+    '" cy="' +
+    y +
+    '" r="13" fill="#65c8ff33"/><circle cx="' +
+    x +
+    '" cy="' +
+    y +
+    '" r="4" fill="#b6efff"/>';
+}
+$("#globe").innerHTML = orb + "</g>";
+const pages = [
+  "监控总览",
+  "项目与域名",
+  "安全与证书",
+  "告警中心",
+  "通知路由",
+  "系统记录",
+  "数据源与采集",
+  "数据报表",
+  "漏洞情报库",
+];
+const desc = [
+  "查看探测状态与服务性能",
+  "按项目管理域名、备注与定期检查",
+  "检查证书有效期、安全基线和代理链异常",
+  "按项目、环境与告警类别追踪事件",
+  "管理 WhatsApp 和 Telegram 的投递规则",
+  "检查采集服务、配置版本与操作审计",
+  "配置采集模式、只读联动与目标发现",
+  "按项目与时间查看业务流量、可用性和风险分布",
+  "跟踪公开漏洞、厂商零日预警和项目处置进度",
+];
+let state,
+  me,
+  page = 0,
+  filters = {},
+  pending,
+  submitter,
+  timer;
+const dlg = $("dialog");
+function toast(msg) {
+  if (dlg.open) {
+    $("#modal .error").textContent = msg;
+    return;
+  }
+  clearTimeout(timer);
+  $("#toast").textContent = msg;
+  $("#toast").hidden = false;
+  timer = setTimeout(() => ($("#toast").hidden = true), 4200);
+}
+async function api(name, data) {
+  const resp = await fetch(
+    "/api/" + name,
+    data === undefined
+      ? {}
+      : {
+          method: "POST",
+          body: JSON.stringify(data),
+          headers: { "Content-Type": "application/json", "X-Atlas": "1" },
+        },
+  );
+  const obj = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      dlg.close();
+      $("#shell").hidden = true;
+      $("#login").hidden = false;
+      me = null;
+    }
+    throw Error(
+      obj.error ||
+        {
+          400: "请检查输入内容",
+          401: "账号或密码错误，或会话已过期",
+          403: "没有操作权限",
+          409: "配置冲突，请刷新后重试",
+          429: "操作过于频繁，请稍后重试",
+        }[resp.status] ||
+        "请求失败",
+    );
+  }
+  return obj;
+}
+function modal(title, html, submit = "", callback = null) {
+  $("dialog h2").textContent = title;
+  $("#fields").innerHTML = html + '<div class="error" role="alert"></div>';
+  $("dialog footer").innerHTML =
+    btn(submit ? "取消" : "关闭", "close") +
+    (submit ? '<button class="primary">' + submit + "</button>" : "");
+  submitter = callback;
+  if (!dlg.open) dlg.showModal();
+}
+function values(form) {
+  return Object.fromEntries(new FormData(form));
+}
+function bind(el, handler) {
+  el.onsubmit = async (ev) => {
+    ev.preventDefault();
+    try {
+      await handler(values(el));
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+}
+bind($("#auth"), async (v) => {
+  await api("login", v);
+  $("#auth").reset();
+  await enter();
+});
+bind($("#rotate"), async (v) => {
+  if (v.password !== v.confirm) throw Error("两次密码不一致");
+  await api("password", v);
+  $("#rotate").reset();
+  await enter();
+});
+bind($("#modal"), (v) => submitter?.(v));
+async function enter() {
+  me = await api("me");
+  $("#auth").hidden = me.rotate;
+  $("#rotate").hidden = !me.rotate;
+  $("#login").hidden = !me.rotate;
+  $("#shell").hidden = me.rotate;
+  if (me.rotate) return;
+  $("#identity").innerHTML =
+    "<strong>" +
+    esc(me.actor) +
+    "</strong><p>" +
+    esc(me.role) +
+    "</p>" +
+    btn("退出登录", "logout");
+  state = await api("state");
+  page = state.assets.length ? 0 : 1;
+  render();
+}
+async function reload() {
+  state = await api("state");
+  render();
+}
+const panel = (name, html, action = "") =>
+  '<section class="panel"><div class="bar"><h2>' +
+  name +
+  '</h2><div class="actions">' +
+  action +
+  "</div></div>" +
+  html +
+  "</section>";
+const empty = (name, note = "", action = "") =>
+  '<div class="empty">' +
+  icon(page, 33) +
+  "<h2>" +
+  name +
+  "</h2><p>" +
+  note +
+  "</p>" +
+  action +
+  "</div>";
+const table = (cols, rows) =>
+  '<div class="scroll"><table><thead><tr>' +
+  cols.map((c) => "<th>" + c + "</th>").join("") +
+  "</tr></thead><tbody>" +
+  rows
+    .map(
+      (r) =>
+        "<tr>" + r.map((c) => "<td>" + (c ?? "—") + "</td>").join("") + "</tr>",
+    )
+    .join("") +
+  "</tbody></table></div>";
+const card = (name, value, foot, i, c) =>
+  '<div class="card"><div class="line">' +
+  name +
+  '<span class="ico ' +
+  c +
+  '">' +
+  icon(i) +
+  "</span></div><b>" +
+  value +
+  "</b><p>" +
+  foot +
+  "</p></div>";
+const options = (data, value) =>
+  data
+    .map(
+      (x) =>
+        "<option " +
+        (x === value ? "selected" : "") +
+        ' value="' +
+        esc(x) +
+        '">' +
+        esc(x) +
+        "</option>",
+    )
+    .join("");
+const names = {
+  company: "公司",
+  project: "项目",
+  category: "分类",
+  env: "环境",
+  job: "Job",
+  name: "名称",
+  idc: "机房",
+  severity: "级别",
+  status: "状态",
+  target: "目标",
+  interval: "周期（秒）",
+};
+function filterBox(rows, keys) {
+  return (
+    '<div class="filters">' +
+    keys
+      .map(
+        (k) =>
+          '<select aria-label="' +
+          names[k] +
+          '" data-k="' +
+          k +
+          '"><option value="">全部' +
+          names[k] +
+          "</option>" +
+          options(
+            [...new Set(rows.map((r) => r[k]).filter(Boolean))].sort(),
+            filters[k],
+          ) +
+          "</select>",
+      )
+      .join("") +
+    '<input id="search" placeholder="搜索目标、项目、机房…" value="' +
+    esc(filters.q) +
+    '">' +
+    btn("清空", "clear") +
+    "</div>"
+  );
+}
+function matched(r) {
+  return Object.entries(filters).every(
+    ([k, v]) =>
+      !v ||
+      (k === "q"
+        ? [r.target, r.name, r.project, r.idc, r.summary]
+            .join(" ")
+            .toLowerCase()
+            .includes(v.toLowerCase())
+        : r[k] === v),
+  );
+}
+const health = (r) =>
+  r.enabled === false
+    ? badge("停用")
+    : !r.ts
+      ? badge("未采集")
+      : r.stale
+        ? badge("数据过期", "amber")
+        : r.up === 0
+          ? badge("采集失败", "amber")
+          : r.ok === 1
+            ? badge("● 在线", "green")
+            : r.ok === 0
+              ? badge("● 异常", "red")
+              : r.up === 1
+                ? badge("采集正常", "blue")
+                : badge("未知");
+const cert = (r) =>
+  r.expiry
+    ? badge(
+        days(r) + " 天",
+        r.stale ? "" : days(r) <= 7 ? "red" : days(r) <= 30 ? "amber" : "green",
+      )
+    : "—";
+const canEdit = () => ["admin", "operator"].includes(me.role);
+const adds = () =>
+  canEdit()
+    ? btn("导入配置", "import") +
+      btn(icon(7) + " 添加资产", "new", "", "primary")
+    : "";
+function assetRows(rows) {
+  if (!rows.length)
+    return empty(
+      state.assets.length ? "没有匹配的资产" : "尚未接入监控目标",
+      state.assets.length
+        ? "调整筛选条件后重试"
+        : "可导入 Prometheus 静态目标，或配置只读数据源。",
+      state.assets.length
+        ? btn("清空筛选", "clear")
+        : btn("查看接入方式", "guide"),
+    );
+  const main = (r) => [
+    link(r.target, "detail", r.id),
+    esc(r.project || "未分组"),
+    esc(r.category || "—"),
+    projectHealth(r),
+  ];
+  if (page === 2)
+    return table(
+      [
+        "实例",
+        "项目",
+        "分类",
+        "状态",
+        "证书剩余",
+        "TLS",
+        "基线观察 / 检查结果",
+      ],
+      rows.map((r) => [
+        ...main(r),
+        cert(r),
+        esc(r.tls || "—"),
+        esc(
+          r.error || r.notes?.join("、") || (r.notes ? "本次无提示" : "未检查"),
+        ),
+      ]),
+    );
+  return table(
+    [
+      "实例",
+      "项目",
+      "分类",
+      "连通性",
+      "HTTP 状态",
+      "耗时",
+      "1h 可用率",
+      "DNS",
+      "证书剩余",
+      "TLS",
+      "HTTP",
+      "重定向",
+      "机房",
+      "环境",
+    ],
+    rows.map((r) => [
+      ...main(r),
+      r.status,
+      fmt(r.ms, " ms"),
+      fmt(r.availability, "%"),
+      fmt(r.dns, " ms"),
+      cert(r),
+      esc(r.tls || "—"),
+      esc(r.http || "—"),
+      r.redirects,
+      esc(r.idc || "—"),
+      esc(r.env || "—"),
+    ]),
+  );
+}
+const routeName = (v) =>
+  v
+    ? v
+        .split(",")
+        .map((k) => (k === "telegram" ? "Telegram" : "WhatsApp"))
+        .join(" + ")
+    : "未投递";
+function eventRows(rows) {
+  return rows.length
+    ? table(
+        [
+          "时间",
+          "项目",
+          "分类",
+          "环境",
+          "状态",
+          "级别",
+          "实例",
+          "摘要",
+          "计划渠道",
+          "操作",
+        ],
+        rows.map((r) => [
+          tm(r.ts),
+          esc(r.project),
+          esc(r.category),
+          esc(r.env),
+          badge(
+            r.status === "firing" ? "告警" : "恢复",
+            r.status === "firing" ? "red" : "green",
+          ),
+          esc(r.severity),
+          esc(r.target),
+          link(r.summary, "event", r.id),
+          routeName(r.route),
+          r.status === "firing" &&
+          ["admin", "security_analyst"].includes(me.role)
+            ? link("生成建议", "plan", r.id)
+            : "—",
+        ]),
+      )
+    : empty("暂无告警事件", "只展示本地接收或生成的事件");
+}
+function refreshRows() {
+  const data = page === 3 ? state.events : state.assets;
+  const rows = data.filter(matched);
+  $("#count").textContent = rows.length + " / " + data.length;
+  $("#list").innerHTML = page === 3 ? eventRows(rows) : assetRows(rows);
+  const cards = $("#stats");
+  if (!cards) return;
+  const ok = rows.filter((r) => r.ok === 1).length,
+    bad = rows.filter((r) => r.ok === 0).length;
+  const exp = rows.filter((r) => r.expiry && !r.stale && days(r) <= 30).length;
+  cards.innerHTML =
+    card(
+      "监控实例",
+      rows.length,
+      "含 " + rows.filter((r) => r.kind === "node").length + " 个主机实例",
+      1,
+      "blue",
+    ) +
+    card(
+      "在线目标",
+      ok,
+      "未判定 " + (rows.length - ok - bad) + " 个",
+      0,
+      "green",
+    ) +
+    card(
+      "探测异常",
+      bad,
+      "采集失败 " + rows.filter((r) => r.up === 0).length + " 个",
+      3,
+      "red",
+    ) +
+    card("证书提醒", exp, "剩余不超过 30 天", 2, "amber");
+}
+function render() {
+  const s = state,
+    admin = me.role === "admin",
+    running = Date.now() / 1000 - s.worker < 15;
+  $("nav").innerHTML = [0, 1, 2, 8, 7, 3, 4, 6, 5]
+    .map((i) =>
+      btn(
+        icon([0, 8, 2, 3, 4, 5, 10, 9, 5][i]) + pages[i],
+        "page",
+        i,
+        i === page ? "active" : "",
+      ),
+    )
+    .join("");
+  $("#crumb").innerHTML = "AtlasSecOps　/　<b>" + pages[page] + "</b>";
+  $("#tools").innerHTML =
+    badge(
+      running ? "● 调度运行中" : "调度未连接",
+      running ? "green" : "amber",
+    ) +
+    badge(s.live ? "真实投递" : "模拟投递", s.live ? "amber" : "blue") +
+    btn(icon(6) + " 刷新", "refresh");
+  $("#title").innerHTML =
+    "<div><h1>" +
+    pages[page] +
+    "</h1><p>" +
+    desc[page] +
+    '</p></div><div class="actions">' +
+    (page <= 1
+      ? adds()
+      : page === 4 && admin
+        ? btn(icon(7) + " 新增路由", "route", "", "primary")
+        : "") +
+    "</div>";
+  if (page === 1) {
+    projectPage();
+    return;
+  }
+  if(page===8){intelPage();return}
+  if (page === 7) {
+    $("#content").innerHTML = reportShell();
+    loadReport();
+    return;
+  }
+  if (page === 0) {
+    $("#title .actions").innerHTML = canEdit()
+      ? btn("新建项目", "newProject") +
+        btn(icon(7) + " 添加域名", "addDomain", "", "primary")
+      : "";
+    filters.project = reportProject;
+  }
+  let html = "";
+  if (page === 0 && tabIndex === 0)
+    html += '<div id="stats" class="cards"></div>';
+  if (page === 0) {
+    html += reportShell();
+    if (tabIndex !== 0) {
+      $("#content").innerHTML = html;
+      loadReport();
+      return;
+    }
+  }
+  if (page === 3) {
+    const sup = s.suppression || {
+      enabled: true,
+      repeat_minutes: 60,
+      max_repeats: 3,
+      backoff_hours: 12,
+      active_backoff: 0,
+    };
+    html += panel(
+      "告警抑制策略",
+      '<div class="pad"><p>' +
+        (sup.enabled
+          ? "常规重复间隔：每 <b>" +
+            sup.repeat_minutes +
+            "</b> 分钟 1 次　·　连续告警达到 <b>" +
+            sup.max_repeats +
+            "</b> 次后，自动退避为每 <b>" +
+            sup.backoff_hours +
+            "</b> 小时 1 次（恢复后立即通知并重置计数）。"
+          : "分级退避已关闭，当前仅按每 <b>" +
+            sup.repeat_minutes +
+            "</b> 分钟去重。") +
+        '</p><div class="actions">' +
+        badge(
+          sup.enabled ? "分级抑制已启用" : "仅基础去重",
+          sup.enabled ? "green" : "amber",
+        ) +
+        (sup.enabled
+          ? badge(
+              "当前长周期抑制中：" + (sup.active_backoff || 0) + " 项",
+              sup.active_backoff ? "amber" : "blue",
+            )
+          : "") +
+        "</div></div>",
+      admin ? btn("配置抑制策略", "cfgSuppression") : "",
+    );
+  }
+  if (page <= 3) {
+    const ops = page === 0 ? link("查看采集服务", "sourcePage") : "";
+    html += panel(
+      ["探测明细", "资产清单", "证书与基线", "最近 200 条事件"][page] +
+        '　<small id="count"></small>',
+      filterBox(
+        page === 3 ? s.events : s.assets,
+        page === 3
+          ? ["project", "category", "env", "severity", "status"]
+          : page === 0
+            ? ["company", "category", "env", "job", "name", "idc"]
+            : ["company", "project", "category", "env", "job", "name", "idc"],
+      ) + '<div id="list"></div>',
+      ops,
+    );
+  }
+  if (page === 0) {
+    const nodes = s.assets.filter(
+      (r) =>
+        r.kind === "node" && (!reportProject || r.project === reportProject),
+    );
+    html += panel(
+      "主机资源",
+      nodes.length
+        ? table(
+            ["实例", "采集", "CPU 使用率", "内存使用率", "1 分钟负载"],
+            nodes.map((r) => [
+              esc(r.target),
+              health(r),
+              fmt(r.cpu, "%"),
+              fmt(r.memory, "%"),
+              fmt(r.load),
+            ]),
+          )
+        : '<p class="pad">暂未读取到 Node Exporter 数据</p>',
+    );
+  }
+  if (page === 2) {
+    html += panel(
+      "漏洞报告",
+      eventRows(s.events.filter((e) => e.source === "inventory")),
+      link("漏洞情报库","page",8)+link("报告接入", "findings"),
+    );
+    html += panel(
+      "代理链异常",
+      eventRows(s.events.filter((e) => e.source === "edge")),
+      link("请求链路", "accessAll") + link("日志接入", "edge"),
+    );
+    html += panel(
+      "修复建议 · 仅供复核",
+      s.plans.length
+        ? table(
+            ["事件", "建议", "提出人", "状态", "复核"],
+            s.plans.map((p) => [
+              "#" + p.event_id,
+              esc(p.action),
+              esc(p.author),
+              esc(p.status),
+              p.status === "待复核" && ["admin", "approver"].includes(me.role)
+                ? link("通过", "approve", p.id) +
+                  "　" +
+                  link("驳回", "reject", p.id)
+                : "—",
+            ]),
+          )
+        : empty("暂无修复建议", "可从告警事件生成建议。复核不会执行线上变更。"),
+    );
+  }
+  if (page === 3)
+    html += panel(
+      "投递记录",
+      s.deliveries.length
+        ? table(
+            ["序号", "首条事件", "渠道", "状态", "尝试次数"],
+            s.deliveries.map((x) => [
+              x.id,
+              "#" + x.event_id,
+              routeName(x.channel),
+              esc(x.state),
+              x.tries,
+            ]),
+          )
+        : empty("暂无投递记录"),
+    );
+  if (page === 4) {
+    const cc = s.channelConfig || { telegram: {}, whatsapp: {} };
+    const tg = cc.telegram || {},
+      wa = cc.whatsapp || {};
+    html += panel(
+      "渠道接口与凭据",
+      '<div class="pad"><p>Telegram 与 WhatsApp 的接口地址及 API Token 均保存在本地数据库中，无需配置环境变量，保存后立即生效。</p><div class="grid"><div class="sourcebox"><b>Telegram Bot</b><p>' +
+        (admin
+          ? "接口：" +
+            esc(tg.api_base || "https://api.telegram.org") +
+            "<br>Chat ID：" +
+            esc(tg.chat_id || "未设置") +
+            "<br>Bot Token：" +
+            esc(tg.has_token ? tg.token_masked : "未设置")
+          : "仅管理员可查看与修改接口凭据") +
+        "</p><div class=\"actions\">" +
+        badge(
+          tg.configured ? "已配置" : "未配置",
+          tg.configured ? "green" : "amber",
+        ) +
+        (admin ? btn("配置 Telegram", "cfgTelegram") : "") +
+        '</div></div><div class="sourcebox"><b>WhatsApp 网关</b><p>' +
+        (admin
+          ? "接口：" +
+            esc(wa.url || "未设置") +
+            "<br>目标群：" +
+            esc(wa.group || "未设置") +
+            "<br>Token / Cookie：" +
+            esc(wa.has_token ? wa.token_masked : "未设置") +
+            "<br>成功字段：" +
+            esc(wa.success_field || "success")
+          : "仅管理员可查看与修改接口凭据") +
+        "</p><div class=\"actions\">" +
+        badge(
+          wa.configured ? "已配置" : "未配置",
+          wa.configured ? "green" : "amber",
+        ) +
+        (admin ? btn("配置 WhatsApp", "cfgWhatsapp") : "") +
+        "</div></div></div></div>",
+    );
+    html += panel(
+      "默认渠道",
+      '<div class="pad"><p>按匹配条件数量优先，其次优先项目、分类与最新规则。未匹配时使用默认渠道。取消全部默认渠道将全局停发。</p>' +
+        badge(
+          s.channels.length ? routeName(s.channels.join(",")) : "全局停发",
+          "blue",
+        ) +
+        "</div>",
+      admin ? btn("修改默认渠道", "channels") : "",
+    );
+    html += panel(
+      "项目与分类路由",
+      s.routes.length
+        ? table(
+            ["项目", "分类", "环境", "级别", "渠道", "静默至", "操作"],
+            s.routes.map((r) => [
+              ...["project", "category", "env", "severity"].map((k) =>
+                esc(r[k] || "全部"),
+              ),
+              routeName(r.channels),
+              tm(r.muted),
+              admin
+                ? link("编辑", "route", r.id) +
+                  "　" +
+                  link("删除", "drop", r.id)
+                : "—",
+            ]),
+          )
+        : empty(
+            "暂无自定义路由",
+            "所有项目沿用默认渠道。",
+            admin ? btn("新增路由", "route") : "",
+          ),
+    );
+  }
+  if (page === 5) {
+    html += panel(
+      "服务状态",
+      '<div class="pad"><p>调度心跳　' +
+        tm(s.worker) +
+        "　　已读取版本　v" +
+        s.ack +
+        "</p><p>Prometheus　" +
+        esc(s.prom.error || tm(s.prom.ts)) +
+        "　缺失查询　" +
+        esc(s.prom.warnings?.join(", ") || "无") +
+        "</p><p>通知队列　" +
+        esc(
+          s.queue
+            .map((q) => q.channel + " / " + q.state + " × " + q.n)
+            .join("　") || "空",
+        ) +
+        "</p></div>",
+      btn("接入说明", "guide"),
+    );
+    html += panel(
+      "配置版本",
+      table(
+        ["版本", "发布时间", "操作者", "操作"],
+        s.revisions.map((r) => [
+          "v" + r.id,
+          tm(r.ts),
+          esc(r.actor),
+          r.id !== s.revision && canEdit()
+            ? link("回滚预览", "rollback", r.id)
+            : "—",
+        ]),
+      ),
+    );
+    if (admin)
+      html += panel(
+        "操作审计",
+        table(
+          ["时间", "操作者", "记录"],
+          s.audit.map((r) => [tm(r.ts), esc(r.actor), esc(r.action)]),
+        ),
+      );
+  }
+  if (page === 6) html = sourcePanel(s);
+  $("#content").innerHTML = html;
+  if (page === 0) loadReport();
+  if (page <= 3) {
+    refreshRows();
+    all("[data-k]").forEach(
+      (el) =>
+        (el.onchange = () => {
+          filters[el.dataset.k] = el.value;
+          refreshRows();
+        }),
+    );
+    $("#search").oninput = (e) => {
+      filters.q = e.target.value;
+      refreshRows();
+    };
+  }
+}
+
+const field = (k, v = "", attr = "") =>
+  "<label>" +
+  names[k] +
+  '<input maxlength="100" name="' +
+  k +
+  '" value="' +
+  esc(v) +
+  '" ' +
+  attr +
+  "></label>";
+const channels = (selected) =>
+  '<div class="actions full">' +
+  ["whatsapp", "telegram"]
+    .map(
+      (c) =>
+        '<label class="check"><input type="checkbox" name="' +
+        c +
+        '" ' +
+        (selected.includes(c) ? "checked" : "") +
+        ">" +
+        routeName(c) +
+        "</label>",
+    )
+    .join("") +
+  "</div>";
+const selected = (v) => ["whatsapp", "telegram"].filter((k) => v[k]);
+async function save(path, data) {
+  await api(path, data);
+  dlg.close();
+  await reload();
+  toast("已保存");
+}
+async function preview(data) {
+  data.revision = state.revision;
+  const p = await api("preview", data);
+  if (!p.diff.length) throw Error("配置没有变化，已忽略重复项");
+  modal(
+    "发布预览 · " + p.diff.length + " 项",
+    "<p>当前版本 v" +
+      data.revision +
+      "，本次只更新 Atlas 本地配置。</p><pre>" +
+      esc(JSON.stringify(p.diff, null, 2)) +
+      "</pre>",
+    "确认发布",
+    () => save("publish", { ...data, stamp: p.stamp }),
+  );
+}
+function edit(a = {}) {
+  const remote = a.id?.startsWith("p-");
+  let html =
+    '<div class="grid"><label class="full">目标地址<input name="target" required maxlength="512" placeholder="https://example.org/health" value="' +
+    esc(a.target) +
+    '" ' +
+    (remote ? "readonly" : "") +
+    "></label>";
+  html += ["company", "project", "env", "category", "name", "idc"]
+    .map((k) => field(k, a[k]))
+    .join("");
+  if (!remote)
+    html +=
+      '<label>检查方式<select name="kind">' +
+      ["observe", "http", "tcp", "dns"]
+        .map(
+          (k, i) =>
+            '<option value="' +
+            k +
+            '" ' +
+            (a.kind === k ? "selected" : "") +
+            ">" +
+            ["仅登记", "HTTP / HTTPS", "TCP", "DNS"][i] +
+            "</option>",
+        )
+        .join("") +
+      "</select></label>" +
+      field(
+        "interval",
+        a.interval || 60,
+        'type="number" min="30" max="86400" required',
+      );
+  html +=
+    '</div><p class="info">' +
+    (remote
+      ? "仅更新本地标签，保留原采集任务。"
+      : "主动检查仅允许独立授权清单内的完整目标，默认仅登记。") +
+    "</p>";
+  modal(
+    remote ? "设置项目与分类" : a.id ? "编辑资产" : "添加资产",
+    html,
+    "预览变更",
+    (v) =>
+      preview({
+        id: a.id,
+        asset: { ...v, job: a.job || "", enabled: a.enabled !== false },
+      }),
+  );
+}
+function editRoute(r = {}) {
+  modal(
+    "项目告警路由",
+    '<div class="grid">' +
+      ["project", "category", "env", "severity"]
+        .map((k) =>
+          field(k, r[k], r.id ? "readonly" : 'placeholder="留空匹配全部"'),
+        )
+        .join("") +
+      channels(r.channels?.split(",") || state.channels) +
+      '<label class="full">静默时长（分钟）<input type="number" name="minutes" min="0" max="43200" value="' +
+      Math.max(0, Math.ceil(((r.muted || 0) - Date.now() / 1000) / 60)) +
+      '"></label><p class="full">相同匹配条件会更新原有路由。静默期间只记录事件。</p></div>',
+    "保存路由",
+    (v) => save("route", { ...v, channels: selected(v) }),
+  );
+}
+function configSuppression() {
+  const sup = state.suppression || {
+    enabled: true,
+    repeat_minutes: 60,
+    max_repeats: 3,
+    backoff_hours: 12,
+  };
+  modal(
+    "告警抑制策略",
+    '<div class="grid"><label class="full check"><input type="checkbox" name="enabled" ' +
+      (sup.enabled ? "checked" : "") +
+      '>启用分级抑制（达到连续告警次数后自动拉长提醒间隔）</label><label class="full">常规重复告警间隔（分钟）<input type="number" name="repeat_minutes" min="1" max="1440" required value="' +
+      sup.repeat_minutes +
+      '"></label><label>连续告警触发抑制次数<input type="number" name="max_repeats" min="1" max="50" required value="' +
+      sup.max_repeats +
+      '"></label><label>抑制后长周期告警间隔（小时）<input type="number" name="backoff_hours" min="1" max="168" required value="' +
+      sup.backoff_hours +
+      '"></label><p class="full">例如：每 60 分钟告警 1 次，连续告警 3–6 次仍未恢复时，自动改为每 12 小时告警 1 次。告警恢复后会立即发送恢复通知并重置连续计数。</p></div>',
+    "保存策略",
+    (v) =>
+      save("suppression", {
+        enabled: !!v.enabled,
+        repeat_minutes: Number(v.repeat_minutes),
+        max_repeats: Number(v.max_repeats),
+        backoff_hours: Number(v.backoff_hours),
+      }),
+  );
+}
+function configTelegram() {
+  const tg = state.channelConfig?.telegram || {};
+  modal(
+    "配置 Telegram 接口",
+    '<div class="grid"><label class="full">API 接口地址<input name="api_base" maxlength="256" placeholder="https://api.telegram.org" value="' +
+      esc(tg.api_base || "https://api.telegram.org") +
+      '"></label><label class="full">Chat ID<input name="chat_id" maxlength="128" placeholder="-1001234567890" value="' +
+      esc(tg.chat_id || "") +
+      '"></label><label class="full">Bot API Token<input type="password" name="token" maxlength="256" autocomplete="new-password" placeholder="' +
+      esc(
+        tg.has_token
+          ? "已保存（" + tg.token_masked + "），留空保持不变"
+          : "例如 123456789:ABCdef...",
+      ) +
+      '"></label>' +
+      (tg.has_token
+        ? '<label class="full check"><input type="checkbox" name="clear_token">清除已保存的 Bot Token</label>'
+        : "") +
+      '<p class="full">配置写入本地数据库，不读取环境变量。</p></div>',
+    "保存配置",
+    (v) =>
+      save("channel-config", {
+        telegram: {
+          api_base: v.api_base,
+          chat_id: v.chat_id,
+          token: v.token,
+          clear_token: !!v.clear_token,
+        },
+      }),
+  );
+}
+function configWhatsapp() {
+  const wa = state.channelConfig?.whatsapp || {};
+  modal(
+    "配置 WhatsApp 接口",
+    '<div class="grid"><label class="full">网关接口地址（HTTPS）<input name="url" maxlength="256" placeholder="https://gw.example.org" value="' +
+      esc(wa.url || "") +
+      '"></label><label class="full">目标群名<input name="group" maxlength="128" placeholder="例如 OPS-ALERT" value="' +
+      esc(wa.group || "") +
+      '"></label><label class="full">API Token / Cookie<input type="password" name="token" maxlength="1024" autocomplete="new-password" placeholder="' +
+      esc(
+        wa.has_token
+          ? "已保存（" + wa.token_masked + "），留空保持不变"
+          : "输入 Cookie 或以 Bearer 开头的 Token",
+      ) +
+      '"></label><label class="full">成功判定字段<input name="success_field" maxlength="64" placeholder="success" value="' +
+      esc(wa.success_field || "success") +
+      '"></label>' +
+      (wa.has_token
+        ? '<label class="full check"><input type="checkbox" name="clear_token">清除已保存的 Token / Cookie</label>'
+        : "") +
+      '<p class="full">支持填写网关根地址（自动拼接 /api/v1/message/send/whatsapp）或完整 HTTPS 路径。以 Bearer 开头时按 Authorization 头发送，否则按 Cookie 头发送。</p></div>',
+    "保存配置",
+    (v) =>
+      save("channel-config", {
+        whatsapp: {
+          url: v.url,
+          group: v.group,
+          token: v.token,
+          success_field: v.success_field,
+          clear_token: !!v.clear_token,
+        },
+      }),
+  );
+}
+async function detail(a) {
+  const samples = await api("history/" + a.id);
+  let chart = "<p>暂无历史样本</p>";
+  if (samples.length) {
+    const peak = Math.max(1, ...samples.map((s) => s.ms || 0));
+    const bars = samples
+      .map(
+        (s, i) =>
+          '<rect x="' +
+          (i * 500) / samples.length +
+          '" y="' +
+          (115 - (100 * (s.ms || 0)) / peak) +
+          '" width="' +
+          Math.max(0.5, 500 / samples.length - 0.3) +
+          '" height="' +
+          ((100 * (s.ms || 0)) / peak + 3) +
+          '" fill="' +
+          (s.ok ? "#4676ea" : "#e05252") +
+          '"><title>' +
+          tm(s.ts) +
+          " · " +
+          fmt(s.ms, " ms") +
+          "</title></rect>",
+      )
+      .join("");
+    chart =
+      '<svg class="chart" viewBox="0 0 500 125" preserveAspectRatio="none">' +
+      bars +
+      "</svg><p>" +
+      tm(samples[0].ts) +
+      " 至 " +
+      tm(samples.at(-1).ts) +
+      " · 峰值 " +
+      fmt(peak, " ms") +
+      "</p>";
+  }
+  modal(
+    "目标详情",
+    "<code>" +
+      esc(a.target) +
+      "</code><p>" +
+      esc(a.project || "未分组") +
+      " · " +
+      esc(a.category) +
+      "　" +
+      health(a) +
+      "</p><h3>最近 24 小时 · 本地采样耗时</h3>" +
+      chart +
+      "<pre>" +
+      esc(JSON.stringify(a, null, 2)) +
+      "</pre>",
+  );
+}
+document.addEventListener("click", async (e) => {
+  const el = e.target.closest("[data-do]");
+  if (!el) return;
+  const { do: action, id } = el.dataset;
+  try {
+    if (action === "close") dlg.close();
+    if (action === "sso") {
+      await api("sso", {});
+      await enter();
+    }
+    if (action === "logout") {
+      await api("logout", {});
+      location.reload();
+    }
+    if (action === "page" || action === "clear") {
+      if (action === "page") {
+        page = +id;
+        if (page === 0) tabIndex = 0;
+        if (page === 1) domainQuery = "";
+      }
+      filters = {};
+      render();
+    }
+    if (action === "refresh") {
+      await reload();
+      toast("已重新读取本地数据");
+    }
+    if (action === "sourcePage") {
+      page = 6;
+      filters = {};
+      render();
+    }
+    if (action === "configure") configureSource();
+    if (action === "scan") {
+      await api("discover", {});
+      await reload();
+      toast("已请求只读发现");
+      for (let i = 0; i < 5 && page === 6 && state.source.pending; i++) {
+        await new Promise((done) => setTimeout(done, 1100));
+        if (page === 6 && !dlg.open) await reload();
+      }
+    }
+    if (action === "register") {
+      const ids = all("[name=candidate]:checked").map((x) => x.value);
+      if (!ids.length) throw Error("请先勾选需要登记的目标");
+      await preview({
+        discovered: ids,
+        snapshot: state.source.discovery.stamp,
+      });
+    }
+    if (action === "sync") {
+      await api("refresh", {});
+      toast("已请求调度器同步，结果以更新时间为准");
+    }
+    if (action === "guide")
+      modal(
+        "接入监控数据",
+        "<p>前往「数据源与采集」配置运行模式。API 使用部署时授权的地址。本地配置放入 prom-config 目录，支持只读自动发现，选择需要登记的目标后预览并发布。</p><h3>离线导入</h3><p>项目与域名 → 导入配置，粘贴脱敏的 static_configs 或 file_sd 目标列表。只导入资产标签，无历史数据。</p><h3>启用独立检查</h3><p>选择「项目与域名 → 添加域名」并勾选授权。高级资产检查另需 ATLAS_ALLOW_FILE 和 ATLAS_CHECKS。操作说明见 README。</p>",
+      );
+    if(action.startsWith("intel"))await intelAction(action,id);
+    if (action === "findings")
+      modal(
+        "接入已有安全报告",
+        "<p>由授权的资产清单或审计系统向 POST /ingest/findings 提交 records 数组，使用独立 FINDINGS_TOKEN。记录需包含已登记的 asset_id、cve、component、severity 和 status。支持疑似、确认、修复三种状态。这里展示最近收到的报告，不代表全部资产都已扫描。</p>",
+      );
+    if (action === "accessImport") importAccess();
+    if (action === "accessHelp") accessHelp();
+    if (action === "accessAll") {
+      page = 0;
+      tabIndex = 8;
+      render();
+    }
+    if (action === "edge")
+      modal(
+        "代理日志接入",
+        "<p>由可信日志采集器向 POST /ingest/edge 提交 records 数组，使用独立 EDGE_TOKEN。每条记录含 asset_id、原始直连地址 peer、xff，可选 real_ip 和 client_ip。服务端配置 TRUSTED_PROXIES 后再判断异常。结果仅为线索。</p>",
+      );
+    if (action === "batchGrant") batchGrant();
+    if (action === "newProject") newProject();
+    if (action === "projectSettings") newProject(true);
+    if (action === "addDomain" || action === "bulkDomain")
+      domainModal(action === "bulkDomain");
+    if (action === "projectReport") {
+      reportProject = currentProject;
+      page = 7;
+      render();
+    }
+    if (action === "section") {
+      tabIndex = +id;
+      render();
+    }
+    if (action === "hours") {
+      hours = +id;
+      render();
+    }
+    if (action === "printReport") window.print();
+    if (action === "ipNew") ipForm();
+    if (action === "ipFrom") ipForm(reportData.blocks[+id]);
+    if (["ipPass", "ipReject", "ipClose"].includes(action))
+      await save("ip-review", {
+        id: +id,
+        status: { ipPass: "reviewed", ipReject: "rejected", ipClose: "closed" }[
+          action
+        ],
+      });
+    if (action === "telemetry")
+      modal(
+        "监控数据来源",
+        "<h3>站点与服务器存活</h3><p>来自已授权的 Atlas 定期检查和 Prometheus 只读数据，采样最多保留 24 小时。</p><h3>安全事件</h3><p>包含已接收的 WAF 事件、代理链异常、漏洞报告及证书和基线告警。恢复消息不计入事件数。</p><h3>业务与接口流量</h3><p>由授权的网关或日志汇总器向 POST /ingest/telemetry 提交每分钟计数。" +
+          (state.telemetry
+            ? "接入令牌已配置。"
+            : "尚未配置 TELEMETRY_TOKEN。") +
+          "缺失数据不会用探测请求填充。</p>",
+      );
+    if (action === "new") edit();
+    if (action === "edit") {
+      const asset = state.assets.find((a) => a.id === id);
+      if (asset.managed) domainModal(false, asset);
+      else edit(asset);
+    }
+    if (action === "detail")
+      await detail(state.assets.find((a) => a.id === id));
+    if (action === "event")
+      modal(
+        "告警事件",
+        "<pre>" +
+          esc(
+            JSON.stringify(
+              state.events.find((r) => r.id === +id),
+              null,
+              2,
+            ),
+          ) +
+          "</pre>",
+      );
+    if (action === "import")
+      modal(
+        "导入静态目标",
+        '<p>粘贴脱敏 YAML 或本地资产 JSON。导入前将展示差异。</p><textarea name="text" required placeholder="- targets: [example.org:443]&#10;  labels: {project: 示例, group: tcp-port, idc: DC01}"></textarea>',
+        "预览导入",
+        preview,
+      );
+    if (["delete", "enable", "disable"].includes(action)) {
+      const ids = all("[name=selected]:checked").map((x) => x.value);
+      if (!ids.length) throw Error("请先选择本地资产");
+      await preview({ ids, action });
+    }
+    if (action === "rollback") await preview({ rollback: +id });
+    if (action === "route") editRoute(state.routes.find((r) => r.id === +id));
+    if (action === "drop")
+      modal(
+        "删除路由",
+        "删除后将根据剩余规则重新匹配后续事件。",
+        "确认删除",
+        () => save("route", { delete: +id }),
+      );
+    if (action === "channels")
+      modal(
+        "设置默认渠道",
+        channels(state.channels) + "<p>全部取消将停止全部路由的新通知。</p>",
+        "确认修改",
+        (v) => save("channels", { channels: selected(v) }),
+      );
+    if (action === "cfgTelegram") configTelegram();
+    if (action === "cfgWhatsapp") configWhatsapp();
+    if (action === "cfgSuppression") configSuppression();
+    if (action === "plan") await save("plan", { event_id: +id });
+    if (["approve", "reject"].includes(action))
+      await save("review", {
+        id: +id,
+        status: action === "approve" ? "已复核" : "已驳回",
+      });
+  } catch (err) {
+    toast(err.message);
+  }
+});
+enter().catch((e) => {
+  if (!e.message.includes("会话")) toast(e.message);
+});
+setInterval(() => {
+  if (
+    me &&
+    !me.rotate &&
+    !dlg.open &&
+    !document.hidden &&
+    !document.querySelector(
+      "input:focus,select:focus,[name=selected]:checked,[name=candidate]:checked",
+    )
+  )
+    reload().catch((e) => toast(e.message));
+}, 30000);
+
+const modes = {
+  standalone: "独立运行",
+  linked: "Prometheus 联动",
+  hybrid: "混合运行",
+};
+const methods = {
+  off: "关闭自动发现",
+  file: "本地配置文件",
+  api: "在线 Targets",
+  both: "文件与在线 Targets",
+};
+function sourcePanel(s) {
+  const src = s.source,
+    o = src.options,
+    d = src.discovery,
+    candidates = d.candidates || [];
+  const admin = me.role === "admin";
+  const live = Date.now() / 1000 - s.worker < 15;
+  const tags =
+    badge(modes[o.mode], "blue") +
+    badge(
+      !live
+        ? "调度未连接"
+        : src.ack === o.version
+          ? "配置已生效"
+          : "等待调度读取",
+      live && src.ack === o.version ? "green" : "amber",
+    );
+  let out =
+    '<div class="info line"><div class="actions">' +
+    tags +
+    "</div>" +
+    (admin ? btn("配置数据源", "configure", "", "primary") : "") +
+    "</div>";
+  const modeText = {
+    standalone: "仅运行 Atlas 本地资产任务，保留配置和历史。",
+    linked: "读取 Prometheus 已有数据或目标清单，暂停独立检查。",
+    hybrid: "Prometheus 采集与 Atlas 授权检查并行，分别管理。",
+  };
+  out += panel(
+    "采集服务",
+    '<div class="pad"><p>' +
+      modeText[o.mode] +
+      '</p><div class="grid"><div class="sourcebox"><b>Prometheus 指标</b><p>' +
+      esc(s.configured ? o.url || "已配置" : "未连接 API") +
+      "</p>" +
+      (s.configured
+        ? badge(
+            s.prom.error ||
+              (s.prom.ts ? "更新于 " + tm(s.prom.ts) : "等待首次查询"),
+            s.prom.error ? "red" : s.prom.ts ? "green" : "amber",
+          )
+        : badge("未启用")) +
+      '</div><div class="sourcebox"><b>Atlas 本地检查</b><p>项目域名 " + (s.siteChecks?"运行中":"已暂停") + "　·　高级检查 " + (s.checks?"运行中":"已暂停") + "</p>' +
+      badge(
+        src.local
+          ? "按已发布清单运行"
+          : !src.allowed
+            ? "部署环境未开放独立检查"
+            : "已暂停",
+        src.local ? "green" : "",
+      ) +
+      "</div></div></div>",
+    s.configured && canEdit() ? btn("同步指标", "sync") : "",
+  );
+  if (!admin) return out + "<p>数据源设置与清单审核仅管理员可用。</p>";
+  let info =
+    '<div class="pad"><p>' +
+    esc(methods[o.method]) +
+    (o.file ? " · " + esc(o.file) : "") +
+    (o.method !== "off"
+      ? o.auto
+        ? " · 每 " + o.period + " 秒"
+        : " · 手动触发"
+      : "") +
+    "</p>";
+  if (d.error) info += '<p class="danger">' + esc(d.error) + "</p>";
+  if (src.pending) info += "<p>已提交发现请求，等待调度结果…</p>";
+  if (d.ts)
+    info +=
+      "<p>上次成功 " +
+      tm(d.ts) +
+      "　共 " +
+      candidates.length +
+      " 个　新增 " +
+      d.added +
+      "　移出 " +
+      d.removed +
+      "　重复 " +
+      d.duplicates +
+      "　跳过 " +
+      d.skipped +
+      "</p>";
+  info +=
+    "<p>发现的实例只进入清单。确认导入后只登记资产，源端移除不会删除本地资产。</p></div>";
+  if (candidates.length) {
+    const mark = d.error || src.pending;
+    info += table(
+      [
+        mark
+          ? "状态"
+          : '<input type="checkbox" id="select-candidates" aria-label="全选待登记目标">',
+        "目标",
+        "Job",
+        "项目",
+        "分类",
+        "环境",
+        "机房",
+      ],
+      candidates.map((r) => [
+        r.registered
+          ? badge("已登记", "green")
+          : mark
+            ? "—"
+            : '<input type="checkbox" name="candidate" aria-label="选择待登记目标" value="' +
+              esc(r.id) +
+              '">',
+        ...[r.target, r.job, r.project, r.category, r.env, r.idc].map((v) =>
+          esc(v || "—"),
+        ),
+      ]),
+    );
+  } else if (o.method !== "off" && !src.pending && !d.error)
+    info += empty(
+      d.ts ? "没有可登记的目标" : "尚无发现记录",
+      "可点击「立即发现」读取当前配置。",
+    );
+  const ops =
+    (o.method !== "off" && !src.pending ? btn("立即发现", "scan") : "") +
+    (candidates.some((x) => !x.registered) && !d.error && !src.pending
+      ? btn("预览登记", "register", "", "primary")
+      : "");
+  out += panel("目标发现", info, ops);
+  return out;
+}
+function configureSource() {
+  const src = state.source,
+    o = src.options;
+  const choices = (map, v) =>
+    Object.entries(map)
+      .map(
+        ([key, label]) =>
+          '<option value="' +
+          esc(key) +
+          '" ' +
+          (key === v ? "selected" : "") +
+          ">" +
+          esc(label) +
+          "</option>",
+      )
+      .join("");
+  const field = (title, name, map, value) =>
+    '<label class="full">' +
+    title +
+    '<select name="' +
+    name +
+    '">' +
+    choices(map, value) +
+    "</select></label>";
+  const select = (list, placeholder) =>
+    Object.fromEntries([["", placeholder], ...list.map((v) => [v, v])]);
+  modal(
+    "配置数据源",
+    '<div class="grid" id="sourceform">' +
+      field("运行模式", "mode", modes, o.mode) +
+      '<label class="full check"><input type="checkbox" name="local" ' +
+      (o.local ? "checked" : "") +
+      ">运行已独立授权的本地检查</label>" +
+      (!src.allowed
+        ? '<p class="full">项目域名需开启 ATLAS_SITE_CHECKS，高级资产需配置授权清单和 ATLAS_CHECKS。</p>'
+        : "") +
+      field(
+        "只读 API 地址",
+        "url",
+        select(src.urls, "不读取 API，仅联动文件"),
+        o.url,
+      ) +
+      '<label class="full">指标刷新周期（秒）<input name="interval" type="number" required min="30" max="3600" value="' +
+      o.interval +
+      '"></label>' +
+      field("目标发现方式", "method", methods, o.method) +
+      field(
+        "配置入口",
+        "file",
+        select(src.files, "请选择只读目录中的文件"),
+        o.file,
+      ) +
+      '<label class="check"><input type="checkbox" name="auto" ' +
+      (o.auto ? "checked" : "") +
+      '>定时发现</label><label>发现周期（秒）<input name="period" type="number" min="60" max="86400" required value="' +
+      o.period +
+      '"></label>' +
+      '<p class="full">仅显示部署时授权的 API 和只读挂载的配置文件。支持 static_configs 和 file_sd_configs。单独读取文件时不产生在线状态。</p></div>',
+    "保存配置",
+    (v) =>
+      save("source", {
+        ...v,
+        version: o.version,
+        auto: !!v.auto,
+        local: !!v.local,
+      }),
+  );
+  const f = $("#modal").elements;
+  const redraw = () => {
+    const independent = f.mode.value === "standalone",
+      file = ["file", "both"].includes(f.method.value);
+    for (const name of [
+      "url",
+      "method",
+      "file",
+      "auto",
+      "period",
+      "interval",
+    ]) {
+      f[name].closest("label").hidden =
+        independent ||
+        (name === "file" && !file) ||
+        (name === "interval" && !f.url.value) ||
+        (["auto", "period"].includes(name) && f.method.value === "off") ||
+        (name === "period" && !f.auto.checked);
+    }
+    f.local.disabled = !src.allowed || f.mode.value === "linked";
+    f.file.required = !independent && file;
+  };
+  $("#sourceform").onchange = redraw;
+  redraw();
+}
+document.addEventListener("change", (e) => {
+  if (e.target.id === "select-candidates")
+    all("[name=candidate]").forEach((x) => (x.checked = e.target.checked));
+});

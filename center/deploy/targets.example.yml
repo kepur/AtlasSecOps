@@ -1,0 +1,11 @@
+- targets: ["example.org:80", "example.net:80"]
+  labels:
+    group: tcp-port
+    idc: DC01
+    project: 收银台
+    env: test
+- targets: ["https://example.org/version.txt"]
+  labels:
+    group: http
+    project: 收银台
+    env: test
