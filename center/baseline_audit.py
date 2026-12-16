@@ -23,7 +23,7 @@ LAYER_LABELS = {
     "all": "全四层基线核查",
     "network": "L3/L4 网络与传输层",
     "platform": "L5 系统、容器与环境层",
-    "runtime": "L6 中间件与服务器层",
+    "runtime": "L6 中间件、语言与框架层",
     "web": "L7 Web 应用与防护层",
 }
 
@@ -49,7 +49,15 @@ SENSITIVE_PATHS = [
     ("runtime", "plugin", "API 文档与组件", "/swagger-ui.html", re.compile(r"swagger-ui|SwaggerUIBundle", re.I)),
     ("runtime", "plugin", "API 文档与组件", "/v3/api-docs", re.compile(r'"openapi"\s*:|"paths"\s*:', re.I)),
     ("runtime", "plugin", "API 文档与组件", "/doc.html", re.compile(r"knife4j|swagger", re.I)),
-    ("runtime", "webserver", "调试组件泄露", "/phpinfo.php", re.compile(r"PHP Version|phpinfo\(\)", re.I)),
+    ("runtime", "frontend", "前端依赖 / 构建暴露", "/package.json", re.compile(r'"(name|dependencies|devDependencies|scripts)"\s*:', re.I)),
+    ("runtime", "frontend", "Vite 开发服务暴露", "/@vite/client", re.compile(r"(createHotContext|@vite/env|vite)", re.I)),
+    ("runtime", "php", "调试组件泄露", "/phpinfo.php", re.compile(r"PHP Version|phpinfo\(\)", re.I)),
+    ("runtime", "php", "PHP 依赖与框架配置", "/composer.json", re.compile(r'"(require|require-dev|autoload|laravel|topthink)"\s*:', re.I)),
+    ("runtime", "php", "PHP 已装组件清单", "/vendor/composer/installed.json", re.compile(r'"(packages|name|version)"\s*:', re.I)),
+    ("runtime", "php", "Laravel Ignition 调试接口", "/_ignition/health-check", re.compile(r'"can_execute_commands"\s*:', re.I)),
+    ("runtime", "python", "Python 依赖清单", "/requirements.txt", re.compile(r"^[a-zA-Z0-9_.-]+(\[[a-zA-Z0-9_,]+\])?\s*(==|>=|<=|~=)\s*[0-9]", re.M)),
+    ("runtime", "python", "OpenAPI / FastAPI 接口清单", "/openapi.json", re.compile(r'"openapi"\s*:\s*"[0-9.]+"', re.I)),
+    ("runtime", "python", "Werkzeug / Flask 调试台", "/console", re.compile(r"Werkzeug.*Console|EVALEX", re.I | re.S)),
     # L7 Web 应用与注入防护层
     ("web", "download", "非法下载 / 版本库", "/.git/HEAD", re.compile(r"^(ref:\s*refs/|[0-9a-f]{40}\b)", re.M)),
     ("web", "download", "非法下载 / 版本库", "/.svn/entries", re.compile(r"^(\d+|dir)\s*$", re.M)),
@@ -138,14 +146,20 @@ def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[
             ))
 
         csp = hdrs.get("content-security-policy", "")
+        csp_lower = csp.lower()
+        csp_unsafe = bool(csp and ("'unsafe-eval'" in csp_lower or "'unsafe-inline'" in csp_lower))
         items.append((
             "web",
             "xss",
             "安全响应头",
             "Content-Security-Policy (XSS 缓解)",
-            "pass" if csp else "warn",
-            "已设置" if csp else "缺失",
-            "已配置 CSP 缓解 XSS 风险" if csp else "建议配置 CSP 限制脚本与帧加载来源",
+            "pass" if (csp and not csp_unsafe) else "warn",
+            "含 unsafe-eval/inline" if csp_unsafe else ("已设置" if csp else "缺失"),
+            (
+                "CSP 包含 'unsafe-eval' 或 'unsafe-inline'，会削弱对 Vue/React 模板执行与 XSS 的防护"
+                if csp_unsafe
+                else ("已配置 CSP 缓解 XSS 风险" if csp else "建议配置 CSP 限制脚本与帧加载来源")
+            ),
         ))
 
         xcto = hdrs.get("x-content-type-options", "")
@@ -173,6 +187,70 @@ def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[
     return items
 
 
+DEBUG_SIGNATURES = [
+    ("runtime", "python", "框架调试模式", "Django Debug 页面", re.compile(r"You're seeing this error because you have\s+<code>DEBUG\s*=\s*True</code>|Django Version:", re.I)),
+    ("runtime", "python", "框架调试模式", "Flask / Werkzeug 堆栈", re.compile(r"Werkzeug Powered Traceback|Traceback \(most recent call last\):", re.I)),
+    ("runtime", "php", "框架调试模式", "PHP / Laravel / ThinkPHP 调试堆栈", re.compile(r"Whoops, looks like something went wrong|ThinkPHP[^\n<]{0,40}Exception|Fatal error:[^\n<]{0,120}on line \d+", re.I)),
+    ("runtime", "nodejs", "框架调试模式", "Node.js / Express / SSR 堆栈", re.compile(r"at (?:Object|Module|Function)\.<anonymous>.*node_modules/", re.I | re.S)),
+    ("runtime", "java", "框架调试模式", "Java / Spring / Tomcat 报错页", re.compile(r"Whitelabel Error Page|Apache Tomcat/[0-9.]+ - Error report", re.I)),
+]
+
+
+def _extract_local_js(body: str) -> str:
+    for m in re.finditer(r'<script[^>]+src=["\']([^"\']+\.js)(?:\?[^"\']*)?["\']', body or "", re.I):
+        src = m.group(1).strip()
+        if not src or src.startswith(("http://", "https://", "//")):
+            continue
+        return src if src.startswith("/") else "/" + src
+    return ""
+
+
+def _inspect_home_html(body: str, wanted: set[str]):
+    items = []
+    if not body:
+        return items
+    if "runtime" in wanted:
+        if re.search(r'/@vite/client\b|/__webpack_hmr\b', body, re.I):
+            items.append(("runtime", "frontend", "前端构建基线", "开发热更新脚本引用", "fail", "命中 HMR/@vite/client", "首页引用 Vite/Webpack 开发热更新脚本，生产环境应关闭 dev-server 并构建静态产物"))
+        if re.search(r'vue(?:\.runtime)?\.global\.js|__VUE_PROD_DEVTOOLS__\s*[:=]\s*true', body, re.I):
+            items.append(("runtime", "frontend", "前端框架基线", "Vue 开发构建 / DevTools", "warn", "非 prod 构建或开启 DevTools", "检测到未压缩 Vue 构建或 DevTools 开启迹象，建议发布 .prod.js 并关闭生产 DevTools"))
+        if re.search(r'sourceMappingURL\s*=\s*[^\s<"\']+\.map', body, re.I):
+            items.append(("runtime", "frontend", "前端源码暴露", "HTML 内联 sourceMappingURL", "warn", "存在 .map 引用", "检测到源码映射引用，请确认网关已拦截 *.map 并移除构建产物中的 sourceMap"))
+        m_ssr = re.search(r'(?:__NEXT_DATA__|__NUXT__)[^{<\n]{0,30}\{.{1,2000}', body, re.I | re.S)
+        if m_ssr and re.search(r'"(?:api_?key|secret|private_?key|access_?token|password)"\s*:', m_ssr.group(0), re.I):
+            items.append(("runtime", "frontend", "SSR 状态暴露", "Nuxt / Next 初始状态敏感键", "warn", "包含敏感字段名", "检测到 __NUXT__/__NEXT_DATA__ 序列化敏感键名，请核查服务端状态脱敏与最小化输出"))
+    if "web" in wanted:
+        ext_no_sri = [
+            m.group(0)
+            for m in re.finditer(r'<script\b[^>]+src=["\']https?://[^"\']+["\'][^>]*>', body, re.I)
+            if not re.search(r'\bintegrity\s*=', m.group(0), re.I)
+        ]
+        if ext_no_sri:
+            items.append(("web", "xss", "前端安全基线", "第三方脚本 SRI 校验", "warn", f"{len(ext_no_sri)} 个外链缺少 integrity", "存在未配置 Subresource Integrity(integrity) 的外链脚本，建议补充哈希防 CDN 篡改"))
+    return items
+
+
+def _inspect_debug_trace(path: str, body: str, wanted: set[str], seen: set[str]):
+    items = []
+    if not body or "runtime" not in wanted:
+        return items
+    for flayer, ftag, cat, label, sig in DEBUG_SIGNATURES:
+        if label in seen:
+            continue
+        if sig.search(body):
+            seen.add(label)
+            items.append({
+                "layer": flayer,
+                "tag": ftag,
+                "category": cat,
+                "item": f"{label} ({path})",
+                "level": "fail",
+                "actual": "响应包含调试堆栈特征",
+                "detail": "命中语言/框架调试报错页面，生产环境必须关闭 DEBUG 模式并统一返回脱敏错误页",
+            })
+    return items
+
+
 def run_probe(target: str, layer: str = "all") -> dict:
     if layer not in LAYER_LABELS:
         layer = "all"
@@ -181,7 +259,7 @@ def run_probe(target: str, layer: str = "all") -> dict:
     port = u.port or (443 if u.scheme == "https" else 80)
     try:
         addr_info = _resolve_public(u.hostname, port)
-        status, hdrs, _, tls_ver = _single_request(
+        status, hdrs, home_body, tls_ver = _single_request(
             addr_info, u.hostname, u.netloc, u.scheme, port, "GET", "/"
         )
     except (OSError, ValueError, ssl.SSLError, http.client.HTTPException) as exc:
@@ -195,6 +273,7 @@ def run_probe(target: str, layer: str = "all") -> dict:
         }
 
     findings = []
+    seen_traces = set()
     if "network" in wanted:
         findings.append({
             "layer": "network",
@@ -210,6 +289,41 @@ def run_probe(target: str, layer: str = "all") -> dict:
         findings.append(
             {"layer": flayer, "tag": ftag, "category": cat, "item": item, "level": level, "actual": actual, "detail": detail}
         )
+    for flayer, ftag, cat, item, level, actual, detail in _inspect_home_html(home_body, wanted):
+        findings.append(
+            {"layer": flayer, "tag": ftag, "category": cat, "item": item, "level": level, "actual": actual, "detail": detail}
+        )
+    findings.extend(_inspect_debug_trace("/", home_body, wanted, seen_traces))
+
+    local_js = _extract_local_js(home_body) if "runtime" in wanted else ""
+    if local_js:
+        map_path = local_js + ".map"
+        try:
+            m_status, m_hdrs, m_body, _ = _single_request(
+                addr_info, u.hostname, u.netloc, u.scheme, port, "GET", map_path
+            )
+            if m_status == 200 and re.search(r'"version"\s*:\s*3\b', m_body) and '"sources"' in m_body and '"mappings"' in m_body:
+                findings.append({
+                    "layer": "runtime",
+                    "tag": "frontend",
+                    "category": "前端源码暴露",
+                    "item": map_path,
+                    "level": "fail",
+                    "actual": f"HTTP {m_status} (SourceMap v3)",
+                    "detail": "前端 .js.map 源码映射可公开下载，可在构建中禁用 sourceMap 或在网关拦截 *.map",
+                })
+            elif m_status >= 400:
+                findings.append({
+                    "layer": "runtime",
+                    "tag": "frontend",
+                    "category": "前端源码暴露",
+                    "item": map_path,
+                    "level": "pass",
+                    "actual": f"HTTP {m_status}",
+                    "detail": "首屏 JS 源码映射未暴露",
+                })
+        except (OSError, ssl.SSLError, http.client.HTTPException):
+            pass
 
     # Dangerous HTTP methods (L7 web layer)
     if "web" in wanted:
@@ -278,6 +392,7 @@ def run_probe(target: str, layer: str = "all") -> dict:
             if fb_status == 200 and "html" in fb_hdrs.get("content-type", "").lower():
                 spa_fallback = True
                 spa_sample = fb_body[:256]
+            findings.extend(_inspect_debug_trace(NONEXISTENT_PATH, fb_body, wanted, seen_traces))
         except (OSError, ssl.SSLError, http.client.HTTPException):
             pass
 
@@ -302,7 +417,7 @@ def run_probe(target: str, layer: str = "all") -> dict:
             if p_status == 200:
                 is_html = "html" in ctype or p_body.lstrip().lower().startswith(("<!doctype", "<html"))
                 matched_sig = bool(signature.search(p_body))
-                if matched_sig and (not is_html or path.endswith((".html", "/druid/index.html"))):
+                if matched_sig and (not is_html or path.endswith((".html", "/druid/index.html")) or path == "/console"):
                     findings.append({
                         "layer": flayer,
                         "tag": ftag,

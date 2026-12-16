@@ -8,6 +8,69 @@ from store import audit, clean, merged, now, rows
 
 VER_RE = re.compile(r"(\d+(?:\.\d+){1,4})")
 RANGE_PART_RE = re.compile(r"(<=|>=|<|>|==|=)\s*(\d+(?:\.\d+){1,4})")
+ECOSYSTEM_ALIASES = {
+    "npm": ("npm", "nodejs", "node", "js", "frontend", "vue", "react"),
+    "pypi": ("pypi", "python", "pip"),
+    "packagist": ("packagist", "composer", "php"),
+    "maven": ("maven", "java", "gradle"),
+    "golang": ("golang", "go"),
+}
+PRODUCT_ALIASES = {
+    "@vue/runtime-core": ("@vue/runtime-core", "vue", "vue3", "vue.js"),
+    "@vue/compiler-sfc": ("@vue/compiler-sfc", "vue", "vue3", "vue.js"),
+    "vue": ("vue", "vue3", "vue.js"),
+    "laravel/framework": ("laravel/framework", "laravel"),
+    "topthink/framework": ("topthink/framework", "thinkphp"),
+    "symfony/http-foundation": ("symfony/http-foundation", "symfony"),
+    "symfony/http-kernel": ("symfony/http-kernel", "symfony"),
+}
+
+
+def _norm_ecosystem(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s.startswith("pkg:"):
+        s = s[4:].split("/", 1)[0]
+    for eco, aliases in ECOSYSTEM_ALIASES.items():
+        if s == eco or s in aliases:
+            return eco
+    return s
+
+
+def _purl_ecosystem(purl: str) -> str:
+    if isinstance(purl, str) and purl.lower().startswith("pkg:"):
+        return _norm_ecosystem(purl[4:].split("/", 1)[0])
+    return ""
+
+
+def _bulletins_ecosystems(text: str) -> set[str]:
+    low = text.lower()
+    found = set()
+    if re.search(r"\b(npm|vue|react|vite|nuxt|next\.js|nextjs|node\.js|nodejs|express|webpack)\b", low):
+        found.add("npm")
+    if re.search(r"\b(pypi|python|django|flask|fastapi|jinja2|werkzeug|starlette|uvicorn|gunicorn)\b", low):
+        found.add("pypi")
+    if re.search(r"\b(php|laravel|thinkphp|symfony|composer|twig|blade)\b", low):
+        found.add("packagist")
+    if re.search(r"\b(java|spring|maven|struts|log4j|tomcat|fastjson|shiro)\b", low):
+        found.add("maven")
+    return found
+
+
+def _name_candidates(name: str) -> list[str]:
+    cname = name.strip().lower()
+    if not cname:
+        return []
+    out = [cname]
+    for alias in PRODUCT_ALIASES.get(cname, ()):
+        if alias not in out:
+            out.append(alias)
+    if "/" in cname and not cname.startswith("@"):
+        vendor, pkg = cname.split("/", 1)
+        if vendor and vendor not in ("framework", "core", "bundle") and vendor not in out:
+            out.append(vendor)
+        if pkg and pkg not in ("framework", "core", "client", "server") and pkg not in out:
+            out.append(pkg)
+    return out
 
 
 def _ver_tuple(raw: str):
@@ -85,7 +148,7 @@ def parse_sbom_input(b: dict):
         ]
     raw = b.get("text", "")
     if not isinstance(raw, str) or not raw.strip():
-        raise InputError("请输入组件名称或粘贴 SBOM 清单（CycloneDX / SPDX / 文本列表）")
+        raise InputError("请输入组件名称或粘贴 SBOM 清单（CycloneDX / SPDX / package.json / composer.json / requirements.txt / 文本列表）")
     if len(raw) > 500000:
         raise InputError("SBOM 内容不能超过 500 KB")
     text = raw.strip()
@@ -100,11 +163,12 @@ def parse_sbom_input(b: dict):
         if isinstance(doc.get("components"), list):
             for c in doc["components"][:500]:
                 if isinstance(c, dict) and c.get("name"):
+                    eco = _purl_ecosystem(c.get("purl") or "") or _norm_ecosystem(str(c.get("type") or ""))
                     items.append(
                         {
                             "name": clean(str(c["name"]), 100),
                             "version": clean(str(c.get("version") or ""), 60),
-                            "ecosystem": clean(str(c.get("type") or c.get("purl") or ""), 40),
+                            "ecosystem": clean(eco, 40),
                             "patch_note": "",
                             "source": "cyclonedx",
                         }
@@ -121,32 +185,83 @@ def parse_sbom_input(b: dict):
                             "source": "spdx",
                         }
                     )
+        elif isinstance(doc.get("dependencies"), dict) or isinstance(doc.get("devDependencies"), dict):
+            for section in ("dependencies", "devDependencies", "peerDependencies"):
+                deps = doc.get(section)
+                if not isinstance(deps, dict):
+                    continue
+                for pkg, ver in list(deps.items())[:500]:
+                    if not isinstance(pkg, str) or not pkg.strip():
+                        continue
+                    items.append(
+                        {
+                            "name": clean(pkg.strip(), 100),
+                            "version": clean(str(ver or "").strip(), 60),
+                            "ecosystem": "npm",
+                            "patch_note": "",
+                            "source": "package_json",
+                        }
+                    )
+                    if len(items) >= 500:
+                        break
+        elif isinstance(doc.get("require"), dict) or isinstance(doc.get("require-dev"), dict):
+            for section in ("require", "require-dev"):
+                deps = doc.get(section)
+                if not isinstance(deps, dict):
+                    continue
+                for pkg, ver in list(deps.items())[:500]:
+                    if not isinstance(pkg, str) or not pkg.strip() or pkg.startswith("ext-"):
+                        continue
+                    items.append(
+                        {
+                            "name": clean(pkg.strip(), 100),
+                            "version": clean(str(ver or "").strip(), 60),
+                            "ecosystem": "packagist",
+                            "patch_note": "",
+                            "source": "composer_json",
+                        }
+                    )
+                    if len(items) >= 500:
+                        break
         else:
-            raise InputError("未识别的 JSON SBOM（支持 CycloneDX components 或 SPDX packages）")
+            raise InputError("未识别的 JSON 清单（支持 CycloneDX、SPDX、package.json、composer.json）")
     else:
         for line in text.splitlines()[:500]:
             s = line.strip()
-            if not s or s.startswith("#"):
+            if not s or s.startswith(("#", "-", "--")):
                 continue
             patch = ""
             if "#" in s:
                 s, patch = s.split("#", 1)
                 s, patch = s.strip(), clean(patch.strip(), 200)
-            if "@" in s and not s.startswith("@"):
+            s = s.split(";", 1)[0].strip()
+            eco = ""
+            if s.startswith("@") and "@" in s[1:]:
                 name, ver = s.rsplit("@", 1)
-            elif "==" in s:
-                name, ver = s.split("==", 1)
+                eco = "npm"
+            elif "@" in s and not s.startswith("@"):
+                name, ver = s.rsplit("@", 1)
+            elif any(op in s for op in ("==", "~=", ">=", "<=")):
+                m_pip = re.match(r"^([a-zA-Z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:==|~=|>=|<=)\s*([^,\s]+)", s)
+                if m_pip:
+                    name, ver = m_pip.group(1), m_pip.group(2)
+                    eco = "pypi"
+                else:
+                    parts = s.split()
+                    name = parts[0]
+                    ver = parts[1] if len(parts) > 1 else ""
             else:
                 parts = s.split()
                 name = parts[0]
                 ver = parts[1] if len(parts) > 1 else ""
-            if not name.strip():
+            name = re.sub(r"\[[^\]]+\]$", "", name.strip())
+            if not name:
                 continue
             items.append(
                 {
-                    "name": clean(name.strip(), 100),
+                    "name": clean(name, 100),
                     "version": clean(ver.strip(), 60),
-                    "ecosystem": "",
+                    "ecosystem": eco,
                     "patch_note": patch,
                     "source": "sbom_text",
                 }
@@ -226,26 +341,36 @@ def evaluate(db, project="", asset_id=""):
         (project,) if project else (),
     ).fetchone()[0]
 
-    # Pre-compile name regex per component
+    # Pre-compile name regex per component candidate alias
     comp_regex = {}
     for c in comps:
-        cname = c["name"].strip().lower()
-        if cname and cname not in comp_regex:
-            comp_regex[cname] = re.compile(rf"(?<![a-z0-9]){re.escape(cname)}(?![a-z0-9])", re.I)
+        for alias in _name_candidates(c["name"]):
+            if alias not in comp_regex:
+                comp_regex[alias] = re.compile(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", re.I)
 
     matches = []
     for b in bulletins:
         text = " ".join(str(b.get(k) or "") for k in ("title", "kev_title", "nvd_title"))
+        b_ecosystems = _bulletins_ecosystems(text)
         explicit_range, fixed, cond_src = _extract_conditions(b)
         cond_label = explicit_range or (f"< {fixed} (修复版本 {fixed})" if fixed else "未提供版本范围")
         fixed_t = _ver_tuple(fixed)
         for c in comps:
-            pat = comp_regex.get(c["name"].strip().lower())
-            if not pat or not pat.search(text):
+            c_eco = _norm_ecosystem(c.get("ecosystem", ""))
+            if c_eco in ECOSYSTEM_ALIASES and b_ecosystems and c_eco not in b_ecosystems:
+                continue
+            hit_alias = ""
+            for alias in _name_candidates(c["name"]):
+                pat = comp_regex.get(alias)
+                if pat and pat.search(text):
+                    hit_alias = alias
+                    break
+            if not hit_alias:
                 continue
             actual_ver = c["version"].strip()
             actual_t = _ver_tuple(actual_ver)
-            matched_reasons = [f"组件名命中公告：{c['name']}"]
+            hit_note = f"{c['name']}" + (f" (映射 {hit_alias})" if hit_alias != c["name"].strip().lower() else "")
+            matched_reasons = [f"组件名命中公告：{hit_note}"]
             excluded_reasons = []
             unknown_reasons = []
 
@@ -287,6 +412,7 @@ def evaluate(db, project="", asset_id=""):
                     "project": c["project"],
                     "target": c["target"],
                     "component": c["name"],
+                    "ecosystem": c_eco or c.get("ecosystem") or "",
                     "actual_version": actual_ver or "未知",
                     "advisory_condition": cond_label,
                     "condition_source": cond_src,
@@ -298,6 +424,10 @@ def evaluate(db, project="", asset_id=""):
             )
 
     assets_with_sbom = len({c["asset_id"] for c in comps})
+    eco_counts = {}
+    for c in comps:
+        ek = _norm_ecosystem(c.get("ecosystem", "")) or "other"
+        eco_counts[ek] = eco_counts.get(ek, 0) + 1
     summary = {
         "totalBulletins": total_bulletins,
         "totalAssets": len(assets),
@@ -310,5 +440,6 @@ def evaluate(db, project="", asset_id=""):
         "excludedCount": sum(1 for m in matches if m["verdict"] == "excluded"),
         "unknownCount": sum(1 for m in matches if m["verdict"] == "unknown"),
         "confirmedExposureCount": confirmed_exp,
+        "ecosystemBreakdown": eco_counts,
     }
     return {"components": comps, "matches": matches[:200], "summary": summary}

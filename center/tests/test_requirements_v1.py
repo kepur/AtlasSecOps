@@ -253,3 +253,62 @@ class RequirementsV1Tests(unittest.TestCase):
         self.assertEqual(rt_scan.json["outcome"], "已修复")
         retests = self.c.get(f"/api/security?project=支付&asset={self.asset_id}").json["retests"]
         self.assertEqual(len(retests), 4)
+
+    def test_frontend_php_python_manifests_and_scoped_sbom(self):
+        # 1. package.json (Vue 3) + composer.json (Laravel) + requirements.txt (Django) + scoped @vue/runtime-core
+        self.assertEqual(
+            self.post(
+                "sbom",
+                {
+                    "asset_id": self.asset_id,
+                    "text": json.dumps({"dependencies": {"vue": "3.4.0", "vite": "5.0.2"}}),
+                },
+            ).json["saved"],
+            2,
+        )
+        self.assertEqual(
+            self.post(
+                "sbom",
+                {
+                    "asset_id": self.asset_id,
+                    "text": json.dumps({"require": {"laravel/framework": "10.0.1"}}),
+                },
+            ).json["saved"],
+            1,
+        )
+        self.assertEqual(
+            self.post(
+                "sbom",
+                {
+                    "asset_id": self.asset_id,
+                    "text": "@vue/runtime-core@3.4.0\ndjango==4.2.1\n",
+                },
+            ).json["saved"],
+            2,
+        )
+        # Seed advisories for Vue, Laravel, Django
+        for cve, title, arange, fixv in [
+            ("CVE-2026-8101", "Vue template compiler XSS", "< 3.4.21", "3.4.21"),
+            ("CVE-2026-8102", "Laravel PHP request validation bypass", "< 10.10.0", "10.10.0"),
+            ("CVE-2026-8103", "Django Python SQL injection vulnerability", "< 4.2.11", "4.2.11"),
+        ]:
+            self.post(
+                "intel",
+                {
+                    "cve": cve,
+                    "title": title,
+                    "url": f"https://example.org/{cve.lower()}",
+                    "affected_range": arange,
+                    "fixed_version": fixv,
+                },
+            )
+        sbom = self.c.get("/api/intel?project=支付").json["sbom"]
+        by_ref_comp = {(m["ref"], m["component"]): m for m in sbom["matches"]}
+        self.assertEqual(by_ref_comp[("CVE-2026-8101", "vue")]["verdict"], "affected")
+        self.assertEqual(by_ref_comp[("CVE-2026-8101", "@vue/runtime-core")]["verdict"], "affected")
+        self.assertEqual(by_ref_comp[("CVE-2026-8102", "laravel/framework")]["verdict"], "affected")
+        self.assertEqual(by_ref_comp[("CVE-2026-8103", "django")]["verdict"], "affected")
+        eco = sbom["summary"]["ecosystemBreakdown"]
+        self.assertGreaterEqual(eco.get("npm", 0), 3)
+        self.assertGreaterEqual(eco.get("packagist", 0), 1)
+        self.assertGreaterEqual(eco.get("pypi", 0), 1)

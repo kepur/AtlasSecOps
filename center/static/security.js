@@ -298,7 +298,7 @@ function baselinePanel(d, a) {
               : ""),
         ]),
       )
-    : '<p class="muted">尚未运行基线核查。点击右上角「基线与暴露面核查」可逐项验证 /.git、/.env、/actuator、/swagger、.sql、TRACE 方法及安全响应头。</p>';
+    : '<p class="muted">尚未运行基线核查。点击右上角「基线与暴露面核查」可逐项验证 /.git、/.env、/actuator、/package.json、/composer.json、/requirements.txt、/@vite/client、SourceMap、调试堆栈、TRACE 及安全响应头。</p>';
   return panel(
     "敏感路径 / 危险方法 / 安全头基线核查",
     body,
@@ -452,8 +452,8 @@ function layerView(d, a) {
             [
               "DNS / 标准端口 / TLS 协议实测，CDN 代理链按日志核对",
               "环境配置 (.env / .ssh / .kube) 与服务端信息泄露核查",
-              "Nginx / Java / Web 服务器暴露面核查与组件情报匹配",
-              "备份下载 / HTTP 危险方法 / 响应头缓解 + 注入报告核对",
+              "Nginx / Java / Vue 前端 / PHP / Python 等框架暴露面与组件匹配",
+              "备份下载 / XSS / SSTI / 反序列化 / 原型链 / 响应头 + 扫描核对",
             ][i] +
             '</p><div class="secTags">' +
             Object.entries(tags)

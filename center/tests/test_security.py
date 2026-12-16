@@ -400,7 +400,7 @@ class SecurityTests(unittest.TestCase):
             self.assertTrue(any(f["item"] == "/actuator" for f in rep_rt["findings"]))
             self.assertFalse(any(f["item"] == "/.env" for f in rep_rt["findings"]))
 
-        # Intel layerCounts & expanded OSI attack categories
+        # Intel layerCounts & expanded OSI attack categories (including frontend, PHP, Python, SSTI, deserialization)
         b_res = self.post(
             "intel",
             {
@@ -410,13 +410,63 @@ class SecurityTests(unittest.TestCase):
             },
         )
         self.assertEqual(b_res.status_code, 200, b_res.data)
+        self.post(
+            "intel",
+            {
+                "title": "Vue 3 prototype pollution, PHP Laravel deserialization and Python Django SSTI",
+                "url": "https://example.org/advisory-frameworks",
+                "cve": "CVE-2026-4456",
+            },
+        )
         cat = self.get("intel")
         self.assertIn("layerCounts", cat)
         self.assertGreaterEqual(cat["layerCounts"]["layers"]["web"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["layers"]["runtime"], 2)
         self.assertGreaterEqual(cat["layerCounts"]["tags"]["sqli"], 1)
         self.assertGreaterEqual(cat["layerCounts"]["tags"]["cmdi"], 1)
         self.assertGreaterEqual(cat["layerCounts"]["tags"]["traversal"], 1)
         self.assertGreaterEqual(cat["layerCounts"]["tags"]["nginx"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["frontend"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["php"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["python"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["ssti"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["deser"], 1)
+
+        # Runtime layer probe detects Vue/Vite SourceMap, PHP Composer/debug, and Python Django/requirements
+        def framework_req(_addr, _host, _netloc, _scheme, _port, method, path):
+            if path == "/":
+                return (
+                    200,
+                    {"content-security-policy": "default-src 'self' 'unsafe-eval'"},
+                    '<html><script src="/assets/app.js"></script><script src="https://cdn.example.net/vue.js"></script></html>',
+                    "TLSv1.3",
+                )
+            if path == "/assets/app.js.map":
+                return 200, {"content-type": "application/json"}, '{"version":3,"sources":["src/App.vue"],"mappings":"AAAA"}', ""
+            if path == "/package.json":
+                return 200, {"content-type": "application/json"}, '{"name":"web","dependencies":{"vue":"3.4.0"}}', ""
+            if path == "/composer.json":
+                return 200, {"content-type": "application/json"}, '{"require":{"laravel/framework":"10.0.0"}}', ""
+            if path == "/requirements.txt":
+                return 200, {"content-type": "text/plain"}, "django==4.2.1\n", ""
+            if path == "/_atlas_baseline_404_probe_check":
+                return 404, {"content-type": "text/html"}, "<h1>Page not found</h1><p>You're seeing this error because you have <code>DEBUG = True</code></p>", ""
+            return 404, {"content-type": "text/plain"}, "not found", ""
+
+        with (
+            patch.object(baseline_audit, "_resolve_public", return_value=(2, 1, 6, "", ("93.184.216.34", 443))),
+            patch.object(baseline_audit, "_single_request", side_effect=framework_req),
+        ):
+            fw_all = baseline_audit.run_probe("https://fw.example.org/", "all")
+        items = {f["item"]: f for f in fw_all["findings"]}
+        self.assertEqual(items["/assets/app.js.map"]["level"], "fail")
+        self.assertEqual(items["/assets/app.js.map"]["tag"], "frontend")
+        self.assertEqual(items["/package.json"]["level"], "fail")
+        self.assertEqual(items["/composer.json"]["level"], "fail")
+        self.assertEqual(items["/requirements.txt"]["level"], "fail")
+        self.assertEqual(items["第三方脚本 SRI 校验"]["level"], "warn")
+        self.assertEqual(items["Content-Security-Policy (XSS 缓解)"]["level"], "warn")
+        self.assertTrue(any("Django Debug 页面" in k and v["level"] == "fail" for k, v in items.items()))
 
     def test_nginx_and_ipmap_audit(self):
         # Empty rejected
