@@ -2,7 +2,6 @@
 let reportProject = "",
   hours = 1,
   tabIndex = 0,
-  reportSeq = 0,
   reportData = null;
 const sections = [
   "概览",
@@ -243,7 +242,8 @@ function eventFilters() {
       .join("") +
     '</select><input id="eventQuery" type="search" placeholder="搜索事件、域名、IP 或路径…" value="' +
     esc(logSearch) +
-    '"></div><div id="logRows"></div>'
+    '"></div>' +
+    keep("logRows")
   );
 }
 function bindEventFilters(d) {
@@ -260,7 +260,7 @@ function bindEventFilters(d) {
           .toLowerCase()
           .includes(logSearch.trim().toLowerCase()),
     );
-    $("#logRows").innerHTML = reportEvents({ events });
+    patch($("#logRows"), reportEvents({ events }));
   }
   $("#eventLevel").onchange = (e) => {
     logRisk = e.target.value;
@@ -308,7 +308,7 @@ function reportEvents(d, compact = false) {
             ...(compact ? [] : [esc(e.client || "—")]),
             '<span title="' + esc(url) + '">' + esc(url) + "</span>",
             esc(statusMap[e.action] || e.action),
-            esc(e.source),
+            esc(eventSources[e.source] || e.source),
           ];
         }),
       )
@@ -366,7 +366,7 @@ function uptimeTable(d) {
             asset = state.assets.find((x) => x.id === a.id) || a;
           return [
             esc(a.project || "未分组"),
-            link(a.target, "detail", a.id),
+            link(healthTarget(asset), "detail", a.id),
             projectHealth(asset),
             esc(a.status ?? "—"),
             s ? fmt((100 * s.good) / s.n, "%") : "—",
@@ -417,7 +417,7 @@ function ipPanel(d) {
     ) +
     panel(
       "IP 封禁复核",
-      '<p class="pad">这里只记录封禁建议和复核结论。请求被拦截不代表该 IP 已加入生产黑名单。</p>' +
+      '<p class="note">这里只记录封禁建议和复核结论。请求被拦截不代表该 IP 已加入生产黑名单。</p>' +
         (d.ip.length
           ? table(
               [
@@ -633,11 +633,11 @@ function reportQuery() {
 function reportShell() {
   const tabs =
     page === 0
-      ? '<div class="subtabs">' +
-        sections
-          .map((s, i) => btn(s, "section", i, tabIndex === i ? "chosen" : ""))
-          .join("") +
-        "</div>"
+      ? tabsBar(
+          sections.map((s, i) => [i, s]),
+          tabIndex,
+          "section",
+        )
       : "";
   if (page === 0 && tabIndex === 0) {
     return (
@@ -646,10 +646,12 @@ function reportShell() {
       projectMenu(reportProject) +
       '</div><div class="actions">' +
       link("查看历史报表", "page", 7) +
-      '</div></div><div id="reportBody">' +
+      "</div></div>" +
+      keep("stats", "", "cards") +
+      '<div id="reportBody">' +
       panel(
         '当前待处理　<small id="liveCount"></small>',
-        '<div id="liveIssues"></div>',
+        keep("liveIssues"),
         link("告警中心", "page", 3),
       ) +
       "</div>"
@@ -680,7 +682,8 @@ function reportShell() {
         esc(reportQuery()) +
         '&amp;format=csv">导出 CSV</a>'
       : "") +
-    '</div></div><div id="reportBody"></div>'
+    "</div></div>" +
+    keep("reportBody", skeleton())
   );
 }
 function bindProjectFilter() {
@@ -692,19 +695,16 @@ function bindProjectFilter() {
   };
 }
 async function loadReport() {
-  const seq = ++reportSeq,
-    container = $("#reportBody");
-  if (!container) return;
   bindProjectFilter();
-  container.innerHTML = '<div class="muted">正在读取报表…</div>';
-  try {
-    const d = await api("report?" + reportQuery());
-    if (seq !== reportSeq || !container.isConnected) return;
-    reportData = d;
-    container.innerHTML = reportPageBody(d);
-    if ($("#eventQuery")) bindEventFilters(d);
-  } catch (e) {
-    if (container.isConnected)
-      container.innerHTML = '<p class="info">' + esc(e.message) + "</p>";
-  }
+  const view = page;
+  const done = await fillFrom(
+    $("#reportBody"),
+    [view, tabIndex, reportQuery()].join("|"),
+    () => api("report?" + reportQuery()),
+    (d) => {
+      reportData = d;
+      return reportPageBody(d);
+    },
+  );
+  if (done && page === view && $("#eventQuery")) bindEventFilters(reportData);
 }

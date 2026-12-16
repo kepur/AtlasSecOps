@@ -1,0 +1,14 @@
+id: cve-2020-0004
+title: IP伪造 + CMDI 组合链
+steps:
+  - ref: xff_probe
+    title: XFF头探测
+  - ref: cmdi_marker_sleep
+    title: 命令注入与延迟测试
+evaluation:
+  mode: assessment
+  required_states:
+    xff_probe: "risk"
+    cmdi_marker_sleep: "risk"
+description: "IP伪造与命令注入的组合检测"
+expected_cvss_base: 7.2

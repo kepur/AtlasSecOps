@@ -30,7 +30,7 @@ function intelTags(a) {
   );
 }
 function feedLabels(sync) {
-  const t = Date.now() / 1000;
+  const t = nowAt();
   return Object.entries({ kev: "CISA KEV", nvd: "NVD", epss: "FIRST EPSS" })
     .map(([k, v]) => {
       const f = sync.feeds[k],
@@ -59,17 +59,40 @@ function feedLabels(sync) {
     .join("");
 }
 async function intelPage() {
-  const root = $("#content");
-  root.innerHTML = '<div id="intelList"><p>正在读取漏洞情报…</p></div>';
-  const el = $("#intelList");
-  $("#title .actions").innerHTML =
+  titleActions(
     link("分层扫描", "secIntel") +
-    link("报告接入", "findings") +
-    (me.role === "admin" ? btn("同步设置", "intelSettings") : "") +
-    (intelEdit() ? btn(icon(7) + " 登记预警", "intelAdd", "", "primary") : "");
-  try {
-    const d = await api("intel?" + new URLSearchParams(intelQuery));
-    if (!el.isConnected) return;
+      link("报告接入", "findings") +
+      (me.role === "admin" ? btn("组合验证", "v3LabSelect") : "") +
+      (me.role === "admin" ? btn("同步设置", "intelSettings") : "") +
+      (intelEdit() ? btn(icon(7, 16) + " 登记预警", "intelAdd", "", "primary") : ""),
+  );
+  mount($("#content"), "8", keep("intelList", skeleton(5)));
+  const query = new URLSearchParams(intelQuery);
+  const done = await fillFrom(
+    $("#intelList"),
+    String(query),
+    () => api("intel?" + query),
+    intelBody,
+  );
+  if (!done || page !== 8) return;
+  const form = $("#intelFilters");
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    Object.assign(intelQuery, values(form), { page: 1 });
+    intelPage();
+  };
+  form.elements.project.onchange = () => {
+    form.elements.asset.value = "";
+    form.requestSubmit();
+  };
+  form.elements.layer.onchange = () => {
+    form.elements.tag.value = "";
+    form.requestSubmit();
+  };
+  form.elements.tag.onchange = form.elements.asset.onchange = () =>
+    form.requestSubmit();
+}
+function intelBody(d) {
     intelSnapshot = d;
     intelQuery.page = d.page;
     const stats = d.stats,
@@ -91,6 +114,8 @@ async function intelPage() {
           ],
           d.items.map((a) => [
             '<div class="intelBrief">' +
+              (me.role === "admin" && !a.withdrawn && /^CVE-\d{4}-\d{4,}$/.test(a.ref)
+                ? '<input type="checkbox" data-own name="labCve" aria-label="选择 ' + esc(a.ref) + '" value="' + esc(a.ref) + '"> ' : "") +
               link(a.ref, "intelDetail", a.ref) +
               " " +
               a.tags.map((t) => badge(tags[t], "blue")).join(" ") +
@@ -110,6 +135,7 @@ async function intelPage() {
               : "待匹配",
             tm(a.updated),
           ]),
+          d.items.map((a) => a.ref),
         )
       : empty(
           stats.total || intelQuery.project || intelQuery.q
@@ -123,7 +149,21 @@ async function intelPage() {
     const projects = [
       ...new Set([...projectChoices(), ...d.projects, intelQuery.project]),
     ].filter(Boolean);
-    el.innerHTML =
+    // All categories together fill a screen: list the matching ones first.
+    const counts = d.layerCounts?.tags || {},
+      chips = Object.entries(available).sort(
+        (a, b) => (counts[b[0]] || 0) - (counts[a[0]] || 0),
+      ),
+      chip = ([tk, tv]) =>
+        btn(
+          esc(tv) + " <i>" + (counts[tk] || 0) + "</i>",
+          "intelTagChip",
+          tk,
+          intelQuery.tag === tk ? "chosen" : "",
+        ),
+      first = chips.filter(([k], i) => i < 12 || k === intelQuery.tag),
+      more = chips.filter((x) => !first.includes(x));
+    return (
       '<div class="cards">' +
       card(
         "筛选结果",
@@ -156,18 +196,12 @@ async function intelPage() {
           tm(archive.floor) +
           "</p>"
         : "") +
-      '<div class="subtabs">' +
-      Object.entries(intelTabs)
-        .map(([k, v]) =>
-          btn(v, "intelTab", k, intelQuery.tab === k ? "chosen" : ""),
-        )
-        .join("") +
-      "</div>" +
+      tabsBar(Object.entries(intelTabs), intelQuery.tab, "intelTab") +
       panel(
-        "OSI 四层安全分类导航",
-        '<div class="subtabs">' +
+        "安全分层导航",
+        '<div class="chips pad">' +
           btn(
-            "全部层级 (" + s.total + ")",
+            "全部层级 <i>" + s.total + "</i>",
             "intelLayer",
             "",
             !intelQuery.layer ? "chosen" : "",
@@ -175,7 +209,7 @@ async function intelPage() {
           d.layers
             .map(([k, title]) =>
               btn(
-                esc(title) + " (" + (d.layerCounts?.layers?.[k] || 0) + ")",
+                esc(title) + " <i>" + (d.layerCounts?.layers?.[k] || 0) + "</i>",
                 "intelLayer",
                 k,
                 intelQuery.layer === k ? "chosen" : "",
@@ -183,20 +217,18 @@ async function intelPage() {
             )
             .join("") +
           '</div><div class="secTags">' +
-          Object.entries(available)
-            .map(([tk, tv]) =>
-              btn(
-                esc(tv) + " (" + (d.layerCounts?.tags?.[tk] || 0) + ")",
-                "intelTagChip",
-                tk,
-                intelQuery.tag === tk ? "riskTag" : "",
-              ),
-            )
-            .join("") +
-          "</div>",
+          first.map(chip).join("") +
+          "</div>" +
+          (more.length
+            ? '<details class="pad"><summary>其余 ' +
+              more.length +
+              ' 个类别</summary><div class="secTags">' +
+              more.map(chip).join("") +
+              "</div></details>"
+            : ""),
         canEdit()
           ? btn(
-              "按层发起基线核查",
+              "按层发起扫描",
               "intelScanLayer",
               intelQuery.layer || "all",
               "primary",
@@ -235,26 +267,8 @@ async function intelPage() {
           "</div></div>",
         me.role === "admin" && s.allowed ? link("立即同步", "intelSync") : "",
       ) +
-      sbomPanel(d);
-    const form = $("#intelFilters");
-    form.onsubmit = (e) => {
-      e.preventDefault();
-      Object.assign(intelQuery, values(form), { page: 1 });
-      intelPage();
-    };
-    form.elements.project.onchange = () => {
-      form.elements.asset.value = "";
-      form.requestSubmit();
-    };
-    form.elements.layer.onchange = () => {
-      form.elements.tag.value = "";
-      form.requestSubmit();
-    };
-    form.elements.tag.onchange = form.elements.asset.onchange = () =>
-      form.requestSubmit();
-  } catch (e) {
-    if (el.isConnected) el.textContent = e.message;
-  }
+      sbomPanel(d)
+    );
 }
 function intelForm(a = {}) {
   modal(
@@ -429,6 +443,8 @@ async function showIntel(ref) {
       (a.ref.startsWith("CVE-")
         ? source("https://nvd.nist.gov/vuln/detail/" + a.ref, "NVD")
         : "") +
+      (me.role === "admin" && !a.withdrawn && /^CVE-\d{4}-\d{4,}$/.test(a.ref)
+        ? btn("验证证据","v3LabSingle",a.ref) : "") +
       (intelEdit() ? link("编辑公告", "intelEdit") : "") +
       "</div>" +
       "<h3>" +
@@ -437,7 +453,7 @@ async function showIntel(ref) {
       esc(a.nvd_title || "暂无 NVD 摘要") +
       "</p>" +
       '<div class="info">CVSS ' +
-      (a.cvss ?? "—") +
+      cvssLabel(a.cvss) +
       "　·　EPSS " +
       esc(epssLabel(a.epss)) +
       "　" +
@@ -560,6 +576,7 @@ async function intelAction(action, id) {
   if (action === "intelScanLayer") {
     secProject = intelQuery.project || "";
     secAsset = intelQuery.asset || "";
+    secTabs[9] = "layers";
     page = 9;
     return render();
   }
@@ -574,7 +591,7 @@ async function intelAction(action, id) {
     const m = (intelSnapshot.sbom?.matches || [])[+id];
     if (!m) return;
     return modal(
-      "可解释匹配详情 · " + m.ref + " / " + m.component,
+      "匹配依据 · " + m.ref + " / " + m.component,
       "<p><b>目标：</b>" +
         esc(m.project + " · " + m.target) +
         "</p><p><b>实际版本：</b>" +
@@ -603,7 +620,7 @@ function sbomPanel(d) {
   const sbom = d.sbom || { components: [], matches: [], summary: {} };
   const sm = sbom.summary || {};
   const body =
-    '<div class="cards">' +
+    '<div class="cards inset">' +
     card("全库公告 / 资产覆盖", `${sm.totalBulletins || 0} / ${sm.assetsWithSbom || 0}`, `缺 SBOM 清单资产 ${sm.missingInventoryAssets || 0} 个`, 5, "blue") +
     card("组件 / 含精确版本", `${sm.identifiedComponents || 0} / ${sm.versionedComponents || 0}`, "无版本号不得直接定性", 1, "blue") +
     card("可解释受影响", sm.affectedCount || 0, `已排除 ${sm.excludedCount || 0} 项`, 3, sm.affectedCount ? "red" : "green") +
@@ -620,15 +637,15 @@ function sbomPanel(d) {
               { affected: "满足受影响条件", excluded: "已排除", unknown: "未知/待核" }[m.verdict] || m.verdict,
               m.verdict === "affected" ? "red" : m.verdict === "excluded" ? "green" : "amber",
             ),
-            '<div class="riskText">' +
+            '<div class="wrap">' +
               esc([...m.matched_reasons, ...m.excluded_reasons, ...m.unknown_reasons].join(" · ")) +
               "</div>",
             link("解释明细", "intelSbomDetail", i),
           ]),
         )
-      : '<p class="muted">尚未登记组件版本或暂无可解释匹配。请登记资产 SBOM/软件版本，缺清单时不可判定为零漏洞。</p>') +
+      : '<p class="note">尚未登记组件版本或暂无可解释匹配。请登记资产 SBOM/软件版本，缺清单时不可判定为零漏洞。</p>') +
     (sbom.components.length
-      ? "<h3>已登记软件组件 · " +
+      ? "<h3 class=\"inset\">已登记软件组件 · " +
         sbom.components.length +
         "</h3>" +
         table(
@@ -644,7 +661,7 @@ function sbomPanel(d) {
         )
       : "");
   return panel(
-    "SBOM / 软件清单与可解释 CVE 匹配 (AT-07)",
+    "SBOM 软件清单与 CVE 匹配",
     body,
     canEdit() || intelEdit() ? btn("登记 / 导入 SBOM", "intelSbomAdd", "", "primary") : "",
   );

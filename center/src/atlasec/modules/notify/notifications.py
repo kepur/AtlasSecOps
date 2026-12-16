@@ -1,0 +1,590 @@
+import os
+import re
+import secrets
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+from atlasec.core.db import clean, config, database, digest, dimensions, dump, get, now
+
+CHANNELS = ("whatsapp", "telegram")
+LEGACY = {"0": [], "1": ["telegram"], "2": ["whatsapp"], "4": ["whatsapp"]}
+TZ = timezone(timedelta(hours=8))
+HTTPS_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?")
+HTTPS_ORIGIN_RE = re.compile(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?")
+TG_TOKEN_RE = re.compile(r"[0-9]+:[a-zA-Z0-9_-]+")
+FIELD_NAME_RE = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+
+
+def channel_config(db):
+    saved = get(db, "channel_config") or {}
+    tg = saved.get("telegram") or {}
+    wa = saved.get("whatsapp") or {}
+    return {
+        "telegram": {
+            "api_base": str(tg.get("api_base") or "https://api.telegram.org").rstrip("/"),
+            "token": str(tg.get("token") or ""),
+            "chat_id": str(tg.get("chat_id") or ""),
+        },
+        "whatsapp": {
+            "url": str(wa.get("url") or "").rstrip("/"),
+            "token": str(wa.get("token") or ""),
+            "group": str(wa.get("group") or ""),
+            "success_field": str(wa.get("success_field") or "success"),
+        },
+    }
+
+
+def mask_secret(value):
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "****"
+    return value[:4] + "…" + value[-4:]
+
+
+def public_channel_config(db, admin):
+    cfg = channel_config(db)
+    tg, wa = cfg["telegram"], cfg["whatsapp"]
+    tg_ok = bool(tg["token"] and tg["chat_id"])
+    wa_ok = bool(wa["url"] and wa["group"] and wa["token"])
+    if not admin:
+        return {
+            "telegram": {"configured": tg_ok},
+            "whatsapp": {"configured": wa_ok},
+        }
+    return {
+        "telegram": {
+            "api_base": tg["api_base"],
+            "chat_id": tg["chat_id"],
+            "configured": tg_ok,
+            "has_token": bool(tg["token"]),
+            "token_masked": mask_secret(tg["token"]),
+        },
+        "whatsapp": {
+            "url": wa["url"],
+            "group": wa["group"],
+            "success_field": wa["success_field"],
+            "configured": wa_ok,
+            "has_token": bool(wa["token"]),
+            "token_masked": mask_secret(wa["token"]),
+        },
+    }
+
+
+def _clean_text(value, limit=128):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise TypeError("字段需要文本")
+    text = value.strip()
+    if re.search(r"[\x00-\x1f\x7f]", text):
+        raise ValueError("字段包含非法控制字符")
+    if len(text) > limit:
+        raise ValueError(f"字段长度不能超过 {limit}")
+    return text
+
+
+def validate_channel_config(payload, existing):
+    if not isinstance(payload, dict):
+        raise TypeError("配置格式无效")
+    if set(payload) - set(CHANNELS):
+        raise ValueError("仅支持 WhatsApp 和 Telegram")
+    tg_in = payload.get("telegram")
+    wa_in = payload.get("whatsapp")
+    if tg_in is not None and not isinstance(tg_in, dict):
+        raise TypeError("Telegram 配置格式无效")
+    if wa_in is not None and not isinstance(wa_in, dict):
+        raise TypeError("WhatsApp 配置格式无效")
+
+    tg = dict(existing["telegram"])
+    if tg_in is not None:
+        api_base = _clean_text(tg_in.get("api_base", tg["api_base"]), 256).rstrip("/")
+        if not api_base:
+            api_base = "https://api.telegram.org"
+        if not HTTPS_URL_RE.fullmatch(api_base):
+            raise ValueError("Telegram 接口地址需为有效 HTTPS URL")
+        chat_id = _clean_text(tg_in.get("chat_id", tg["chat_id"]), 128)
+        if tg_in.get("clear_token") is True:
+            token = ""
+        else:
+            raw_token = _clean_text(tg_in.get("token", ""), 256)
+            if raw_token:
+                if not TG_TOKEN_RE.fullmatch(raw_token):
+                    raise ValueError("Telegram Bot Token 格式错误")
+                token = raw_token
+            else:
+                token = tg["token"]
+        tg = {"api_base": api_base, "token": token, "chat_id": chat_id}
+
+    wa = dict(existing["whatsapp"])
+    if wa_in is not None:
+        url = _clean_text(wa_in.get("url", wa["url"]), 256).rstrip("/")
+        if url and not HTTPS_URL_RE.fullmatch(url):
+            raise ValueError("WhatsApp 接口地址需为有效 HTTPS URL")
+        group = _clean_text(wa_in.get("group", wa["group"]), 128)
+        success_field = (
+            _clean_text(wa_in.get("success_field", wa["success_field"]), 64)
+            or "success"
+        )
+        if not FIELD_NAME_RE.fullmatch(success_field):
+            raise ValueError("WhatsApp 成功判定字段格式无效")
+        if wa_in.get("clear_token") is True:
+            token = ""
+        else:
+            raw_token = _clean_text(wa_in.get("token", ""), 1024)
+            token = raw_token if raw_token else wa["token"]
+        wa = {
+            "url": url,
+            "token": token,
+            "group": group,
+            "success_field": success_field,
+        }
+
+    return {"telegram": tg, "whatsapp": wa}
+
+
+def webhook_config(db):
+    saved = get(db, "webhook_config") or {}
+    return {
+        "enabled": saved.get("enabled", True) is True,
+        "token": str(saved.get("token") or ""),
+        "legacy_enabled": saved.get("legacy_enabled", False) is True,
+        "legacy_token": str(saved.get("legacy_token") or ""),
+    }
+
+
+def effective_webhook_token(db):
+    cfg = webhook_config(db)
+    return cfg["token"] or os.getenv("WEBHOOK_TOKEN", "")
+
+
+def effective_legacy_token(db):
+    cfg = webhook_config(db)
+    return cfg["legacy_token"] or os.getenv("CONTROL_TOKEN", "")
+
+
+def public_webhook_config(db, admin):
+    cfg = webhook_config(db)
+    tok = cfg["token"] or os.getenv("WEBHOOK_TOKEN", "")
+    ltok = cfg["legacy_token"] or os.getenv("CONTROL_TOKEN", "")
+    if not admin:
+        return {"enabled": cfg["enabled"], "configured": bool(tok)}
+    return {
+        "enabled": cfg["enabled"],
+        "configured": bool(tok),
+        "has_token": bool(tok),
+        "token_masked": mask_secret(tok),
+        "source": "db" if cfg["token"] else ("env" if os.getenv("WEBHOOK_TOKEN") else "none"),
+        "legacy_enabled": cfg["legacy_enabled"] or os.getenv("ENABLE_LEGACY") == "1",
+        "legacy_db_enabled": cfg["legacy_enabled"],
+        "has_legacy_token": bool(ltok),
+        "legacy_token_masked": mask_secret(ltok),
+    }
+
+
+def validate_webhook_config(payload, existing):
+    if not isinstance(payload, dict):
+        raise TypeError("Webhook 配置格式无效")
+    updated = dict(existing)
+    generated = {}
+    if "enabled" in payload:
+        updated["enabled"] = payload["enabled"] is True
+    if "legacy_enabled" in payload:
+        updated["legacy_enabled"] = payload["legacy_enabled"] is True
+
+    for key, gen_key, clr_key, label in (
+        ("token", "generate_token", "clear_token", "Webhook Token"),
+        ("legacy_token", "generate_legacy_token", "clear_legacy_token", "旧接口 Control Token"),
+    ):
+        if payload.get(gen_key) is True:
+            val = secrets.token_urlsafe(32)
+            updated[key] = val
+            generated[key] = val
+        elif payload.get(clr_key) is True:
+            updated[key] = ""
+        elif key in payload:
+            raw = _clean_text(payload.get(key), 256)
+            if raw:
+                if len(raw) < 12 or re.search(r"\s", raw):
+                    raise ValueError(f"{label} 需为 12–256 位且不含空格")
+                updated[key] = raw
+
+    return updated, generated
+
+
+def channels(value):
+    if not isinstance(value, list) or not all(x in CHANNELS for x in value):
+        raise ValueError("不支持的告警渠道")
+    return [c for c in CHANNELS if c in value]
+
+
+def supported(value):
+    """Read old settings without falling back to a different destination."""
+    return [c for c in CHANNELS if isinstance(value, list) and c in value]
+
+
+def defaults(db):
+    return supported(get(db, "channels", ["whatsapp"]))
+
+
+def choose(db, e):
+    default = defaults(db)
+    if not default:
+        return []
+    r = db.execute(
+        """SELECT * FROM routes WHERE project IN ('',?) AND category IN ('',?)
+        AND env IN ('',?) AND severity IN ('',?)
+        ORDER BY ((project!='')+(category!='')+(env!='')+(severity!='')) DESC,
+        (project!='') DESC,(category!='') DESC,id DESC LIMIT 1""",
+        tuple(e[k] for k in ("project", "category", "env", "severity")),
+    ).fetchone()
+    if r is None:
+        return default
+    if r["muted"] > now():
+        return []
+    return supported((r["channels"] or "").split(","))
+
+
+def localtime(value):
+    if not value or value.startswith("0001-"):
+        return ""
+    dt = datetime.fromisoformat(value)
+    if not dt.tzinfo:
+        raise ValueError("时间缺少时区")
+    return dt.astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def webhook_events(db, payload):
+    alerts = payload.get("alerts")
+    if not isinstance(alerts, list) or not 1 <= len(alerts) <= 1000:
+        raise ValueError("alerts 无效")
+    events = []
+    _, assets = config(db)
+    by_target = defaultdict(list)
+    for a in assets.values():
+        if a.get("target"):
+            by_target[a["target"]].append(a)
+    for alert in alerts:
+        if not isinstance(alert, dict) or not isinstance(alert.get("labels"), dict):
+            raise TypeError("labels 无效")
+        labels = {**payload.get("commonLabels", {}), **alert["labels"]}
+        status = alert.get("status", payload.get("status"))
+        if status not in ("firing", "resolved") or not labels.get("alertname"):
+            raise ValueError("告警状态或名称缺失")
+        a = dimensions(labels)
+        matching = [
+            m
+            for m in by_target[a["target"]]
+            if all(
+                not m.get("source_" + k, m.get(k))
+                or not a[k]
+                or m.get("source_" + k, m.get(k)) == a[k]
+                for k in ("env", "job", "idc", "project")
+            )
+        ]
+        if len(matching) == 1:
+            for k in ("project", "category", "env"):
+                a[k] = matching[0].get(k) or a[k]
+        annotations = {
+            **payload.get("commonAnnotations", {}),
+            **alert.get("annotations", {}),
+        }
+        title = clean(labels["alertname"])
+        summary = clean(
+            annotations.get("summary") or annotations.get("description") or title, 300
+        )
+        events.append(
+            {
+                "source": "alertmanager",
+                "fingerprint": digest("am/" + dump(labels)),
+                "project": a["project"] or "未分组",
+                "category": a["category"] or title,
+                "env": a["env"],
+                "severity": clean(labels.get("severity", "warning")),
+                "target": a["target"] or a["idc"] or title,
+                "status": status,
+                "summary": summary,
+                "start": localtime(alert.get("startsAt", "")),
+                "end": localtime(alert.get("endsAt", ""))
+                if status == "resolved"
+                else "",
+            }
+        )
+    return events
+
+
+def suppression_config(db):
+    saved = get(db, "suppression") or {}
+    default_min = max(1, int(os.getenv("REPEAT_SECONDS", "3600")) // 60)
+    return {
+        "enabled": saved.get("enabled", True) is True,
+        "repeat_minutes": int(saved.get("repeat_minutes", default_min)),
+        "max_repeats": int(saved.get("max_repeats", 3)),
+        "backoff_hours": int(saved.get("backoff_hours", 12)),
+    }
+
+
+def validate_suppression(payload):
+    if not isinstance(payload, dict):
+        raise TypeError("抑制策略格式无效")
+    enabled = payload.get("enabled", True) is True
+    try:
+        repeat_minutes = int(payload.get("repeat_minutes", 60))
+        max_repeats = int(payload.get("max_repeats", 3))
+        backoff_hours = int(payload.get("backoff_hours", 12))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("抑制参数需为整数") from exc
+    if not 1 <= repeat_minutes <= 1440:
+        raise ValueError("常规重复告警间隔范围为 1–1440 分钟")
+    if not 1 <= max_repeats <= 50:
+        raise ValueError("连续告警触发抑制次数范围为 1–50 次")
+    if not 1 <= backoff_hours <= 168:
+        raise ValueError("长周期退避间隔范围为 1–168 小时")
+    if backoff_hours * 60 < repeat_minutes:
+        raise ValueError("长周期退避间隔不能小于常规重复间隔")
+    return {
+        "enabled": enabled,
+        "repeat_minutes": repeat_minutes,
+        "max_repeats": max_repeats,
+        "backoff_hours": backoff_hours,
+    }
+
+
+def _firing_streak(db, fingerprint, severity, route, source, summary, limit):
+    recent = db.execute(
+        "SELECT status,severity,route,summary FROM events WHERE fingerprint=? ORDER BY id DESC LIMIT ?",
+        (fingerprint, limit),
+    ).fetchall()
+    streak = 0
+    for row in recent:
+        if (
+            row["status"] == "firing"
+            and row["severity"] == severity
+            and row["route"] == route
+            and (source != "inventory" or row["summary"] == summary)
+        ):
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def suppression_status(db):
+    cfg = suppression_config(db)
+    active = 0
+    if cfg["enabled"]:
+        latest = db.execute(
+            """SELECT fingerprint, status, severity, route, source, summary, ts
+               FROM events
+               WHERE id IN (SELECT MAX(id) FROM events GROUP BY fingerprint)"""
+        ).fetchall()
+        backoff_sec = cfg["backoff_hours"] * 3600
+        ts_now = now()
+        for row in latest:
+            if row["status"] != "firing" or ts_now - row["ts"] >= backoff_sec:
+                continue
+            streak = _firing_streak(
+                db,
+                row["fingerprint"],
+                row["severity"],
+                row["route"],
+                row["source"],
+                row["summary"],
+                cfg["max_repeats"],
+            )
+            if streak >= cfg["max_repeats"]:
+                active += 1
+    return dict(cfg, active_backoff=active)
+
+
+def enqueue(db, events):
+    groups = defaultdict(list)
+    sup = suppression_config(db)
+    repeat_sec = sup["repeat_minutes"] * 60
+    backoff_sec = sup["backoff_hours"] * 3600
+    for e in events:
+        prev = db.execute(
+            "SELECT status,ts,summary,severity,route FROM events WHERE fingerprint=? ORDER BY id DESC LIMIT 1",
+            (e["fingerprint"],),
+        ).fetchone()
+        route = ",".join(choose(db, e))
+        if (
+            prev
+            and prev["status"] == e["status"]
+            and prev["severity"] == e["severity"]
+            and (e["source"] != "inventory" or prev["summary"] == e["summary"])
+            and prev["route"] == route
+        ):
+            cooldown = repeat_sec
+            if e["status"] == "firing" and sup["enabled"]:
+                streak = _firing_streak(
+                    db,
+                    e["fingerprint"],
+                    e["severity"],
+                    route,
+                    e["source"],
+                    e["summary"],
+                    sup["max_repeats"],
+                )
+                if streak >= sup["max_repeats"]:
+                    cooldown = backoff_sec
+            if now() - prev["ts"] < cooldown:
+                continue
+        eid = db.execute(
+            """INSERT INTO events(ts,source,fingerprint,project,category,env,severity,target,status,summary,route)
+            VALUES(:ts,:source,:fingerprint,:project,:category,:env,:severity,:target,:status,:summary,:route)""",
+            dict(e, ts=now(), route=route),
+        ).lastrowid
+        if route:
+            group = tuple(
+                e.get(k, "")
+                for k in (
+                    "project",
+                    "category",
+                    "env",
+                    "severity",
+                    "status",
+                    "summary",
+                    "start",
+                    "end",
+                )
+            )
+            groups[(group, route)].append((eid, e["target"]))
+    for (group, route), items in groups.items():
+        project, category, env, severity, status, summary, start, end = group
+        label = "告警" if status == "firing" else "恢复"
+        time_info = (f"\n开始时间：{start}" if start else "") + (
+            f"\n结束时间：{end}" if end else ""
+        )
+        msg = f"告警通知 · {label}\n项目：{project} / {env or '—'}\n分类：{category} · {severity}\n描述：{summary}{time_info}\n实例数：{len(items)}\n"
+        msg += "\n".join(target for _, target in items)
+        limit = max(200, min(4000, int(os.getenv("MESSAGE_LIMIT", "800"))))
+        while msg:
+            cut = (
+                len(msg)
+                if len(msg) <= limit
+                else msg.rfind("\n", 0, limit) + 1 or limit
+            )
+            chunk, msg = msg[:cut], msg[cut:]
+            for c in route.split(","):
+                db.execute(
+                    """INSERT INTO outbox(event_id,channel,body,state,tries,due,live)
+                   VALUES(?,?,?,'pending',0,?,?)""",
+                    (items[0][0], c, chunk, now(), int(os.getenv("ATLAS_LIVE") == "1")),
+                )
+
+
+def send(c, message, cfg=None):
+    if cfg is None:
+        with database() as db:
+            cfg = channel_config(db)
+    if c == "telegram":
+        tg = cfg["telegram"]
+        token = tg["token"]
+        chat_id = tg["chat_id"]
+        api_base = (tg["api_base"] or "https://api.telegram.org").rstrip("/")
+        if not token or not TG_TOKEN_RE.fullmatch(token):
+            raise ValueError("Telegram Bot Token 未配置或格式错误")
+        if not chat_id:
+            raise ValueError("Telegram Chat ID 未配置")
+        if not HTTPS_URL_RE.fullmatch(api_base):
+            raise ValueError("Telegram 接口地址无效")
+        url = f"{api_base}/bot{token}/sendMessage"
+        payload = {"chat_id": chat_id, "text": message}
+        headers = {}
+        success_field = "ok"
+    elif c == "whatsapp":
+        wa = cfg["whatsapp"]
+        base = wa["url"].rstrip("/")
+        group = wa["group"]
+        token = wa["token"]
+        success_field = wa["success_field"] or "success"
+        if not base or not HTTPS_URL_RE.fullmatch(base):
+            raise ValueError("请使用 HTTPS 网关")
+        if not group:
+            raise ValueError("WhatsApp 目标群未配置")
+        if not token:
+            raise ValueError("WhatsApp API Token 未配置")
+        url = (
+            base + "/api/v1/message/send/whatsapp"
+            if HTTPS_ORIGIN_RE.fullmatch(base)
+            else base
+        )
+        payload = {"name": group, "type": "group", "message": message}
+        headers = (
+            {"Authorization": token}
+            if token.startswith("Bearer ")
+            else {"Cookie": token}
+        )
+    else:
+        raise ValueError("未知渠道")
+    with requests.Session() as session:
+        session.trust_env = False
+        resp = session.post(
+            url, json=payload, headers=headers, timeout=(3, 7), allow_redirects=False
+        )
+    if not 200 <= resp.status_code < 300:
+        return False
+    result = resp.json()
+    return result.get(success_field) is True
+
+
+def deliver(sender=send):
+    with database(True) as db:
+        item = db.execute(
+            """SELECT * FROM outbox WHERE state IN ('pending','sending')
+            AND due<=? ORDER BY due,id LIMIT 1""",
+            (now(),),
+        ).fetchone()
+        if not item:
+            return False
+        c, oid = item["channel"], item["id"]
+        if c not in CHANNELS:
+            db.execute("UPDATE outbox SET state='disabled' WHERE id=?", (oid,))
+            return True
+        if (
+            not item["live"]
+            or os.getenv("ATLAS_LIVE") != "1"
+            or not defaults(db)
+        ):
+            state = "mock" if not item["live"] else "held"
+            db.execute("UPDATE outbox SET state=? WHERE id=?", (state, oid))
+            return True
+        day = datetime.now(TZ).date().isoformat()
+        limit = int(os.getenv(c.upper() + "_DAILY_LIMIT", "100"))
+        db.execute("INSERT OR IGNORE INTO quotas VALUES(?,?,0)", (day, c))
+        if not db.execute(
+            "UPDATE quotas SET used=used+1 WHERE day=? AND channel=? AND used<?",
+            (day, c, limit),
+        ).rowcount:
+            db.execute("UPDATE outbox SET state='quota' WHERE id=?", (oid,))
+            return True
+        db.execute(
+            "UPDATE outbox SET state='sending', tries=tries+1,due=? WHERE id=?",
+            (now() + 60, oid),
+        )
+        message, tries = item["body"], item["tries"]
+    try:
+        ok = sender(c, message)
+    except (
+        requests.RequestException,
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        OSError,
+    ):
+        ok = False
+    with database(True) as db:
+        if not ok:
+            db.execute(
+                "UPDATE quotas SET used=used-1 WHERE day=? AND channel=?", (day, c)
+            )
+        state = "sent" if ok else ("failed" if tries >= 4 else "pending")
+        db.execute(
+            "UPDATE outbox SET state=?, due=? WHERE id=?",
+            (state, now() + 15 * 2 ** tries, oid),
+        )
+    return True

@@ -19,7 +19,7 @@
 - 仅使用 compose.yaml 是隔离测试模式，可以验证文件发现。停止联动栈用 `docker compose -f compose.yaml -f compose.connected.yaml down`，不要添加 -v。
 - 本地只读目录默认为 center/prom-config。可在启动前设置 ATLAS_PROM_DIR 绑定已有的专用配置目录。请使用只含所需配置和目标清单的目录，避免挂载整个 Prometheus 安装、数据卷或凭据目录。内含文件须对容器用户可读。Mac 原生使用 PROM_CONFIG_ROOT，默认为同一项目子目录。
 - 若使用其他地址，设置 PROM_ALLOWED_URLS 为逗号分隔的完整基础地址。PROM_URL 指定主数据源，只有该地址可附带 PROM_TOKEN。Web 与 Worker 应使用相同的地址清单。不要把账号、参数或令牌放入 URL。未保存后台配置时会沿用原 PROM_URL 环境设置。
-- 项目域名可在后台直接批准首页检查，参见 [REPORTS.md](REPORTS.md)。高级资产另用文件清单，两个启动脚本检测 deploy/allow.txt 中的有效授权行以开启独立检查能力。初始清单为空。只在明确授权后填写完整目标，重新启动 Atlas，再在页面勾选运行。删除清单条目会阻止后续对应请求。此文件不要发给其他人。
+- 项目域名可在后台直接批准指定路径的健康检查，参见 [REPORTS.md](REPORTS.md)。高级资产另用文件清单，两个启动脚本检测 deploy/allow.txt 中的有效授权行以开启独立检查能力。初始清单为空。只在明确授权后填写完整目标，重新启动 Atlas，再在页面勾选运行。删除清单条目会阻止后续对应请求。此文件不要发给其他人。
 
 ## 发现和审核
 

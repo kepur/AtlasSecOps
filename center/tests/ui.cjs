@@ -24,14 +24,49 @@ bootstrap("only-for-ui-tests")
 client=app.test_client()
 sys.path.insert(0,"tests")
 from report_fixture import populate
+import threading,time
+import baseline_audit as scans
+def reply(addr,host,netloc,scheme,port,method,path):
+    time.sleep(pace)
+    status=200 if path=="/" else 404
+    r=scans.Reply((status,{"server":"fixture/1.0","content-type":"text/html"},"",  "TLSv1.3"))
+    r.exchange={"method":method,"path":path,"scheme":scheme,"host":netloc,"timing":{"dns":1.2,"connect":3.4,"tls":8.1,"ttfb":21.5,"total":34.2},"peer":{"ip":"203.0.113.9","port":443},"tls":{"version":"TLSv1.3","issuer":"Fixture CA"},"request":{"headers":[["Host",netloc],["User-Agent","AtlasSecOps-Baseline/1.0"]],"bytes":0},"response":{"status":status,"reason":"OK","http":"1.1","headers":[["Server","fixture/1.0"],["Set-Cookie","sid=（值已隐藏）"]],"bytes":512,"truncated":False},"error":""}
+    return r
+scans._resolve_public=lambda *a:(2,1,6,"",("203.0.113.9",443))
+scans._single_request=reply
+pace=0
+def drain():
+    while True:
+        with store.database(True) as db: scan=scans.claim(db)
+        if not scan: return
+        result=scans.execute(scan)
+        with store.database(True) as db: scans.finish(db,scan,result)
 for row in sys.stdin:
     url,method,body,headers=json.loads(row)
+    if url=="/test/lab-fixture":
+        from atlasec.core import security
+        with store.database(True) as db:
+            security.register_authorization(db,"admin",dict(id="LAB-UI",project="lab-ui",targets=["demo.internal"],
+                environment="lab",written_ref="WO-1",approved_by="owner",expires_at=store.now()+3600))
+            db.executemany("INSERT INTO intel(ref,updated,cvss) VALUES(?,?,?)",
+                [("CVE-2026-20001",store.now()+1,9.8),("CVE-2026-20002",store.now()+2,0.0)])
+        print(json.dumps([200,{}]))
+        continue
+    if url=="/test/drain":
+        pace=0
+        drain()
+        with store.database(True) as db: db.execute("UPDATE baseline_scans SET ts=ts-60")
+        print(json.dumps([200,{}]))
+        continue
+    if url=="/test/worker":
+        pace=.05
+        with store.database(True) as db: store.put(db,"worker",store.now())
+        threading.Thread(target=drain,daemon=True).start()
+        print(json.dumps([200,{}]))
+        continue
     if url=="/api/probe-now" and "ids" in json.loads(body):
         # The UI test has no worker. Simulate asynchronous enrollment only.
-        print(json.dumps([200,{"ok":True}]))
-        continue
-    if url=="/api/baseline-scan":
-        print(json.dumps([200,{"ok":True}]))
+        print(json.dumps([200,{"ok":True,"ts":store.now()}]))
         continue
     res=client.open(url,method=method,data=body,headers=headers)
     if url=="/api/domains" and res.status_code==200 and res.json["count"]==2:
@@ -56,6 +91,7 @@ readline
 const dom = new JSDOM(fs.readFileSync("static/index.html", "utf-8"), {
   url: "https://atlas.test/",
   runScripts: "outside-only",
+  pretendToBeVisual: true,
 });
 const w = dom.window,
   d = w.document,
@@ -101,14 +137,34 @@ const click = (a, id) =>
       '"]' +
       (id === undefined ? "" : '[data-id="' + id + '"]'),
   ).click();
+const settled = () => !$("[aria-busy]");
+// Counts real DOM changes, so a page that redraws itself cannot pass unnoticed.
+const watch = (root) => {
+  const seen = { added: 0, removed: 0, blank: 0 };
+  const note = (list) => {
+    for (const m of list) {
+      seen.added += m.addedNodes.length;
+      seen.removed += m.removedNodes.length;
+      if (!root.textContent.trim()) seen.blank++;
+    }
+  };
+  const observer = new w.MutationObserver(note);
+  observer.observe(root, { childList: true, subtree: true });
+  seen.stop = () => {
+    note(observer.takeRecords());
+    observer.disconnect();
+    return seen;
+  };
+  return seen;
+};
 const submit = (s) =>
   $(s).dispatchEvent(new w.Event("submit", { cancelable: true }));
 (async () => {
-  w.eval(
-    ["projects", "access", "reports", "intel", "security", "xff", "app"]
-      .map((f) => fs.readFileSync("static/" + f + ".js", "utf-8"))
-      .join("\n"),
-  );
+  // Run the actual deferred scripts in document order, with shared browser globals.
+  for (const script of d.querySelectorAll("script[src]")) {
+    const src = new URL(script.src).pathname.slice(1);
+    require("node:vm").runInContext(fs.readFileSync(src, "utf8"), dom.getInternalVMContext(), {filename: src});
+  }
   await until(() => waiters.length === 0);
   $("#auth input[name=password]").value = "only-for-ui-tests";
   submit("#auth");
@@ -142,12 +198,20 @@ const submit = (s) =>
   await until(() => $("#fields [name=domains]"));
   $("#fields [name=domains]").value = "Shop.example.org";
   $("#fields [name=note]").value = "主站";
+  assert.equal($("#fields [name=health_path]").value, "/");
+  $("#fields [name=health_path]").value = "/version.txt";
   $("#fields [name=authorize]").click();
-  assert.equal($("#modal footer .primary").textContent, "保存并开始扫描");
+  assert.equal($("#modal footer .primary").textContent, "保存并检查");
   submit("#modal");
   await until(() => $("#list").textContent.includes("主站"));
+  assert.match($("#list").textContent, /version\.txt/);
+  click("edit");
+  assert.equal($("#fields [name=health_path]").value, "/version.txt");
+  click("close");
   click("addDomain");
+  $("#fields [name=health_path]").value = "/health";
   $("#modal footer .link").click();
+  assert.equal($("#fields [name=health_path]").value, "/health");
   assert.equal($("#fields [name=project]").value, "项目甲");
   $("#fields [name=authorize]").click();
   $("#fields textarea").value =
@@ -155,9 +219,27 @@ const submit = (s) =>
   submit("#modal");
   await until(() => $("#list").textContent.includes("分发"));
   assert.equal(d.querySelectorAll("#list tbody tr").length, 3);
+  assert.equal($("#list").textContent.split("/health").length, 3);
+  assert.doesNotMatch($("#list").textContent, /排队中/);
+  click("secBatchScan");
+  await until(
+    () => $("#list").textContent.split("排队中").length === 4,
+  );
+  await w.fetch("/test/drain");
   $("#allDomains").click();
+  const kept = $("#list tbody tr"),
+    quiet = watch($("#content"));
+  click("refresh");
+  await until(() => $("#toast").textContent.includes("已重新读取"));
+  await until(() => !$("#list").textContent.includes("排队中"));
+  quiet.stop();
+  assert.equal(quiet.blank, 0);
+  assert.ok(quiet.removed < 12, "refresh rebuilt the page: " + quiet.removed);
+  assert.equal($("#list tbody tr"), kept);
+  assert.equal(d.querySelectorAll("[name=selected]:checked").length, 3);
   click("batchGrant");
-  assert.ok($("dialog pre").textContent.includes("api.example.org"));
+  assert.ok($("dialog pre").textContent.includes("api.example.org/health"));
+  assert.ok($("dialog pre").textContent.includes("shop.example.org/version.txt"));
   click("close");
   click("projectReport");
   await until(() => $("#reportBody .panel"));
@@ -191,14 +273,23 @@ const submit = (s) =>
     fs.writeFileSync(process.env.REPORT_EXAMPLE, html);
   }
   click("hours", 24);
-  await until(() => $("#reportBody .panel"));
+  await until(() => settled() && $("#reportBody .panel"));
   assert.match($('[href*="format=csv"]').href, /hours=24/);
   click("page", 0);
   for (let i = 0; i < 8; i++) {
     click("section", i);
-    await until(() => $("#reportBody .panel"));
+    await until(() => settled() && $("#reportBody .panel"));
     if (i === 0) {
       assert.ok($("#liveIssues"));
+      const frontend = [...d.querySelectorAll("#list tbody tr")].find((r) => r.textContent.includes("shop.example.org/version.txt"));
+      assert.ok(frontend);
+      assert.match(frontend.textContent, /在线404/);
+      assert.doesNotMatch($("#liveIssues").textContent, /shop.example.org/);
+      frontend.querySelector('[data-do="detail"]').click();
+      await until(() => $("dialog").open && $("#fields").textContent.includes("路径未找到"));
+      $('#fields [data-do="edit"]').click();
+      assert.equal($("#fields [name=health_path]").value, "/version.txt");
+      click("close");
       assert.ok(!$("#reportBody .riskChart"));
       assert.ok(!$('[href*="format=csv"]'));
       assert.ok(!$("[data-do=hours]"));
@@ -210,7 +301,7 @@ const submit = (s) =>
     }
   }
   click("section", 8);
-  await until(() => $("#reportBody [data-do=accessImport]"));
+  await until(() => settled() && $("#reportBody [data-do=accessImport]"));
   if (process.env.ACCESS_EXAMPLE) {
     const el = $("#reportBody").cloneNode(true);
     el.querySelectorAll(".actions,.reportFoot").forEach((node) =>
@@ -277,19 +368,74 @@ const submit = (s) =>
   assert.match($(".intelBrief").textContent, /XSS/);
   click("page", 1);
   click("secStart");
-  await until(() => $("#secBody .layerBox") && $("[data-do=secLog]"));
+  await until(() => $("#secBody .layerBox") && $("#scanConsole .run"));
+  assert.match($("#scanConsole").textContent, /排队等待/);
   assert.equal(d.querySelectorAll(".layerBox .panel").length, 4);
+  const run = $("#scanConsole .run"),
+    flicker = watch($("#content"));
+  await w.fetch("/test/worker");
+  await until(() => $("#scanConsole .run progress")?.value > 2);
+  assert.equal($("#scanConsole .run"), run);
+  assert.match($("#scanConsole .runPct").textContent, /\d+%\d+ \/ \d+ 个请求/);
+  assert.equal(d.querySelectorAll("#scanConsole .stages li").length, 7);
+  assert.match($("#scanPill").textContent, /%/);
+  const firstRequest = $("#scanConsole [data-do=scanReq]");
+  assert.match(firstRequest.textContent, /^\//);
+  await until(() => $("#scanConsole .runDone"));
+  await until(settled);
+  flicker.stop();
+  assert.equal(flicker.blank, 0);
+  assert.ok(flicker.removed < 80, "scan redrew the page: " + flicker.removed);
+  click("scanTab", "findings");
+  assert.ok($("#scanConsole [data-do=scanReq]"));
+  click("scanTab", "requests");
+  await until(() => d.querySelectorAll("#scanConsole [data-do=scanReq]").length > 40);
+  click("scanReq");
+  await until(() => $("dialog .exchange"));
+  for (const part of ["请求头", "User-Agent", "响应头", "fixture/1.0", "TLS 握手", "203.0.113.9:443"])
+    assert.ok($("#fields").textContent.includes(part), part);
+  click("scanReq", $(".footTools [data-do=scanReq]").dataset.id);
+  await until(() => $("dialog h2").textContent === "请求 #2");
+  click("close");
+  click("scanTab", "history");
+  assert.ok($("#scanConsole [data-do=secRetestBaseline]"));
+  click("secTab", "journal");
   click("secLog");
   assert.match($("#fields").textContent, /fixture/);
   click("close");
+  click("secLogView", "scan");
+  await until(() => $("#requestRows [data-do=scanReq]"));
+  click("secLogMode");
+  $("#fields [name=mode]").value = "debug";
+  submit("#modal");
+  await until(() => $("#requestRows").textContent.includes("调试记录中"));
+  click("secLogMode");
+  $("#fields [name=mode]").value = "issues";
+  submit("#modal");
+  await until(() => !$("#requestRows").textContent.includes("调试记录中"));
+  click("secLogView", "issues");
+  await until(() => $("#requestRows [data-do=secLog]"));
+  click("secTab", "layers");
   click("secCatalog", "web");
-  await until(() => $("#intelFilters") && $(".intelBrief"));
+  await until(() => settled() && $("#intelFilters") && $(".intelBrief"));
   assert.equal($("#intelFilters [name=layer]").value, "web");
   $("#intelFilters [name=tag]").value = "sqli";
   $("#intelFilters [name=tag]").dispatchEvent(new w.Event("change"));
   await until(() => $("#intelFilters") && !$(".intelBrief"));
   click("page", 10);
   await until(() => $("[data-do=secTest]"));
+  for (const tab of ["logs", "policy", "cdn", "nginx", "xff"]) {
+    click("secTab", tab);
+    assert.ok($("#secBody .panel"), tab);
+    if (tab === "cdn") {
+      assert.match($("#secBody").textContent, /Cloudflare[\s\S]*Fastly/);
+      click("secPoolLookup");
+      $("#fields [name=ip]").value = "104.16.1.1";
+      submit("#modal");
+      await until(() => $("#poolHit").textContent.includes("Cloudflare"));
+      click("close");
+    }
+  }
   click("secImport");
   $("#fields [name=text]").value = JSON.stringify([
     {
@@ -313,11 +459,91 @@ const submit = (s) =>
   click("page", 11);
   await until(() => $("#secBody .panel"));
   assert.match($("#secBody").textContent, /test-routes.json/);
+  click("page", 12);
+  await until(() => $("#secBody").textContent.includes("lab-probes.json"));
+  click("page", 13);
+  await until(() => $("#v3Body .panel"));
+  for (const tab of ["campaign", "release", "assess", "ai", "notify", "tools", "cve", "access"]) {
+    click("v3Tab", tab);
+    assert.ok($("#v3Body .panel"), tab);
+  }
+  click("v3Tab", "notify");
+  assert.doesNotMatch($("#v3Body").textContent, /signal/i);
+  click("v3Weekly");
+  assert.deepEqual(Array.from(d.querySelectorAll('#fields input[type=checkbox]'), n => n.name), ["whatsapp", "telegram"]);
+  $('#fields [name=whatsapp]').checked = true;
+  submit("#modal");
+  await until(() => !w.document.querySelector("dialog").open && $("#v3Body").textContent.includes("WhatsApp + Telegram"));
+  click("v3Tab", "replay");
+  click("v3ReplayNew", "");
+  $('#fields [name=asset_id]').selectedIndex = 1;
+  $('#fields [data-move=add]').click();
+  $('#fields [data-move=down]').click();
+  assert.equal($("#replaySteps select").value, "xff_log");
+  submit("#modal");
+  await until(() => $("dialog h2").textContent.includes("离线回放 #1") && $('[data-do=v3ReplayDetail]'));
+  assert.equal(d.querySelectorAll("#fields tbody tr").length, 3);
+  click("close");
+  click("v3ReplayAgain");
+  await until(() => $("dialog h2").textContent.includes("重新回放 #1"));
+  submit("#modal");
+  await until(() => $("dialog h2").textContent.includes("离线回放 #2") && $('[data-do=v3ReplayDetail][data-id="2"]'));
+  assert.match($("#fields").textContent, /上次 #1/);
+  click("close");
+  click("v3ReplayDetail", 1);
+  await until(() => $("dialog h2").textContent.includes("离线回放 #1"));
+  click("close");
+  click("v3Tab", "cve");
+  click("v3ReplayNew");
+  $('#fields [name=asset_id]').selectedIndex = 1;
+  submit("#modal");
+  await until(() => $("dialog h2").textContent.includes("离线回放 #3") && $('[data-do=v3ReplayDetail][data-id="3"]'));
+  click("close");
+  click("v3Tab","lab");
+  assert.equal(d.querySelectorAll("#v3Body [data-do=v3LabPreset]").length,6);
+  click("v3LabPreset");
+  await until(() => $("dialog h2").textContent.includes("缺少隔离测试授权"));
+  click("close");
+  await w.fetch("/test/lab-fixture");
+  click("page",8);
+  await until(()=>$("#intelFilters"));
+  click("intelReset");
+  await until(()=>d.querySelectorAll('[name=labCve]').length===2);
+  assert.match($("#intelList").textContent,/9.8 · 严重/);
+  assert.match($("#intelList").textContent,/0.0 · 无/);
+  for(const box of d.querySelectorAll('[name=labCve]'))box.click();
+  click("v3LabSelect");
+  await until(()=>$('#fields [name=scope]'));
+  $("#fields [name=scope]").selectedIndex=1;
+  $("#labAttach").open=true;
+  click("v3LabExample");
+  const report=JSON.parse($("#fields [name=report]").value);
+  assert.equal(report.steps.length,2);
+  report.report_id="lab-test";
+  report.steps.forEach((r,i)=>Object.assign(r,{source:"ref-"+i,note:"redacted",state:i?"not_reproduced":"observed"}));
+  $("#fields [name=report]").value=JSON.stringify(report);
+  submit("#modal");
+  await until(()=>$("#fields [name=confirmRef]"));
+  assert.match($("#fields").textContent,/待人工复核/);
+  assert.equal(d.querySelectorAll("#fields [name=confirmRef]").length,1);
+  $("#fields [name=confirmRef]").click();
+  $("#fields [name=decision]").value="reviewed";
+  $("#fields [name=note]").value="checked";
+  submit("#modal");
+  await until(()=>$("#fields").textContent.includes("人工已确认"));
+  click("v3LabOpen");
+  await until(()=>$("#v3Body [data-do=v3LabDetail]"));
+  click("v3LabPreset");
+  await until(()=>$("#fields [name=scope]"));
+  $("#fields [name=scope]").selectedIndex=1;
+  submit("#modal");
+  await until(()=>$("#fields").textContent.includes("证据不足"));
+  click("close");
   click("page", 7);
   await until(() => $("#requestRows"));
   $("#projectSelect").value = "new-project";
   $("#projectSelect").dispatchEvent(new w.Event("change"));
-  await until(() => $("#requestRows"));
+  await until(() => settled() && $("#requestRows"));
   assert.doesNotMatch(
     $("#reportBody").textContent,
     /接口吞吐量|站点访问量汇总|业务负载/,
@@ -325,6 +551,8 @@ const submit = (s) =>
   $("#projectSelect").value = "";
   $("#projectSelect").dispatchEvent(new w.Event("change"));
   click("page", 6);
+  assert.match($("#content").textContent, /项目域名 运行中/);
+  assert.doesNotMatch($("#content").textContent, /s\.siteChecks/);
   click("configure");
   const mode = $("#sourceform [name=mode]");
   mode.value = "linked";
@@ -357,8 +585,9 @@ const submit = (s) =>
   chosen.click();
   await until(() => $("dialog pre"));
   assert.match($("dialog pre").textContent, /new-project/);
+  assert.equal(w.location.hash, "#overview");
   console.log(
-    "PASS: login, rotation, preview, import, edit, 12 panels + layers / launch / journal / IP rules / trials / conditional reports / intel / asset assessment + project creation / domain / batch / reports / 9 monitoring views and access audit, discovery review, dual routing, detail",
+    "PASS: login, rotation, preview, import, edit, 12 panels + layers / launch / journal / IP rules / trials / conditional reports / intel / asset assessment + project creation / custom health paths / 404 online / batch / reports / 9 monitoring views and access audit, discovery review, dual routing, detail, live scan progress, full request view, in-place refresh, v3 tabs, weekly channels, offline replay and comparison, CVSS scores, multi-CVE lab report and review",
   );
 })()
   .catch((e) => {

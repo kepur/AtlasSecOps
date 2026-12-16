@@ -8,7 +8,7 @@
 - 每条配置必须显式声明 `"sandbox": true`。域名必须是 `https://` 公网地址，并属于已登记、已启用且获管理员授权的托管资产（存在对应授权记录）。私网、回环、链路本地和云元数据地址会被拒绝。
 - 仅管理员可在页面「主动验证」提交或停止任务，提交时必须勾选授权确认。Worker 串行、低频（约每秒 1 次请求）发送，单个配置计划请求数上限 160，同一时间仅一个任务并带 30 秒提交冷却。
 - 所有请求不跟随重定向，连接前校验解析地址全部为公网地址，TLS 使用系统信任库校验并固定 SNI 为目标域名；CDN 节点探测只改 HTTP `Host` 头。
-- 不保存响应正文、请求体、Cookie、Authorization 或环境变量值。任务只落库摘要、计数与脱敏后的检测证据。
+- 不保存响应正文、请求体、Cookie 值、Authorization 或环境变量值。任务落库摘要、计数、脱敏后的检测证据，以及每个请求的脱敏明细（路径与参数名、头名称、状态、连接与分段耗时，保留 7 天）。规则见 [SECURITY.md](SECURITY.md)。
 - 主动探测会出现在应用日志、WAF 和告警系统里。不要在未获授权的生产、共享或第三方环境运行。不要将密码、Token 等密钥直接写进 JSON 文件，使用 `${ENV_VAR}` 占位符，在运行时从 Worker 环境读取。
 
 ## 配置格式
@@ -121,8 +121,7 @@
 
 ```bash
 python -m unittest discover -s tests
-node --check static/app.js
-node --check static/security.js
+for f in static/*.js; do node --check "$f"; done
 ```
 
 测试 `tests/test_lab.py` 覆盖配置校验、参数枚举、环境变量占位符、登录态、IP 伪造头/URI/CDN 节点探测、SQLi/XSS/SSTI/LFI/命令注入判定、任务提交/领取/执行/停止、角色权限，以及 Nuclei/ZAP 解析、去重、资产范围与脱敏。

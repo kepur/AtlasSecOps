@@ -118,43 +118,40 @@ function xffPanel(x, report = false) {
       : { project: secProject, asset: secAsset, hours: 168 },
   );
   const download = x.total
-    ? '<a download href="/api/ip-audit/export?' +
+    ? '<a class="button" download href="/api/ip-audit/export?' +
       esc(params.toString()) +
       '">导出全部 XFF 明细</a>'
     : "";
-  const filterBtn = (label, key, value) =>
-    btn(
-      label,
-      "secXffFilter",
-      key + ":" + value,
-      xffQuery[key] === value ? "primary" : "",
-    );
+  const filterBtn = (label, key, value, on = xffQuery[key] === value) =>
+    btn(label, "secXffFilter", key + ":" + value, on ? "chosen" : "");
   const filters = report
     ? ""
-    : '<div class="line reportControls"><div class="actions">' +
+    : '<div class="pad chips">' +
       filterBtn("全部结果", "outcome", "") +
       filterBtn("待复核", "outcome", "review") +
       filterBtn("证据不足", "outcome", "unknown") +
       filterBtn("取值一致", "outcome", "consistent") +
-      "　" +
+      "<i></i>" +
       filterBtn("全部来源", "origin", "") +
       filterBtn("手工", "origin", "manual") +
       filterBtn("采集", "origin", "edge") +
-      "　" +
+      "<i></i>" +
       filterBtn(
         "仅无编号",
         "unlinked",
         xffQuery.unlinked === "1" ? "" : "1",
+        xffQuery.unlinked === "1",
       ) +
       filterBtn(
         "仅证据冲突",
         "conflict",
         xffQuery.conflict === "1" ? "" : "1",
+        xffQuery.conflict === "1",
       ) +
-      "</div></div>";
+      "</div>";
   const pager =
     !report && x.total
-      ? '<div class="line"><span>筛选结果 ' +
+      ? '<div class="line pad"><span>筛选结果 ' +
         x.filtered +
         " 条 · 第 " +
         x.page +
@@ -182,12 +179,12 @@ function xffPanel(x, report = false) {
     : "";
   const unlinkedBlock =
     !report && (x.unlinkedItems || []).length
-      ? '<h3>无编号事件（单列，不并入跨层去重统计）</h3>' +
-        '<p class="muted">以下记录缺少可信请求编号，无法做跨层关联，按日志记录单列计数。</p>' +
+      ? '<h3 class="inset">无编号事件（单列，不并入跨层去重统计）</h3>' +
+        '<p class="note">以下记录缺少可信请求编号，无法做跨层关联，按日志记录单列计数。</p>' +
         xffTable(x.unlinkedItems)
       : "";
   const effectiveLine = eff.scopeLabel
-    ? '<div class="info">当前生效策略：' +
+    ? '<div class="info inset">当前生效策略：' +
       esc(eff.scopeLabel) +
       " · " +
       (eff.scope === "policy" ? "v" + eff.version + "（#" + eff.id + "）" : "兼容全局设置") +
@@ -228,7 +225,7 @@ function xffPanel(x, report = false) {
       "blue",
     ) +
     "</div>" +
-    '<p class="muted">缺失计数：缺原始对端 ' +
+    '<p class="note">缺失计数：缺原始对端 ' +
     (x.missingPeer || 0) +
     " · 缺策略 " +
     (x.missingPolicy || 0) +
@@ -245,14 +242,14 @@ function xffPanel(x, report = false) {
       pager +
       (x.total
         ? (x.filtered !== undefined
-            ? "<p>共 " + x.total + " 条，当前筛选 " + x.filtered + " 条。按日志记录计数，缺少请求编号的记录无法跨层确认。上游无记录时，应用接收状态以关联日志为准。</p>"
-            : "<p>最近 " + x.items.length + " 条 · 按日志记录计数。</p>") +
+            ? '<p class="note">共 ' + x.total + " 条，当前筛选 " + x.filtered + " 条。按日志记录计数，缺少请求编号的记录无法跨层确认。上游无记录时，应用接收状态以关联日志为准。</p>"
+            : '<p class="note">最近 ' + x.items.length + " 条 · 按日志记录计数。</p>") +
           (x.items.length
             ? xffTable(x.items)
-            : '<p class="muted">当前筛选条件下没有记录。</p>') +
+            : '<p class="note">当前筛选条件下没有记录。</p>') +
           unlinkedBlock
-        : "<p>当前没有逐条证据。可导入 Nginx 或 Elastic 日志，原始对端与可信代理缺失时仍会识别回环异常。规则自测不计入域名结果。</p>") +
-      (originRows ? "<h3>分来源统计</h3>" + originRows : ""),
+        : '<p class="note">当前没有逐条证据。可导入 Nginx 或 Elastic 日志，原始对端与可信代理缺失时仍会识别回环异常。规则自测不计入域名结果。</p>') +
+      (originRows ? '<h3 class="inset">分来源统计</h3>' + originRows : ""),
     download +
       (report
         ? link("查看核验", "secXffReport")
@@ -322,6 +319,7 @@ function xffImport() {
         secAsset = v.asset;
         xffQuery.page = 1;
         page = 10;
+        secTabs[10] = "xff";
         render();
         toast(counts);
         return;

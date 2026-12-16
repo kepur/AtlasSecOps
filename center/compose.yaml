@@ -21,6 +21,7 @@ x-common: &common
     ATLAS_TEST_ROUTES: /etc/atlas-local/test-routes.json
     ATLAS_ALLOW_FILE: /etc/atlas-local/allow.txt
     ATLAS_LIVE: "0"
+    ATLAS_CDN_POOLS: "0"
     PROM_ORIGINAL_ROOT: "${PROM_ORIGINAL_ROOT:-/usr/local/prometheus}"
     PROM_URL: "${PROM_URL:-}"
     PROM_ALLOWED_URLS: "${PROM_ALLOWED_URLS:-}"

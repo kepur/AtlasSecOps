@@ -1,0 +1,55 @@
+# WAF CRS 3.3 / 4.22 回归矩阵（v3 §2 #7 / P3）
+# 只登记用例元数据与预期动作；真实请求只在 repro_labs 隔离容器内由外部 runner 发起。
+schema: 1
+version: "2026.12"
+updated: "2026-12-16"
+notes: "用例不包含真实攻击载荷；隔离靶场 runner 使用唯一安全标记 atlasec-crs-lab-* 发起受控请求并回填 observed action。"
+cases:
+  - id: CRS-SQLI-001
+    name: SQL 注入类规则覆盖
+    cwe: CWE-89
+    rule_hint: "942100"
+    expected: block
+    direction: block
+  - id: CRS-XSS-001
+    name: 跨站脚本类规则覆盖
+    cwe: CWE-79
+    rule_hint: "941100"
+    expected: block
+    direction: block
+  - id: CRS-LFI-001
+    name: 本地文件包含类规则覆盖
+    cwe: CWE-22
+    rule_hint: "930100"
+    expected: block
+    direction: block
+  - id: CRS-RCE-001
+    name: 命令注入类规则覆盖
+    cwe: CWE-78
+    rule_hint: "932100"
+    expected: block
+    direction: block
+  - id: CRS-SSRF-001
+    name: 服务端请求伪造类规则覆盖
+    cwe: CWE-918
+    rule_hint: "934100"
+    expected: block
+    direction: block
+  - id: CRS-PROTO-001
+    name: HTTP 协议异常类规则覆盖
+    cwe: CWE-444
+    rule_hint: "920100"
+    expected: block
+    direction: block
+  - id: CRS-BENIGN-001
+    name: 正常业务请求不误拦基线
+    cwe: ""
+    rule_hint: ""
+    expected: allow
+    direction: allow
+  - id: CRS-BENIGN-002
+    name: 常规 JSON API 请求不误拦基线
+    cwe: ""
+    rule_hint: ""
+    expected: allow
+    direction: allow

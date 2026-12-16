@@ -1,0 +1,68 @@
+# 版本化发现字典（v3 §7）。仅用于已授权资产的低频路径/子域发现。
+schema: 1
+version: "2026.12"
+updated: "2026-12-16"
+notes: "路径为常见候选，最终路由必须经软 404 基线与人工确认后才纳入扫描范围。"
+levels:
+  L0:
+    - path: "/"
+      label: root
+  L1:
+    - path: "/api/"
+    - path: "/api/v1/"
+    - path: "/v1/api/"
+    - path: "/api/v3/"
+    - path: "/mini/"
+    - path: "/doc/"
+    - path: "/docs/"
+    - path: "/swagger/"
+    - path: "/openapi.json"
+    - path: "/graphql"
+    - path: "/actuator"
+    - path: "/health"
+  L2_templates:
+    - "/api/{resource}"
+    - "/v1/api/{resource}"
+    - "/api/v3/{resource}"
+    - "/mini/{module}"
+    - "/doc/{chapter}"
+  L3_templates:
+    - "/api/v3/{resource}/{id}/{action}"
+    - "/v1/api/{resource}/{subresource}"
+    - "/mini/{module}/{action}"
+resources: [users, orders, auth, login, config, admin, system, files, upload, search, items, products, payments, webhooks, graphql]
+modules: [user, auth, order, pay, file, admin, sys, message, notice, common]
+chapters: [intro, guide, api, auth, changelog]
+actions: [detail, list, export, download, reset, query, status, config]
+subresources: [detail, list, export, logs]
+subdomain_prefixes:
+  - api
+  - doc
+  - docs
+  - admin
+  - test
+  - uat
+  - lb
+  - origin
+  - internal
+  - m
+  - dev
+  - staging
+  - gateway
+  - open
+  - file
+  - static
+  - download
+  - monitor
+  - grafana
+  - jenkins
+  - git
+  - wiki
+  - portal
+  - manage
+  - console
+  - beta
+  - api.v2
+  - api.v3
+  - admin.test
+  - api.uat

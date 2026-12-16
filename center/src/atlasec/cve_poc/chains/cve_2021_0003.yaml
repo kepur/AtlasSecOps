@@ -1,0 +1,14 @@
+id: cve-2021-0003
+title: SSTI + LFI 组合链
+steps:
+  - ref: ssti_combined
+    title: 模板注入测试
+  - ref: lfi_passwd
+    title: 文件包含测试
+evaluation:
+  mode: assessment
+  required_states:
+    ssti_combined: "risk"
+    lfi_passwd: "risk"
+description: "模板注入与路径遍versal的组合检测"
+expected_cvss_base: 7.5

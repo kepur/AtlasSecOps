@@ -87,9 +87,13 @@ install -d -m 0755 "$PREFIX" "$PREFIX/app" "$PREFIX/bin" "$PREFIX/conf" "$PREFIX
 install -d -m 0700 "$PREFIX/data"
 
 # 同步应用代码（不触碰用户数据与已有配置）
-rm -rf "$PREFIX/app/static"
+rm -rf "$PREFIX/app/static" "$PREFIX/app/src" "$PREFIX/app/migrations" "$PREFIX/app/cve_poc" "$PREFIX/app/repro_labs"
 cp "$SRC_DIR"/*.py "$SRC_DIR/schema.sql" "$SRC_DIR/requirements.txt" "$PREFIX/app/"
 cp -R "$SRC_DIR/static" "$PREFIX/app/static"
+cp -R "$SRC_DIR/src" "$PREFIX/app/src"
+for extra in migrations cve_poc repro_labs; do
+  [[ -d "$SRC_DIR/$extra" ]] && cp -R "$SRC_DIR/$extra" "$PREFIX/app/$extra"
+done
 
 # 初始化独立 venv 并安装依赖
 if [[ ! -x "$PREFIX/app/.venv/bin/python" ]]; then

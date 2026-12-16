@@ -1,0 +1,21 @@
+# Nginx 公共规则 + ip.map 回归用例（v3 §2 #8 / P3）
+# 仅声明预期判定；由离线 nginx_validator / trust_boundary 或隔离容器 runner 执行。
+schema: 1
+version: "2026.12"
+updated: "2026-12-16"
+cases:
+  - id: NGINX-REALIP-001
+    name: set_real_ip_from 不得为 0.0.0.0/0
+    expectation: fail
+  - id: NGINX-REALIP-002
+    name: 受信代理网段需与 CDN 官方目录一致
+    expectation: fail
+  - id: NGINX-HEADER-001
+    name: 后端应剥离客户端伪造的转发头
+    expectation: fail
+  - id: NGINX-IPMAP-001
+    name: ip.map 规则与可信代理策略一致
+    expectation: fail
+  - id: NGINX-TLS-001
+    name: TLS 1.0/1.1 与弱套件关闭
+    expectation: fail

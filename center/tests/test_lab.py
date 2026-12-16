@@ -548,8 +548,9 @@ class LabTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "ATLAS_LAB_TOKEN", None)
         # Built-in CDN catalog present
         sec = self.get("security")
-        self.assertGreaterEqual(len(sec["cdnCatalog"]), 8)
-        self.assertTrue(any(c["vendor"] == "cloudflare" for c in sec["cdnCatalog"]))
+        pools = {c["vendor"]: c for c in sec["cdnPools"]["items"]}
+        self.assertGreaterEqual(len(pools), 8)
+        self.assertTrue(pools["cloudflare"]["sources"])
 
         # Private/loopback IPs rejected (SSRF guard)
         self.assertEqual(

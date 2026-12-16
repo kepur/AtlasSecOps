@@ -1,0 +1,99 @@
+# 能力 → 引擎 → 允许 profile → 门禁（架构 §4.2）
+# 调度按能力而非品牌选择引擎；未在注册表核验的引擎会被 registry.py fail-closed 降级。
+capabilities:
+  crawl:
+    gate: L2
+    profiles: [baseline, api_import]
+    engines: [zap]
+  passive:
+    gate: L2
+    profiles: [baseline]
+    engines: [zap]
+  templates:
+    gate: L2
+    profiles: [baseline, cve-detect]
+    engines: [nuclei]
+  fingerprint:
+    gate: L2
+    profiles: [baseline]
+    engines: [nuclei, zap]
+  cve_candidates:
+    gate: L2
+    profiles: [cve-detect]
+    engines: [nuclei]
+  active_safe:
+    gate: L2
+    profiles: [baseline]
+    engines: [zap, wapiti]
+  web_scan:
+    gate: L2
+    profiles: [baseline]
+    engines: [wapiti]
+  server_config:
+    gate: L2
+    profiles: [baseline]
+    engines: [nikto]
+  sensitive_files:
+    gate: L2
+    profiles: [baseline]
+    engines: [nikto]
+  methods:
+    gate: L2
+    profiles: [baseline]
+    engines: [nikto]
+  content_discovery:
+    gate: L2
+    profiles: [catalog]
+    engines: [ffuf, wfuzz]
+  subdomain_fuzz:
+    gate: L2
+    profiles: [catalog]
+    engines: [ffuf]
+  header_enum:
+    gate: L2
+    profiles: [catalog]
+    engines: [wfuzz]
+  sqli:
+    gate: L2
+    profiles: [readonly-check]
+    engines: [sqlmap]
+  host_scan:
+    gate: L2
+    profiles: [import]
+    engines: [nessus]
+  network_scan:
+    gate: L2
+    profiles: [baseline, import]
+    engines: [openvas, nessus]
+  compliance:
+    gate: L2
+    profiles: [import]
+    engines: [nessus]
+  service_vuln:
+    gate: L2
+    profiles: [import]
+    engines: [openvas]
+  dast:
+    gate: L2
+    profiles: [import]
+    engines: [burp]
+  api_scan:
+    gate: L2
+    profiles: [import]
+    engines: [burp]
+  auxiliary_scan:
+    gate: L3
+    profiles: [lab-poc]
+    engines: [metasploit]
+  lab_poc:
+    gate: L3
+    profiles: [lab-poc]
+    engines: [metasploit]
+  lab_browser_xss:
+    gate: L3
+    profiles: [lab-poc]
+    engines: [beef]
+  legacy_import:
+    gate: L1
+    profiles: [import]
+    engines: [arachni, w3af, vega, grabber, golismero, xsspy, xenotix, jsky, safe3wvs, acunetix]

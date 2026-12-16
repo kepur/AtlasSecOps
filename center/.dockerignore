@@ -1,6 +1,14 @@
 *
 !*.py
 !schema.sql
+!requirements.txt
 !static/
 !static/*
-!requirements.txt
+!src/
+!src/**
+!migrations/
+!migrations/**
+!cve_poc/
+!cve_poc/**
+!repro_labs/
+!repro_labs/**

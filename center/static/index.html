@@ -6,12 +6,16 @@
     <title>AtlasSecOps · 监控中心</title>
     <link rel="stylesheet" href="/static/style.css" />
     <link rel="stylesheet" href="/static/console.css" />
+    <script src="/static/ui.js" defer></script>
     <script src="/static/projects.js" defer></script>
     <script src="/static/access.js" defer></script>
     <script src="/static/reports.js" defer></script>
     <script src="/static/intel.js" defer></script>
     <script src="/static/security.js" defer></script>
     <script src="/static/xff.js" defer></script>
+    <script src="/static/scan.js" defer></script>
+    <script src="/static/lab-checks.js" defer></script>
+    <script src="/static/v3.js" defer></script>
     <script src="/static/app.js" defer></script>
   </head>
   <body>
@@ -89,12 +93,14 @@
     <section id="shell" hidden>
       <aside>
         <div class="logo"></div>
-        <small>工作空间</small>
-        <nav></nav>
+        <nav aria-label="主导航"></nav>
         <div id="identity"></div>
       </aside>
       <main>
         <header>
+          <button type="button" id="menu" data-do="menu" aria-label="打开菜单">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+          </button>
           <div id="crumb"></div>
           <div class="actions" id="tools"></div>
         </header>
@@ -103,6 +109,7 @@
           <div id="content"></div>
         </div>
       </main>
+      <div id="veil" data-do="menu"></div>
     </section>
     <dialog>
       <form id="modal">

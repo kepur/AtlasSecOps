@@ -2,34 +2,11 @@
 let secProject = "",
   secAsset = "",
   secData,
-  secWait,
-  secTimer,
+  secTabs = { 9: "layers", 10: "xff" },
+  secLogView = "issues",
   secLog,
   secLogQuery,
   secBack = [];
-const selectItems = (entries, value) =>
-  entries
-    .map(
-      ([key, label]) =>
-        '<option value="' +
-        esc(key) +
-        '" ' +
-        (key === value ? "selected" : "") +
-        ">" +
-        esc(label) +
-        "</option>",
-    )
-    .join("");
-function domainOptions(project, id, managed = false) {
-  return selectItems(
-    state.assets
-      .filter(
-        (a) => (!managed || a.managed) && (!project || a.project === project),
-      )
-      .map((a) => [a.id, a.target + (a.name ? " · " + a.name : "")]),
-    id,
-  );
-}
 const ipLabel = (k) =>
   badge(
     { review: "待复核", unknown: "证据不足", consistent: "取值一致" }[k],
@@ -75,24 +52,6 @@ function trialTable(d, edit = false) {
         : esc(r.reason || "—"),
     ]),
   );
-}
-function cvssLabel(n) {
-  return n == null
-    ? "未评分"
-    : badge(
-        n.toFixed(1) +
-          " · " +
-          (n >= 9
-            ? "严重"
-            : n >= 7
-              ? "高"
-              : n >= 4
-                ? "中"
-                : n > 0
-                  ? "低"
-                  : "无"),
-        n >= 9 ? "red" : n >= 7 ? "amber" : "blue",
-      );
 }
 function riskList(items) {
   if (!items.length)
@@ -145,7 +104,20 @@ function requestRows(data, query, reset = true) {
   secLog = data;
   secLogQuery = query;
   if (reset) secBack = [];
+  const scan = data.view === "scan";
   const rows = data.items.map((r, i) => {
+    if (scan)
+      return [
+        link("#" + r.id, "scanReq", r.kind + "/" + r.scan_id + "/" + r.seq),
+        tm(r.ts),
+        esc(r.target),
+        esc(r.kind),
+        esc(r.method + " " + r.path),
+        statusBadge(r),
+        fmt(r.ms, " ms"),
+        levelBadge(r.level),
+        esc(r.note),
+      ];
     const v = r.result;
     return [
       link("#" + r.id, "secLog", i),
@@ -163,11 +135,17 @@ function requestRows(data, query, reset = true) {
       ),
       esc(r.method + " " + r.uri),
       v.status
-        ? badge(v.status, v.status < 300 ? "green" : "amber")
+        ? badge(
+            v.status,
+            v.status < 300 ||
+              (v.status === 404 && ["scheduled", "manual"].includes(r.origin))
+              ? "green"
+              : "amber",
+          )
         : esc(v.error || "未收到响应"),
       fmt(v.ms, " ms"),
       esc(v.tls || "—"),
-      r.risks.length
+      r.risks?.length
         ? link(
             r.risks[0].ref +
               (r.risks.length > 1 ? " 等 " + r.risks.length + " 条" : ""),
@@ -181,29 +159,46 @@ function requestRows(data, query, reset = true) {
   });
   return panel(
     "请求记录 · " + (query.hours || 168) + " 小时",
-    (rows.length
-      ? table(
-          [
-            "详情",
-            "时间",
-            "域名",
-            "触发",
-            "请求 URI",
-            "响应",
-            "总耗时",
-            "TLS",
-            "关联公告 / 记录时风险",
-          ],
-          rows,
-        )
-      : '<p class="muted">此范围还没有检查记录。首轮结果将由调度器写入。</p>') +
+    tabsBar(
+      [
+        ["issues", "异常记录"],
+        ["scan", "扫描请求"],
+        ["all", "全部记录"],
+      ],
+      data.view || "issues",
+      "secLogView",
+    ) +
+      '<div class="line pad">' +
+      (data.log?.mode === "debug"
+        ? badge("调试记录中", "amber")
+        : "仅保留异常与扫描记录") +
+      (me.role === "admin" ? link("记录设置", "secLogMode") : "") +
+      "</div>" +
+      (rows.length
+        ? table(
+            [
+              "详情",
+              "时间",
+              "域名",
+              "触发",
+              "请求 URI",
+              "响应",
+              "总耗时",
+              scan ? "判定" : "TLS",
+              scan ? "说明" : "关联公告 / 记录时风险",
+            ],
+            rows,
+          )
+        : '<p class="muted">此范围还没有检查记录。首轮结果将由调度器写入。</p>') +
       '<div class="line pad"><p>点击编号查看响应摘要和当时的关联依据。HTTP 200 无法证明应用已接收请求或存在漏洞。</p><div class="actions">' +
       (secBack.length ? btn("上一页", "secPrev") : "") +
       (data.before ? btn("下一页", "secNext") : "") +
       "</div></div>",
-    '<a href="/api/requests?format=jsonl&amp;' +
-      esc(new URLSearchParams(query).toString()) +
-      '" download>导出全量 JSONL</a>',
+    scan
+      ? ""
+      : '<a href="/api/requests?format=jsonl&amp;' +
+          esc(new URLSearchParams(query).toString()) +
+          '" download>导出全量 JSONL</a>',
   );
 }
 function requestDetail(i) {
@@ -238,7 +233,8 @@ function requestDetail(i) {
         ? "原审计报告关联的漏洞"
         : "记录时的资产评估") +
       "</h3><p>按项目和资产关联，依据来自评估记录。响应头布尔值表示是否观察到该字段。</p>" +
-      riskList(r.risks),
+      riskList(r.risks) +
+      (v.exchange ? exchangeView(r, v.exchange) : ""),
   );
 }
 function secReport(d) {
@@ -266,7 +262,7 @@ function secReport(d) {
     '<div id="requestRows">' +
     requestRows(d.requests, { project: d.project || "", hours }) +
     "</div>" +
-    xffPanel(d.addresses.xff,true)+
+    xffPanel(d.addresses.xff, true) +
     (d.addresses.items.length
       ? panel("防伪造 IP · 日志核验", addressTable(d.addresses))
       : "") +
@@ -278,75 +274,27 @@ const levelBadge = (lvl) =>
     { pass: "通过", warn: "警告", fail: "风险" }[lvl] || lvl,
     { pass: "green", warn: "amber", fail: "red" }[lvl] || "blue",
   );
-function baselinePanel(d, a) {
-  const scans = d.baselineScans || [];
-  const latestDone = scans.find((s) => s.state === "done" && s.findings?.length);
-  const layerNameMap = {
-    network: "L3/L4 网络·CDN",
-    platform: "L5 系统·K8s",
-    runtime: "L6 中间件·框架",
-    web: "L7 Web安全",
-  };
-  const inlineFindings = latestDone
-    ? "<h3>最新完成扫描明细（" +
-      esc(latestDone.layerLabel || "全局扫描") +
-      " · " +
-      esc(latestDone.summary) +
-      "）</h3>" +
-      table(
-        ["层级", "分类", "检查项", "结果", "实际响应", "结论与建议"],
-        [...latestDone.findings]
-          .sort(
-            (x, y) =>
-              ({ fail: 0, warn: 1, pass: 2 }[x.level] ?? 9) -
-              ({ fail: 0, warn: 1, pass: 2 }[y.level] ?? 9),
-          )
-          .map((f) => [
-            badge(layerNameMap[f.layer] || f.layer, "blue"),
-            esc(f.category),
-            esc(f.item),
-            levelBadge(f.level),
-            esc(f.actual),
-            esc(f.detail),
-          ]),
-      )
-    : "";
-  const body =
-    (scans.length
-      ? table(
-          ["时间", "层级", "目标", "状态", "摘要", "通过 / 警告 / 风险", "操作"],
-          scans.map((r, idx) => [
-            tm(r.ts),
-            badge(r.layerLabel || r.layer || "全局", "blue"),
-            esc(r.target),
-            badge(
-              { queued: "排队中", running: "扫描中", done: "完成", error: "失败" }[r.state] || r.state,
-              r.state === "done" ? (r.fail ? "red" : "green") : r.state === "error" ? "amber" : "blue",
-            ),
-            esc(r.summary),
-            `${r.passed} / ${r.warn} / ${r.fail}`,
-            (r.findings?.length ? link("全部明细", "secBaselineDetail", idx) : "—") +
-              (r.findings?.length && r.state === "done" && intelEdit()
-                ? "　" + link("对比复测", "secRetestBaseline", r.id)
-                : ""),
-          ]),
-        )
-      : '<p class="muted">尚未运行扫描。点击上方「全局扫描」或任意层级按钮，即可立即检查网络/TLS、Kubernetes、前后端框架、Web 安全及 CDN/IP 伪造边界。</p>') +
-    inlineFindings;
-  return panel(
-    "全局与分层安全扫描结果",
-    body,
-    canEdit() && a ? btn("立即全局扫描", "secBaselineRun", a.id, "primary") : "",
-  );
-}
 function retestPanel(d) {
   const items = d.retests || [];
   const body = items.length
     ? table(
-        ["时间", "类型", "目标 / 发现", "复测前", "复测后", "复测结论", "差异说明"],
+        [
+          "时间",
+          "类型",
+          "目标 / 发现",
+          "复测前",
+          "复测后",
+          "复测结论",
+          "差异说明",
+        ],
         items.map((r) => [
           tm(r.ts),
-          badge({ baseline: "基线", exposure: "CVE/组件", scanner: "扫描器" }[r.kind] || r.kind, "blue"),
+          badge(
+            { baseline: "基线", exposure: "CVE/组件", scanner: "扫描器" }[
+              r.kind
+            ] || r.kind,
+            "blue",
+          ),
           esc(r.target) + "<br><small>" + esc(r.finding_key) + "</small>",
           esc(r.old_verdict),
           esc(r.new_verdict),
@@ -391,7 +339,14 @@ function policyPanel(d) {
         ["版本", "范围", "可信网段 (CIDR)", "状态", "操作"],
         list.map((p) => [
           "v" + p.version + " · #" + p.id,
-          esc(p.scopeLabel || [p.project || "全部项目", p.env || "全部环境", p.entry || "全部入口"].join(" / ")),
+          esc(
+            p.scopeLabel ||
+              [
+                p.project || "全部项目",
+                p.env || "全部环境",
+                p.entry || "全部入口",
+              ].join(" / "),
+          ),
           '<div class="riskText">' + esc(p.networks) + "</div>",
           badge(p.active ? "生效中" : "已撤销/历史", p.active ? "green" : ""),
           p.active && me.role === "admin"
@@ -431,57 +386,18 @@ function layerView(d, a) {
   if (!a)
     return empty(
       "请选择已登记的域名",
-      "可在项目中添加域名，并授权首页检查。",
+      "可在项目中添加域名，并授权健康检查。",
       btn("项目与域名", "page", 1),
     );
-  const waiting = secWait?.id === a.id && !(a.ts > secWait.previous);
-  const summary = waiting
-    ? Date.now() - secWait.start < 35000
-      ? "等待本轮扫描结果，以下为上次记录"
-      : "暂未收到新结果，请检查调度器"
-    : a.error || a.notes?.join("、") || "最近检查 " + tm(a.ts);
   return (
-    '<div class="info line"><div>' +
-    projectHealth(a) +
+    keep("scanConsole", scanConsole()) +
+    comboPanel(d) +
+    '<div class="info line"><span>健康接口 ' +
+    esc(a.health_path || "/") +
     "　" +
-    esc(summary) +
-    '</div><div class="actions">' +
-    (canEdit()
-      ? btn("全局扫描 (L3–L7 + IP边界)", "secStart", a.id, "primary") +
-        btn("L3/L4 网络", "secBaselineLayer", "network") +
-        btn("L5 系统与环境", "secBaselineLayer", "platform") +
-        btn("Kubernetes", "secBaselineLayer", "k8s") +
-        btn("L6 中间件/框架", "secBaselineLayer", "runtime") +
-        btn("L7 Web安全", "secBaselineLayer", "web") +
-        btn("CDN / IP伪造核查", "secBaselineLayer", "cdn")
-      : "") +
+    projectHealth(a) +
+    "</span>" +
     link("XFF 日志", "secXffAsset", a.id) +
-    "</div></div>" +
-    '<div class="cards">' +
-    card("DNS 耗时", fmt(a.dns, " ms"), "最近一次解析", 0, "blue") +
-    card(
-      "TLS",
-      esc(a.tls || "—"),
-      "证书剩余 " + fmt(days(a), " 天"),
-      2,
-      "blue",
-    ) +
-    card(
-      "首页响应",
-      a.status || "—",
-      "GET / · " + fmt(a.ms, " ms"),
-      1,
-      "green",
-    ) +
-    card(
-      "关联评估",
-      d.risks.length,
-      "已确认 " +
-        d.risks.filter((r) => r.status === "confirmed").length +
-        " 条",
-      5,
-      "amber",
-    ) +
     "</div>" +
     '<div class="layerBox">' +
     d.layers
@@ -520,85 +436,13 @@ function layerView(d, a) {
       )
       .join("") +
     "</div>" +
-    baselinePanel(d, a) +
     retestPanel(d) +
     panel(
-      "外部扫描结果 · Nuclei / OWASP ZAP",
+      "漏洞复核队列 · 主动验证 / CVE 组合 / 分层 / 扫描器",
       scannerTable(d),
       intelEdit() ? btn("导入扫描结果", "secScannerImport", "", "primary") : "",
     ) +
     panel("当前资产评估", riskList(d.risks), link("接入报告", "findings"))
-  );
-}
-function cdnNodePanel(d) {
-  const nodes = d.cdnNodes || [];
-  const catalog = d.cdnCatalog || [];
-  const nodeTable = nodes.length
-    ? table(
-        ["名称 / 厂商", "范围", "虚拟 DNS 节点 IP", "节点 Host", "自动真实 IP 头", "状态", "操作"],
-        nodes.map((n) => [
-          esc(n.name) + "<br><small>" + esc(n.vendorLabel || n.vendor) + "</small>",
-          esc(n.project || "全部项目"),
-          esc(n.connect_ip || "—"),
-          esc(n.node_host || "—"),
-          "<code>" + esc((n.headers || []).join("、")) + "</code>",
-          badge(n.enabled ? "已启用" : "已停用", n.enabled ? "green" : ""),
-          me.role === "admin"
-            ? link(n.enabled ? "停用" : "启用", "secCdnToggle", n.id) +
-              " " +
-              link("删除", "secCdnDel", n.id)
-            : "仅管理员",
-        ]),
-      )
-    : '<p class="muted">尚未添加自定义 CDN 节点。添加后可在授权隔离环境中通过虚拟 DNS 绑定节点 IP 并自动附带对应真实 IP 头探测。</p>';
-  const presetTable = catalog.length
-    ? "<details><summary>内置常见 CDN 厂商与真实 IP 头规则库（" +
-      catalog.length +
-      " 家）</summary>" +
-      table(
-        ["厂商", "真实 IP 头", "边缘域名模式", "操作"],
-        catalog.map((c) => [
-          esc(c.label),
-          "<code>" + esc((c.headers || []).join("、")) + "</code>",
-          "<code>" + esc(c.host_hint || "—") + "</code>",
-          me.role === "admin"
-            ? link("快速添加节点", "secCdnPreset", c.vendor) +
-              (c.cidrs ? " " + link("同步网段为代理策略", "secCdnSync", c.vendor) : "")
-            : "—",
-        ]),
-      ) +
-      "</details>"
-    : "";
-  return panel(
-    "常见 CDN 节点与虚拟 DNS 绑定库",
-    nodeTable + presetTable,
-    me.role === "admin" ? btn("添加 CDN 节点", "secCdnAdd", "", "primary") : "",
-  );
-}
-function ipView(d) {
-  return (
-    '<div class="info line"><span>' +
-    esc(d.proxyError || "已配置 " + d.proxyCount + " 个可信代理网段") +
-    "　·　" +
-    (d.edge ? "已配置采集令牌" : "未配置采集令牌") +
-    "　·　此处可管理 CDN 厂商网段与转发日志边界，并在「分层扫描」直接执行全层与 IP 伪造边界核查" +
-    '</span><div class="actions">' +
-    btn("前往分层扫描", "page", 9) +
-    (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
-    (intelEdit() ? btn("Nginx / ip.map 审计", "secNginxAudit") : "") +
-    btn("规则自测", "secTest") +
-    "</div></div>" +
-    cdnNodePanel(d) +
-    xffPanel(d.addresses.xff) +
-    policyPanel(d) +
-    panel(
-      "防伪造 IP · 日志核验",
-      "<p>只分析现有请求日志。规则自测使用内置样本，不向域名发送伪造请求。</p>" +
-        addressTable(d.addresses),
-      link("请求链路", "accessAll") +
-        link("日志接入", "edge"),
-    ) +
-    nginxAuditPanel(d)
   );
 }
 function trialView(d) {
@@ -631,7 +475,7 @@ function trialView(d) {
                 "当前范围无可用接口。部署时在 deploy/test-routes.json 登记隔离测试路由，并对同项目域名授权。",
             ) +
             "</div>"),
-      link("配置示例", "secExample"),
+      btn("隔离测试与报告", "page", 12) + link("配置示例", "secExample"),
     ) +
     (d.trials.length
       ? panel("最近 7 天 · 接口测试", trialTable(d.trials, me.role === "admin"))
@@ -667,61 +511,16 @@ function labFindingsTable(findings) {
     ]),
   );
 }
-function labProfileTable(d) {
-  const profiles = (d.labProfiles || []).filter(
-    (p) =>
-      (!secProject || p.project === secProject) &&
-      (!secAsset || p.asset_id === secAsset),
-  );
-  if (!profiles.length)
-    return (
-      '<div class="info">' +
-      esc(
-        d.labError ||
-          "尚无已授权的实验室接口。部署时在 deploy/lab-probes.json 登记隔离测试路由、查询/表单/JSON 字段与登录态环境变量引用。",
-      ) +
-      "</div>"
-    );
-  return table(
-    ["项目 / 域名", "名称与接口", "枚举参数", "URI / CDN 节点 Host", "登录态", "操作"],
-    profiles.map((p) => [
-      esc(p.project) + "<br>" + esc(p.target),
-      esc(p.name) + "<br><code>" + esc(p.method + " " + p.path) + "</code>",
-      p.paramCount +
-        " 个" +
-        (p.paramCount ? "<br>" + esc(p.paramNames.join("、")) : ""),
-      esc((p.uriParams || []).join("、") || "默认") +
-        (p.cdnHosts?.length
-          ? "<br>节点：" +
-            esc(p.cdnHosts.join("、")) +
-            (p.virtualDnsCount ? "（虚拟 DNS " + p.virtualDnsCount + " 个）" : "")
-          : ""),
-      p.hasLogin
-        ? badge("登录后", "green")
-        : p.hasHeaders
-          ? badge("认证头", "green")
-          : "无",
-      me.role === "admin"
-        ? (p.ipEnabled
-            ? btn("IP 伪造", "secLabRun", p.profile + "/ip")
-            : "") +
-            " " +
-            (p.paramCount
-              ? btn("注入验证", "secLabRun", p.profile + "/input")
-              : "")
-        : "仅管理员",
-    ]),
-  );
-}
 function labRunTable(d) {
   const runs = d.labRuns || [];
-  if (!runs.length)
-    return '<p class="muted">尚未执行主动验证任务。</p>';
+  if (!runs.length) return '<p class="muted">尚未执行主动验证任务。</p>';
   return table(
     ["提交时间", "目标 / 类型", "状态", "已发送 / 计划", "摘要", "操作"],
     runs.map((r, idx) => [
       tm(r.ts),
-      esc(r.target) + "<br>" + badge(r.kind === "ip" ? "IP 伪造" : "注入验证", "blue"),
+      esc(r.target) +
+        "<br>" +
+        badge(r.kind === "ip" ? "IP 伪造" : "注入验证", "blue"),
       badge(
         labStateText[r.state] || r.state,
         r.state === "done"
@@ -732,10 +531,11 @@ function labRunTable(d) {
               ? "amber"
               : "blue",
       ),
-      r.sent + " / " + r.planned,
+      taskCell("lab", r.id, "count", r.sent + " / " + r.planned),
       esc(r.summary || r.reason || "—") +
         (r.reason && r.summary ? "<br>" + esc(r.reason) : ""),
-      (r.findings?.length ? link("查看明细", "secLabDetail", idx) : "") +
+      link("请求记录", "scanLog", "lab/" + r.id) +
+        (r.findings?.length ? link("查看明细", "secLabDetail", idx) : "") +
         (["queued", "running"].includes(r.state) && me.role === "admin"
           ? " " + link("停止", "secLabCancel", r.id)
           : ""),
@@ -748,26 +548,58 @@ function scannerTable(d) {
       (!secProject || r.project === secProject) &&
       (!secAsset || r.asset_id === secAsset),
   );
+  const pending = items.filter((r) => r.status === "suspected").length,
+    confirmed = items.filter((r) => r.status === "confirmed").length;
+  const summary =
+    '<div class="info line"><span>共 ' +
+    items.length +
+    " 条候选证据 · " +
+    badge("待复核 " + pending, pending ? "amber" : "") +
+    " " +
+    badge("已确认漏洞 " + confirmed, confirmed ? "red" : "") +
+    '</span><span class="muted">机器判定均为候选，人工复核后方可确认漏洞</span></div>';
   if (!items.length)
-    return '<p class="muted">尚无外部扫描器结果。可由隔离执行器提交 Nuclei JSONL 或 ZAP JSON，或由分析员导入脱敏摘要。原始请求/响应不会被保存。</p>';
-  return table(
-    ["最近发现", "引擎", "资产", "规则 / 名称", "严重级别", "类别", "位置 / 参数", "状态", "操作"],
+    return '<p class="muted">尚无候选证据。主动验证、CVE 组合与分层组合的命中会在此排队，经人工复核后方可确认漏洞；也可导入 Nuclei JSONL 或 ZAP JSON。未检出不代表不存在漏洞。</p>';
+  return (
+    summary +
+    table(
+    [
+      "最近发现",
+      "引擎",
+      "资产",
+      "规则 / 名称",
+      "严重级别",
+      "类别",
+      "位置 / 参数",
+      "状态",
+      "操作",
+    ],
     items.map((r, idx) => [
       tm(r.last_seen),
-      badge(r.engine === "nuclei" ? "Nuclei" : "ZAP", "blue"),
+      badge(scannerEngineLabel(r.engine), "blue"),
       esc(r.project + " · " + r.target),
       esc(r.rule) + "<br>" + esc(r.name),
       badge(
-        { critical: "严重", warning: "警告", info: "信息" }[r.severity] || r.severity,
-        r.severity === "critical" ? "red" : r.severity === "warning" ? "amber" : "blue",
+        { critical: "严重", warning: "警告", info: "信息" }[r.severity] ||
+          r.severity,
+        r.severity === "critical"
+          ? "red"
+          : r.severity === "warning"
+            ? "amber"
+            : "blue",
       ),
       esc(r.category),
-      esc(r.location || "—") + (r.parameter ? "<br>参数：" + esc(r.parameter) : ""),
+      esc(r.location || "—") +
+        (r.parameter ? "<br>参数：" + esc(r.parameter) : ""),
       badge(
         scannerStatusText[r.status] || r.status,
-        r.status === "confirmed" ? "red" : r.status === "dismissed" ? "green" : "amber",
+        r.status === "confirmed"
+          ? "red"
+          : r.status === "dismissed"
+            ? "green"
+            : "amber",
       ),
-      link("证据", "secScannerDetail", idx) +
+      link("证据", "secScannerDetail", r.id) +
         (intelEdit()
           ? " " +
             (r.status !== "confirmed"
@@ -783,28 +615,128 @@ function scannerTable(d) {
             link("复测判定", "secRetestScanner", r.id)
           : ""),
     ]),
-  );
-}
-function labView(d) {
-  return (
-    '<div class="info line"><span>仅对配置声明的隔离授权域名发送低频单线程请求；绑定虚拟 DNS 将直接连接所选公网 CDN 节点 IP 并保持目标域名 Host 与 SNI。检测结果仅作为证据候选，需人工复核。</span></div>' +
-    cdnNodePanel(d) +
-    panel(
-      "IP 伪造主动验证与输入注入验证",
-      "<p>向沙箱接口发送伪造 X-Forwarded-For / CF-Connecting-IP 等头、URI IP 参数及已关联 CDN 节点的虚拟 DNS 绑定请求，检测是否可跳过 IP 访问限制、回源隔离或回显伪造地址；并对查询、表单与 JSON 参数逐项验证 SQL 注入、XSS、模板注入、路径遍历与命令注入。</p>" +
-        labProfileTable(d),
-      link("配置示例", "secLabExample"),
-    ) +
-    panel("最近 7 天 · 主动验证记录", labRunTable(d)) +
-    panel(
-      "扫描引擎结果 · Nuclei / OWASP ZAP",
-      scannerTable(d),
-      intelEdit() ? btn("导入扫描结果", "secScannerImport", "", "primary") : "",
     )
   );
 }
+const scannerEngineLabel = (engine) =>
+  ({
+    nuclei: "Nuclei",
+    zap: "ZAP",
+    "atlas-lab": "主动验证",
+    "atlas-combo": "CVE/分层组合",
+    "atlas-layer": "分层组合",
+    "atlas-baseline": "基线核查",
+  })[engine] || engine;
+function poolPanel(d) {
+  const p = d.cdnPools,
+    admin = me.role === "admin";
+  return panel(
+    "CDN 地址池",
+    table(
+      ["服务商", "IPv4 / IPv6", "关联资产", "来源", "可信代理", "更新"],
+      p.items.map((r) => [
+        link(r.label, "secPoolDetail", r.vendor),
+        r.v4 + " / " + r.v6,
+        r.assets.length,
+        esc(r.error || (r.fetched ? tm(r.fetched) : r.note || "内置记录")),
+        (r.trust ? "已启用" : "已停用") +
+          (admin
+            ? link(r.trust ? "停用" : "启用", "secPoolTrust", r.vendor)
+            : ""),
+        r.pending
+          ? "等待同步"
+          : p.allowed && r.sources.length && (canEdit() || intelEdit())
+            ? link("同步", "secPoolRefresh", r.vendor)
+            : "—",
+      ]),
+    ),
+    btn("查询 IP 归属", "secPoolLookup") +
+      (admin && p.allowed
+        ? btn(p.auto ? "关闭自动同步" : "开启自动同步", "secPoolAuto")
+        : ""),
+  );
+}
+function securityBody() {
+  const d = secData,
+    a = state.assets.find((r) => r.id === secAsset);
+  const journal = () =>
+    '<div id="requestRows">' + requestRows(secLog, secLogQuery) + "</div>";
+  if (page === 9)
+    return (
+      tabsBar(
+        [
+          ["layers", "分层扫描"],
+          ["journal", "请求记录"],
+          ["reports", "报告与复核"],
+        ],
+        secTabs[9],
+        "secTab",
+      ) +
+      (secTabs[9] === "journal"
+        ? journal()
+        : secTabs[9] === "reports"
+          ? reportsPanel(d)
+          : layerView(d, a))
+    );
+  if (page === 10)
+    return (
+      '<div class="line pad"><span>' +
+      esc(d.proxyError || "可信代理网段 " + d.proxyCount + " 个") +
+      '</span><div class="actions">' +
+      (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
+      btn("规则自测", "secTest") +
+      "</div></div>" +
+      tabsBar(
+        [
+          ["xff", "XFF 核验"],
+          ["logs", "日志"],
+          ["policy", "信任策略"],
+          ["cdn", "CDN 地址池"],
+          ["nginx", "Nginx 审计"],
+        ],
+        secTabs[10],
+        "secTab",
+      ) +
+      {
+        xff: () => xffPanel(d.addresses.xff),
+        logs: () =>
+          panel(
+            "日志核验",
+            addressTable(d.addresses),
+            link("请求链路", "accessAll") + link("日志接入", "edge"),
+          ),
+        policy: () => policyPanel(d),
+        cdn: () => poolPanel(d),
+        nginx: () => nginxAuditPanel(d),
+      }[secTabs[10]]()
+    );
+  if (page === 11)
+    return keep("taskLive", taskLive("trial")) + trialView(d) + journal();
+  return (
+    keep("taskLive", taskLive("lab")) +
+    panel(
+      "隔离测试证据",
+      "<p>查看 lab-probes.json 对应的历史记录，或导入隔离测试报告进行人工复核。</p>",
+      btn("CVE 组合验证", "v3LabOpen", "", "primary"),
+    ) +
+    panel("最近 7 天的记录", labRunTable(d)) +
+    reportsPanel(d)
+  );
+}
+function reportsPanel(d) {
+  return (
+    panel(
+      "漏洞复核队列 · 主动验证 / CVE 组合 / 分层 / 扫描器",
+      scannerTable(d),
+      btn("隔离证据验证", "v3LabOpen") +
+        (intelEdit()
+          ? btn("导入扫描结果", "secScannerImport", "", "primary")
+          : ""),
+    ) + retestPanel(d)
+  );
+}
 async function securityPage() {
-  clearTimeout(secTimer);
+  titleActions("");
   const view = page;
   const domains = state.assets.filter(
     (r) =>
@@ -813,13 +745,17 @@ async function securityPage() {
   let a = domains.find((r) => r.id === secAsset);
   if (!a && view === 9) a = domains[0];
   secAsset = a?.id || "";
-  $("#content").innerHTML =
+  mount(
+    $("#content"),
+    String(view),
     '<div class="filters"><select aria-label="选择项目" id="secProject"><option value="">全部项目</option>' +
-    options(projectChoices(), secProject) +
-    '</select><select aria-label="选择域名" id="secAsset">' +
-    (view !== 9 ? '<option value="">全部目标</option>' : "") +
-    domainOptions(secProject, secAsset, view !== 10) +
-    '</select></div><div id="secBody">正在读取检查记录…</div>';
+      options(projectChoices(), secProject) +
+      '</select><select aria-label="选择域名" id="secAsset">' +
+      (view !== 9 ? '<option value="">全部目标</option>' : "") +
+      domainOptions(secProject, secAsset, view !== 10) +
+      "</select></div>" +
+      keep("secBody", skeleton()),
+  );
   $("#secProject").onchange = (e) => {
     secProject = e.target.value;
     secAsset = "";
@@ -840,50 +776,120 @@ async function securityPage() {
       if (xffQuery[k]) query["xff_" + k] = xffQuery[k];
   }
   const args = new URLSearchParams(query);
-  try {
-    const [d, log] = await Promise.all([
-      api("security?" + args),
-      view === 10 || view === 12 ? null : api("requests?" + args),
-    ]);
-    if (!root.isConnected) return;
-    secData = d;
-    root.innerHTML =
-      (view === 9
-        ? layerView(d, a)
-        : view === 10
-          ? ipView(d)
-          : view === 12
-            ? labView(d)
-            : trialView(d)) +
-      (log && (view === 11 || a)
-        ? '<div id="requestRows">' + requestRows(log, query) + "</div>"
-        : "");
-    if (
-      (view === 9 &&
-        ((secWait?.id === a?.id &&
-          secWait &&
-          !(a.ts > secWait.previous) &&
-          Date.now() - secWait.start < 35000) ||
-          (d.baselineScans || []).some((s) =>
-            ["queued", "running"].includes(s.state),
-          ))) ||
-      (view === 11 &&
-        d.trials.some((t) => ["queued", "running"].includes(t.state))) ||
-      (view === 12 &&
-        d.labRuns.some((t) => ["queued", "running"].includes(t.state)))
-    ) {
-      secTimer = setTimeout(() => {
-        if (root.isConnected && !dlg.open)
-          reload().catch((e) => toast(e.message));
-      }, 2000);
-    }
-  } catch (e) {
-    if (root.isConnected) root.textContent = e.message;
-  }
-}
 
+  const done = await fillFrom(
+    root,
+    String(args),
+    async () => {
+      const [data, log, combos] = await Promise.all([
+        api("security?" + args),
+        view === 9 || view === 11
+          ? api("requests?" + args + "&view=" + secLogView)
+          : null,
+        view === 9 ? api("cve-poc/combos?" + args).catch(() => null) : null,
+      ]);
+      return { data, log, combos };
+    },
+    ({ data, log, combos }) => {
+      secData = data;
+      if (combos) secData.combos = combos;
+      if (log) {
+        secLog = log;
+        secLogQuery = { ...query, view: secLogView };
+        secBack = [];
+      }
+      return securityBody();
+    },
+  );
+  if (done) drawLive();
+}
+async function startScan(assetId, layer) {
+  secTabs[9] = "layers";
+  scanStarted(assetId, await startScans([assetId], layer));
+}
 async function securityAction(action, id) {
   const admin = me.role === "admin";
+  if (action === "secTab") {
+    secTabs[page] = id;
+    patch($("#secBody"), securityBody());
+    drawLive();
+    return;
+  }
+  async function loadJournal(view) {
+    const node = $("#requestRows"),
+      query = { ...secLogQuery, view };
+    const data = await api("requests?" + new URLSearchParams(query));
+    if (node?.isConnected) {
+      secLogView = view;
+      patch(node, requestRows(data, query));
+    }
+  }
+  if (action === "secLogView") return loadJournal(id);
+  if (action === "secLogMode" && admin)
+    return modal(
+      "请求记录设置",
+      '<label>记录方式<select name="mode">' +
+        selectItems(
+          [
+            ["issues", "异常与扫描"],
+            ["debug", "全部记录"],
+          ],
+          secLog.log?.mode,
+        ) +
+        "</select></label>" +
+        '<label>调试时长<select name="hours">' +
+        selectItems(
+          [
+            ["1", "1 小时"],
+            ["24", "24 小时"],
+            ["168", "7 天"],
+            ["0", "手动关闭"],
+          ],
+          "24",
+        ) +
+        "</select></label>",
+      "保存",
+      async (v) => {
+        await api("requests/settings", { mode: v.mode, hours: +v.hours });
+        dlg.close();
+        await loadJournal(secLog.view || "issues");
+      },
+    );
+  if (action === "secPoolLookup")
+    return modal(
+      "查询 IP 归属",
+      '<label>IP 地址<input name="ip" required></label><p id="poolHit"></p>',
+      "查询",
+      async (v) => {
+        const r = await api("cdn-pools?ip=" + encodeURIComponent(v.ip.trim()));
+        $("#poolHit").textContent = r.label
+          ? r.label + " · " + r.network
+          : "未匹配到已收录网段";
+      },
+    );
+  if (action === "secPoolDetail") {
+    const r = await api("cdn-pools?vendor=" + encodeURIComponent(id));
+    return modal(
+      r.label,
+      "<p>" +
+        esc(r.sources.join(" · ")) +
+        "</p><pre>" +
+        esc(r.cidrs.join("\n")) +
+        "</pre>",
+    );
+  }
+  if (["secPoolAuto", "secPoolRefresh", "secPoolTrust"].includes(action)) {
+    const p = secData.cdnPools;
+    await api(
+      "cdn-pools",
+      action === "secPoolAuto"
+        ? { auto: !p.auto }
+        : action === "secPoolRefresh"
+          ? { refresh: id }
+          : { vendor: id, trust: !p.items.find((r) => r.vendor === id).trust },
+    );
+    return securityPage();
+  }
   if (action === "secLog") return requestDetail(+id);
   if (action === "secNext" || action === "secPrev") {
     const node = $("#requestRows"),
@@ -923,54 +929,14 @@ async function securityAction(action, id) {
     page = 8;
     return render();
   }
-  if (action === "secStart" || action === "secOpen") {
-    const a = state.assets.find((r) => r.id === id && r.managed);
+
+  if (["secStart", "secOpen", "secBaselineLayer"].includes(action)) {
+    const selected = action === "secBaselineLayer" ? secAsset : id;
+    const a = state.assets.find((r) => r.id === selected && r.managed);
     if (!a) throw Error("请先登记域名");
-    function openScan(start) {
-      secProject = a.project;
-      secAsset = a.id;
-      page = 9;
-      if (start) secWait = { id: a.id, previous: a.ts || 0, start: Date.now() };
-      render();
-    }
-    if (action === "secOpen") return openScan(false);
-    if (!a.enabled) throw Error("该域名已停用，请先在项目中启用");
-    if (!state.siteChecks)
-      return modal(
-        "检查未启用",
-        "<p>" +
-          (state.siteAllowed
-            ? "请开启独立或混合采集模式。"
-            : "部署未启用 ATLAS_SITE_CHECKS，请检查联动模式。") +
-          "</p>",
-      );
-    if (!a.approved) {
-      if (!admin) throw Error("请管理员先授权域名");
-      return modal(
-        "授权并开始扫描",
-        "<p>" +
-          esc(a.target) +
-          "</p><p>确认你有权检查此域名。将立即检查首页，并按项目周期持续检查 DNS、TLS 与 HTTP 响应头。</p>",
-        "授权定期检查并开始",
-        async () => {
-          await api("domains", {
-            project: a.project,
-            id: a.id,
-            note: a.name || "",
-            revision: state.revision,
-            authorize: true,
-          });
-          dlg.close();
-          state = await api("state");
-          openScan(true);
-        },
-      );
-    }
-    await api("probe-now", { id });
-    api("baseline-scan", { id, layer: "all" }).catch(() => {});
-    openScan(true);
-    toast("已提交首页扫描与四层基线核查，正在等待调度器返回结果");
-    return;
+    secTabs[9] = "layers";
+    if (action === "secOpen") return scanStarted(a.id, "");
+    return startScan(a.id, action === "secBaselineLayer" ? id : "all");
   }
   if (action === "secBatchScan") {
     const picked = all("[name=selected]:checked").map((x) => x.value);
@@ -986,19 +952,8 @@ async function securityAction(action, id) {
           )
           .map((r) => r.id);
     if (!ids.length) throw Error("请先勾选需要扫描的已授权域名");
-    await api("probe-now", { ids: ids.slice(0, 50) });
-    for (const aid of ids.slice(0, 10))
-      await api("baseline-scan", { id: aid, layer: "all" }).catch(() => {});
-    toast("已启动 " + Math.min(ids.length, 50) + " 个域名的全局扫描（L3–L7 / K8s / IP边界）");
-    return;
-  }
-  if (action === "secBaselineLayer") {
-    const a = state.assets.find((r) => r.id === secAsset && r.managed);
-    if (!a) throw Error("请先选择已登记的项目域名");
-    if (!a.approved) throw Error("该域名尚未获管理员授权，请先在「项目与域名」中勾选授权");
-    await api("baseline-scan", { id: a.id, layer: id || "all" });
-    toast("已提交该层安全基线核查，正在执行…");
-    securityPage();
+
+    toast(await startScans(ids, "all"));
     return;
   }
   if (action === "secTest") {
@@ -1038,9 +993,10 @@ async function securityAction(action, id) {
     );
   if (action === "secImport") return xffImport();
   if (action === "secXffAsset" || action === "secXffReport") {
-    const asset = state.assets.find(r => r.id === id);
+    const asset = state.assets.find((r) => r.id === id);
     secProject = asset ? asset.project : reportProject || "";
     secAsset = asset?.id || "";
+    secTabs[10] = "xff";
     page = 10;
     return render();
   }
@@ -1090,37 +1046,6 @@ async function securityAction(action, id) {
   if (action === "secCancel") {
     await api("trials", { cancel: +id });
     securityPage();
-  }
-  if (action === "secBaselineRun") {
-    const a = state.assets.find((r) => r.id === id && r.managed);
-    if (!a) throw Error("请先选择已登记的项目域名");
-    if (!a.approved) throw Error("该域名尚未获管理员授权，请先在「项目与域名」中勾选授权");
-    await api("baseline-scan", { id });
-    toast("已提交敏感路径、危险方法与安全头基线核查，正在执行…");
-    securityPage();
-    return;
-  }
-  if (action === "secBaselineDetail") {
-    const scan = (secData.baselineScans || [])[+id];
-    if (!scan) return;
-    return modal(
-      "基线与暴露面核查明细 · " + scan.target,
-      "<p>" +
-        tm(scan.ts) +
-        " · " +
-        esc(scan.summary) +
-        "</p>" +
-        table(
-          ["分类", "检查项", "结果", "实际响应", "结论与建议"],
-          (scan.findings || []).map((f) => [
-            esc(f.category),
-            esc(f.item),
-            levelBadge(f.level),
-            esc(f.actual),
-            esc(f.detail),
-          ]),
-        ),
-    );
   }
   if (action === "secNginxAudit") {
     modal(
@@ -1240,72 +1165,10 @@ async function securityAction(action, id) {
   if (action === "secRetestScanner") {
     const res = await api("retest", { kind: "scanner", finding_id: +id });
     securityPage();
-    toast(`扫描发现复测结论：${res.outcome}（${res.old_verdict} → ${res.new_verdict}）`);
+    toast(
+      `扫描发现复测结论：${res.outcome}（${res.old_verdict} → ${res.new_verdict}）`,
+    );
     return;
-  }
-  if (action === "secLabExample")
-    return modal(
-      "主动验证接口配置示例",
-      "<p>部署私有文件 deploy/lab-probes.json，仅登记已获授权的隔离测试路由。凭据不写入该文件，只在运行时从环境变量读取 ${变量名}。</p><pre>" +
-        esc(
-          JSON.stringify(
-            [
-              {
-                sandbox: true,
-                project: "测试",
-                domain: "stage.example.org",
-                name: "搜索接口",
-                method: "POST",
-                path: "/api/search",
-                json: { keyword: "shirt", filters: { page: 1 } },
-                headers: { Authorization: "Bearer ${ATLAS_LAB_TOKEN}" },
-                login: {
-                  method: "POST",
-                  path: "/api/login",
-                  form: { user: "test", password: "${ATLAS_LAB_PASSWORD}" },
-                },
-                ip: {
-                  enabled: true,
-                  uri_params: ["ip", "client_ip", "real_ip"],
-                  cdn_hosts: ["edge-stage.example.net"],
-                },
-                params: ["json.keyword"],
-              },
-            ],
-            null,
-            2,
-          ),
-        ) +
-        "</pre><p>枚举参数自动来自 query、form 与 JSON 叶子字段；可用 params 限定目标参数。CDN 节点 Host 探测会按节点域名推断 CF-Connecting-IP / True-Client-IP 等常见绑定头，也可写 headers 显式指定。</p>",
-    );
-  if (action === "secLabRun") {
-    const [profileId, kind] = id.split("/");
-    const p = (secData.labProfiles || []).find((r) => r.profile === profileId);
-    if (!p) throw Error("验证配置已失效，请刷新");
-    const planned = kind === "ip" ? p.plannedIp : p.plannedInput;
-    return modal(
-      "确认主动验证 · " + (kind === "ip" ? "IP 伪造" : "注入验证"),
-      "<p>目标：<b>" +
-        esc(p.project + " · " + p.target) +
-        "</b></p><p>接口：<code>" +
-        esc(p.method + " " + p.path) +
-        "</code>　模式：" +
-        (kind === "ip" ? "伪造来源头 / URI / CDN 节点 Host" : "参数注入与盲注判断") +
-        "　计划最多 " +
-        planned +
-        " 次串行请求（约每秒 1 次）</p><p>该操作会发送主动探测请求，可能出现在应用日志、WAF 或告警中。检测结果为证据候选，不代表已确认漏洞。</p><label class=\"check\"><input name=\"confirmed\" type=\"checkbox\" required>我确认该接口位于已获授权的隔离测试环境，并同意执行上述低频验证</label>",
-      "开始验证",
-      async (v) => {
-        await api("lab-probes", {
-          profile: profileId,
-          kind,
-          confirmed: !!v.confirmed,
-        });
-        dlg.close();
-        securityPage();
-        toast("已提交主动验证任务，等待调度器执行");
-      },
-    );
   }
   if (action === "secLabDetail") {
     const run = (secData.labRuns || [])[+id];
@@ -1357,68 +1220,8 @@ async function securityAction(action, id) {
       },
     );
   }
-  if (action === "secCdnAdd" || action === "secCdnPreset") {
-    if (!admin) return;
-    const preset =
-      action === "secCdnPreset"
-        ? (secData.cdnCatalog || []).find((c) => c.vendor === id)
-        : null;
-    const vendorOpts = [
-      ...(secData.cdnCatalog || []).map((c) => [c.vendor, c.label]),
-      ["custom", "自定义 CDN"],
-    ];
-    modal(
-      "添加 CDN 节点与虚拟 DNS 绑定",
-      '<div class="grid"><label>CDN 厂商<select name="vendor">' +
-        selectItems(vendorOpts, preset?.vendor || "cloudflare") +
-        '</select></label><label>节点名称<input name="name" maxlength="80" value="' +
-        esc(preset ? preset.label + " 节点" : "Cloudflare 节点") +
-        '" required></label><label>节点公网 IP（虚拟 DNS 连接目标）<input name="connect_ip" maxlength="64" placeholder="如 104.16.132.229（禁填内网 IP）"></label><label>或节点 CNAME / Host<input name="node_host" maxlength="200" placeholder="如 edge.cdn.cloudflare.net"></label><label class="full">自动携带的真实 IP 头（逗号分隔）<input name="headers" maxlength="200" value="' +
-        esc((preset?.headers || ["CF-Connecting-IP", "CF-Connection-IP"]).join(", ")) +
-        '"></label><label class="full">适用项目（留空对全部项目有效）<input name="project" maxlength="100" value="' +
-        esc(secProject) +
-        '"></label><p class="full">启用后，在「主动验证」针对授权隔离接口发起 IP 探测时，系统会自动通过虚拟 DNS 将请求连向此处公网节点 IP（保持目标 Host 与 SNI）并携带对应厂商真实 IP 头。</p></div>',
-      "保存节点",
-      async (v) => {
-        await api("cdn-nodes", v);
-        dlg.close();
-        securityPage();
-        toast("已添加 CDN 节点");
-      },
-    );
-    const vSel = $("#fields [name=vendor]");
-    if (vSel) {
-      vSel.onchange = () => {
-        const hit = (secData.cdnCatalog || []).find((c) => c.vendor === vSel.value);
-        if (hit) {
-          $("#fields [name=headers]").value = (hit.headers || []).join(", ");
-          $("#fields [name=name]").value = hit.label + " 节点";
-        }
-      };
-    }
-    return;
-  }
-  if (action === "secCdnToggle" && admin) {
-    await api("cdn-nodes", { toggle: +id });
-    securityPage();
-    return;
-  }
-  if (action === "secCdnDel" && admin) {
-    await api("cdn-nodes", { delete: +id });
-    securityPage();
-    toast("已删除 CDN 节点");
-    return;
-  }
-  if (action === "secCdnSync" && admin) {
-    const preset = (secData.cdnCatalog || []).find((c) => c.vendor === id);
-    if (!preset || !preset.cidrs) return;
-    await api("ip-audit/policies", { project: secProject, networks: preset.cidrs });
-    securityPage();
-    toast("已将 " + preset.label + " 官方参考网段同步至可信代理策略");
-    return;
-  }
   if (action === "secScannerDetail") {
-    const item = (secData.scannerResults || [])[+id];
+    const item = (secData.scannerResults || []).find((r) => r.id === +id);
     if (!item) return;
     return modal(
       "扫描结果证据 · " + item.name,
@@ -1442,8 +1245,10 @@ async function securityAction(action, id) {
         "</p><h3>证据摘要</h3><p>" +
         esc(item.evidence || "未提供摘要") +
         "</p>" +
-        (item.tags?.length ? "<p>标签：" + esc(item.tags.join("、")) + "</p>" : "") +
-        "<p class=\"muted\">原始请求与响应正文未保存；扫描结果需结合人工验证确认，不代表资产已确认存在漏洞。</p>",
+        (item.tags?.length
+          ? "<p>标签：" + esc(item.tags.join("、")) + "</p>"
+          : "") +
+        '<p class="muted">原始请求与响应正文未保存；扫描结果需结合人工验证确认，不代表资产已确认存在漏洞。</p>',
     );
   }
   if (action === "secScannerReview") {
@@ -1452,6 +1257,74 @@ async function securityAction(action, id) {
     securityPage();
     return;
   }
+  if (action === "secComboRun") {
+    const [kind, comboId] = id.split("/");
+    const cat = (secData.combos && secData.combos.catalog) || { cve: [], layers: [] };
+    const combo = (kind === "cve" ? cat.cve : cat.layers).find((c) => c.id === comboId);
+    const a = state.assets.find((r) => r.id === secAsset && r.managed);
+    if (!a) throw Error("请先登记并选择域名");
+    const steps = (combo?.steps || []).map((s) => s.label).join(" → ");
+    modal(
+      "一键组合扫描 · " + (combo?.name || comboId),
+      "<p>目标：<b>" +
+        esc(a.target) +
+        "</b></p><p>组合环节：" +
+        esc(steps || "—") +
+        "</p><p class=\"note\">将在 L2 授权范围内发送只读检测载荷。命中项仅作为<b>候选证据</b>进入复核队列，<b>人工复核后方可确认漏洞</b>；不执行利用、不做真实串联复现。</p>" +
+        '<label class="check"><input name="confirm" type="checkbox" required>我确认该目标已获书面授权，且仅发送非破坏性检测请求。</label>',
+      "确认并开始组合扫描",
+      async (v) => {
+        if (!v.confirm) throw Error("请先确认授权");
+        const res = await api("cve-poc/combos/run", {
+          kind,
+          combo_id: comboId,
+          asset_id: a.id,
+          confirmed: true,
+        });
+        toast("已提交组合扫描：" + (res.combo || comboId) + "（计划 " + res.planned + " 个请求）");
+        securityPage();
+      },
+    );
+    return;
+  }
+  if (action === "secComboStop") {
+    await api("cve-poc/combos/stop", { id: +id });
+    securityPage();
+    return;
+  }
+  if (action === "secComboDetail") {
+    const item = await api("cve-poc/combos/" + +id);
+    showComboDetail(item);
+    return;
+  }
+}
+function showComboDetail(item) {
+  const r = item.result || {},
+    steps = r.steps || [];
+  modal(
+    "组合扫描详情 · " + esc(item.title),
+    '<div class="line"><span>目标 ' +
+      esc(item.target) +
+      "</span><span>" +
+      (comboConclusion[item.conclusion]
+        ? badge(...comboConclusion[item.conclusion])
+        : esc(item.state)) +
+      "</span></div>" +
+      (r.statement ? '<p class="note">' + esc(r.statement) + "</p>" : "") +
+      (steps.length
+        ? table(
+            ["环节", "检测项", "参数", "状态", "证据"],
+            steps.map((s) => [
+              esc(s.label),
+              esc(s.type),
+              esc(s.parameter || "—"),
+              badge(...(comboStepState[s.state] || [s.state, "blue"])),
+              esc((s.evidence || []).join("；") || "—"),
+            ]),
+          )
+        : '<p class="muted">' + esc(item.summary || item.reason || "无结果") + "</p>") +
+      '<p class="muted">命中项已进入「报告与复核」队列，请在那里人工复核后确认漏洞或标记误报。</p>',
+  );
 }
 function labKindBadge(kind) {
   return badge(kind === "ip" ? "IP 伪造" : "注入验证", "blue");

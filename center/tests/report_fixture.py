@@ -46,7 +46,8 @@ def populate(client):
                     {
                         "ts": end - 300 * j,
                         "ok": ok,
-                        "status": 200 if ok else 503,
+                        "health_path": asset.get("health_path", "/"),
+                        "status": 503 if not ok else (404 if asset.get("health_path") == "/version.txt" else 200),
                         "ms": round(38 + index * 16 + 10 * sin(j) + j * 2, 1),
                     },
                 )

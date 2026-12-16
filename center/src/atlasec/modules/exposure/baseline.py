@@ -1,0 +1,1031 @@
+"""Non-destructive layered baseline verification of sensitive paths, HTTP methods, and security headers."""
+
+import http.client
+import ipaddress
+import json
+import re
+import socket
+import sqlite3
+import ssl
+import time
+from urllib.parse import urlsplit
+
+import atlasec.modules.cdn_xff.catalog as cdn_nodes
+import atlasec.modules.cdn_xff.pools as cdn_pools
+import atlasec.modules.exposure.ip_audit as ip_audit
+import atlasec.modules.assets.projects as projects
+import atlasec.modules.assets.sources as sources
+import atlasec.modules.monitors.scan_log as scan_log
+from atlasec.modules.monitors.checks import event, public_ip
+from atlasec.modules.monitors.exchange import Trace, describe
+from atlasec.modules.notify.notifications import enqueue
+from atlasec.modules.assets.projects import InputError
+from atlasec.core.db import audit, config, database, dump, now, rows
+
+MAX_BODY = 4096
+TIMEOUT = 4
+NONEXISTENT_PATH = "/_atlas_baseline_404_probe_check"
+MAX_BATCH = 50
+REQUEST_ERRORS = (OSError, ssl.SSLError, http.client.HTTPException)
+SEVERITY = {"": 0, "pass": 1, "warn": 2, "fail": 3}
+
+LAYER_LABELS = {
+    "all": "全维度全局扫描",
+    "network": "L3/L4 网络与传输层",
+    "platform": "L5 系统、容器与环境层",
+    "k8s": "Kubernetes / 容器专项",
+    "runtime": "L6 中间件、语言与框架层",
+    "web": "L7 Web 应用与防护层",
+    "cdn": "CDN 与 IP 伪造边界核查",
+}
+
+CDN_SIGNAL_HEADERS = (
+    ("cf-ray", "Cloudflare"),
+    ("eo-log-uuid", "腾讯云 EdgeOne"),
+    ("ali-swift-global-savetime", "阿里云 CDN"),
+    ("x-amz-cf-id", "AWS CloudFront"),
+    ("fastly-debug-digest", "Fastly"),
+    ("x-azure-ref", "Azure Front Door / CDN"),
+    ("x-ws-request-id", "网宿 CDN"),
+)
+
+SENSITIVE_PATHS = [
+    # L5 系统、容器与环境层
+    ("platform", "env", "环境与凭据配置", "/.env", re.compile(r"^[A-Z0-9_]{2,40}\s*=", re.M)),
+    ("platform", "env", "环境与凭据配置", "/.htaccess", re.compile(r"\b(RewriteEngine|AuthUserFile|Deny from)\b", re.I)),
+    ("platform", "env", "环境与凭据配置", "/.htpasswd", re.compile(r"^[a-zA-Z0-9_.-]+:\$", re.M)),
+    ("platform", "env", "环境与凭据配置", "/.ssh/id_rsa", re.compile(r"BEGIN (OPENSSH|RSA|EC) PRIVATE KEY")),
+    ("platform", "env", "环境与凭据配置", "/.aws/credentials", re.compile(r"\[default\]|aws_access_key_id", re.I)),
+    ("platform", "k8s", "容器与编排凭据", "/.kube/config", re.compile(r"\b(apiVersion|clusters|kubeconfig|contexts)\b", re.I)),
+    ("platform", "container", "容器与编排凭据", "/.docker/config.json", re.compile(r'"auths"\s*:', re.I)),
+    ("platform", "k8s", "Kubernetes / 指标暴露", "/metrics", re.compile(r"^#\s*(?:HELP|TYPE)\s+[a-zA-Z0-9_:]+", re.M)),
+    ("platform", "k8s", "Kubernetes API / 版本信息", "/version", re.compile(r'"gitVersion"\s*:|"goVersion"\s*:', re.I)),
+    ("platform", "container", "容器编排定义泄露", "/docker-compose.yml", re.compile(r"^\s*services\s*:", re.M)),
+    ("platform", "container", "容器构建脚本泄露", "/Dockerfile", re.compile(r"^\s*FROM\s+[^\s]+", re.M)),
+    # L6 中间件与服务器层
+    ("runtime", "nginx", "Web 服务器配置", "/nginx.conf", re.compile(r"\b(http|server|location)\s*\{")),
+    ("runtime", "java", "Java / Spring 端点", "/actuator", re.compile(r'"_links"|"status"\s*:', re.I)),
+    ("runtime", "java", "Java / Spring 端点", "/actuator/env", re.compile(r'"activeProfiles"|"propertySources"', re.I)),
+    ("runtime", "java", "Java / Spring 端点", "/druid/index.html", re.compile(r"Druid Stat|druid", re.I)),
+    ("runtime", "java", "Java / Spring 端点", "/jolokia", re.compile(r'"request"|"value"', re.I)),
+    ("runtime", "java", "Java / Spring 配置", "/WEB-INF/web.xml", re.compile(r"<web-app\b", re.I)),
+    ("runtime", "java", "Java / Spring 配置", "/META-INF/MANIFEST.MF", re.compile(r"Manifest-Version:", re.I)),
+    ("runtime", "java", "Java / Spring 配置", "/application.yml", re.compile(r"^\s*(spring|server|datasource)\s*:", re.M)),
+    ("runtime", "java", "Java / Spring 配置", "/bootstrap.yml", re.compile(r"^\s*(spring|server|cloud)\s*:", re.M)),
+    ("runtime", "plugin", "API 文档与组件", "/swagger-ui.html", re.compile(r"swagger-ui|SwaggerUIBundle", re.I)),
+    ("runtime", "plugin", "API 文档与组件", "/v3/api-docs", re.compile(r'"openapi"\s*:|"paths"\s*:', re.I)),
+    ("runtime", "plugin", "API 文档与组件", "/doc.html", re.compile(r"knife4j|swagger", re.I)),
+    ("runtime", "frontend", "前端依赖 / 构建暴露", "/package.json", re.compile(r'"(name|dependencies|devDependencies|scripts)"\s*:', re.I)),
+    ("runtime", "frontend", "Vite 开发服务暴露", "/@vite/client", re.compile(r"(createHotContext|@vite/env|vite)", re.I)),
+    ("runtime", "php", "调试组件泄露", "/phpinfo.php", re.compile(r"PHP Version|phpinfo\(\)", re.I)),
+    ("runtime", "php", "PHP 依赖与框架配置", "/composer.json", re.compile(r'"(require|require-dev|autoload|laravel|topthink)"\s*:', re.I)),
+    ("runtime", "php", "PHP 已装组件清单", "/vendor/composer/installed.json", re.compile(r'"(packages|name|version)"\s*:', re.I)),
+    ("runtime", "php", "Laravel Ignition 调试接口", "/_ignition/health-check", re.compile(r'"can_execute_commands"\s*:', re.I)),
+    ("runtime", "python", "Python 依赖清单", "/requirements.txt", re.compile(r"^[a-zA-Z0-9_.-]+(\[[a-zA-Z0-9_,]+\])?\s*(==|>=|<=|~=)\s*[0-9]", re.M)),
+    ("runtime", "python", "OpenAPI / FastAPI 接口清单", "/openapi.json", re.compile(r'"openapi"\s*:\s*"[0-9.]+"', re.I)),
+    ("runtime", "python", "Werkzeug / Flask 调试台", "/console", re.compile(r"Werkzeug.*Console|EVALEX", re.I | re.S)),
+    # L7 Web 应用与注入防护层
+    ("web", "download", "非法下载 / 版本库", "/.git/HEAD", re.compile(r"^(ref:\s*refs/|[0-9a-f]{40}\b)", re.M)),
+    ("web", "download", "非法下载 / 版本库", "/.svn/entries", re.compile(r"^(\d+|dir)\s*$", re.M)),
+    ("web", "download", "非法下载 / 备份泄露", "/backup.sql", re.compile(r"(CREATE TABLE|INSERT INTO|MySQL dump|PostgreSQL database)", re.I)),
+    ("web", "download", "非法下载 / 备份泄露", "/db.sql", re.compile(r"(CREATE TABLE|INSERT INTO|MySQL dump|PostgreSQL database)", re.I)),
+    ("web", "download", "非法下载 / 备份泄露", "/.DS_Store", re.compile(r"^\x00\x00\x00\x01Bud1")),
+]
+
+
+def _resolve_public(hostname: str, port: int):
+    addresses = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not addresses or not all(
+        public_ip(ipaddress.ip_address(addr[4][0])) for addr in addresses
+    ):
+        raise ValueError("地址不在公网授权范围")
+    return addresses[0]
+
+
+class Reply(tuple):
+    """(status, headers, body, tls) plus the sanitized exchange it came from."""
+
+    exchange = None
+
+
+def _single_request(addr_info, hostname: str, netloc: str, scheme: str, port: int, method: str, path: str):
+    trace = Trace(method, path, scheme, netloc)
+    try:
+        reply = Reply(_send(trace, addr_info, hostname, netloc, scheme, port, method, path))
+    except Exception as exc:
+        trace.fail(exc)
+        exc.exchange = trace.finish()
+        raise
+    reply.exchange = trace.finish()
+    return reply
+
+
+def _send(trace, addr_info, hostname, netloc, scheme, port, method, path):
+    family, typ, proto, _, addr = addr_info
+    with socket.socket(family, typ, proto) as sock:
+        sock.settimeout(TIMEOUT)
+        sock.connect(addr)
+        trace.connected(sock)
+        conn = http.client.HTTPConnection(hostname, port, timeout=TIMEOUT)
+        tls_ver = ""
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            conn.sock = ctx.wrap_socket(sock, server_hostname=hostname)
+            tls_ver = conn.sock.version() or ""
+            trace.secured(conn.sock)
+        else:
+            conn.sock = sock
+        try:
+            headers = {"Host": netloc, "Connection": "close", "User-Agent": "AtlasSecOps-Baseline/1.0"}
+            conn.request(method, path, headers=headers)
+            trace.request(headers)
+            with conn.getresponse() as resp:
+                trace.response(resp)
+                raw = resp.read(MAX_BODY)
+                trace.body(len(raw), MAX_BODY)
+                body = raw.decode("utf-8", errors="replace")
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                return resp.status, hdrs, body, tls_ver
+        finally:
+            conn.close()
+
+
+class ScanStopped(Exception):
+    """The operator stopped the scan, or its record is gone."""
+
+
+class Observer:
+    """Tracks stages and requests of one probe. The base class keeps them in memory."""
+
+    def __init__(self):
+        self.seq = 0
+        self.pending = []
+        self.current = None
+        self.findings = []
+        self.progress = {"total": 0, "done": 0, "errors": 0, "stages": []}
+
+    def plan(self, stages):
+        self.progress["stages"] = [
+            {"key": key, "label": label, "total": total, "done": 0} for key, label, total in stages
+        ]
+        self._totals()
+
+    def _stage(self, key):
+        return next(s for s in self.progress["stages"] if s["key"] == key)
+
+    def _totals(self):
+        for field in ("total", "done"):
+            self.progress[field] = sum(s[field] for s in self.progress["stages"])
+
+    def skip(self, key):
+        """A planned stage turned out to have nothing to request."""
+        stage = self._stage(key)
+        stage["total"] = stage["done"]
+        self._totals()
+
+    def before(self, stage, method, path, note):
+        self.seq += 1
+        self.current = {
+            "seq": self.seq, "ts": now(), "stage": stage, "method": method, "path": path, "note": note,
+        }
+        self.progress.update(stage=stage, step=f"{method} {path}", note=note)
+        self.save()
+
+    def after(self, exchange=None, status=None, error=""):
+        stage = self._stage(self.current["stage"])
+        stage["done"] += 1
+        self.progress["errors"] += bool(error)
+        self._totals()
+        self.current.update(exchange=exchange, status=status, error=error)
+        self.pending.append(self.current)
+
+    def found(self, finding):
+        """Link a verdict to the request that produced it."""
+        self.findings.append(finding)
+        request = self.current
+        if not request:
+            return
+        finding["seq"] = request["seq"]
+        if SEVERITY[finding["level"]] > SEVERITY[request.get("level", "")]:
+            request["level"] = finding["level"]
+            request["verdict"] = f"{finding['item']}：{finding['actual']}"[:200]
+
+    def save(self):
+        self.pending.clear()
+
+
+class ScanObserver(Observer):
+    """Persists progress after every request and honours a stop from the console."""
+
+    def __init__(self, scan):
+        super().__init__()
+        self.scan = scan
+        self.progress.update(queued=scan.get("ts", 0), started=now())
+
+    def save(self, closing=False):
+        count = {level: sum(f["level"] == level for f in self.findings) for level in ("pass", "warn", "fail")}
+        try:
+            with database(True) as db:
+                row = db.execute(
+                    "SELECT state FROM baseline_scans WHERE id=?", (self.scan["id"],)
+                ).fetchone()
+                if not row:
+                    raise ScanStopped()
+                for item in self.pending:
+                    scan_log.add(db, "baseline", self.scan, item)
+                db.execute(
+                    "UPDATE baseline_scans SET progress=?,passed=?,warn=?,fail=?,findings=? WHERE id=?",
+                    (
+                        dump({**self.progress, "updated": now()}),
+                        count["pass"],
+                        count["warn"],
+                        count["fail"],
+                        dump(self.findings),
+                        self.scan["id"],
+                    ),
+                )
+        except sqlite3.OperationalError:
+            return  # Storage is busy: keep the records and retry with the next request.
+        self.pending.clear()
+        if row["state"] != "running" and not closing:
+            raise ScanStopped()
+
+
+def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[str]):
+    items = []
+    if "network" in wanted or "cdn" in wanted:
+        if scheme != "https":
+            items.append(("network", "tls", "协议与传输", "HTTPS 加密", "fail", scheme.upper(), "未启用 HTTPS，明文传输存在窃听与篡改风险"))
+        elif tls_ver in ("TLSv1", "TLSv1.1", "SSLv3"):
+            items.append(("network", "tls", "协议与传输", "TLS 协议版本", "fail", tls_ver, "使用了已淘汰的弱 TLS 版本，建议仅开启 TLSv1.2 / TLSv1.3"))
+        else:
+            items.append(("network", "tls", "协议与传输", "TLS 协议版本", "pass", tls_ver or "HTTPS", "传输协议安全"))
+
+        detected = [label for hdr, label in CDN_SIGNAL_HEADERS if hdr in hdrs]
+        via = hdrs.get("via", "")
+        xcache = hdrs.get("x-cache", "")
+        edge_detail = "、".join(detected) if detected else (f"Via/Cache ({(via or xcache)[:60]})" if (via or xcache) else "未识别公开 CDN 头")
+        items.append((
+            "network",
+            "cdn",
+            "CDN 与边缘边界",
+            "CDN 边缘响应识别",
+            "pass" if (detected or via or xcache) else "warn",
+            edge_detail,
+            "已识别前置 CDN/缓存层，需同步在 Nginx 配置 set_real_ip_from 信任代理网段" if (detected or via or xcache) else "未检测到常见 CDN 边缘响应头，若站点直连源站请确认防绕过与回源白名单",
+        ))
+
+    server_hdr = hdrs.get("server", "")
+    powered = hdrs.get("x-powered-by", "")
+    if "platform" in wanted or "runtime" in wanted or "cdn" in wanted:
+        leaks = []
+        if server_hdr and re.search(r"/\d+\.\d+", server_hdr):
+            leaks.append(f"Server: {server_hdr}")
+        if powered:
+            leaks.append(f"X-Powered-By: {powered}")
+        items.append((
+            "runtime" if "runtime" in wanted else ("network" if "cdn" in wanted else "platform"),
+            "info_leak",
+            "信息泄露",
+            "服务端版本号隐藏",
+            "warn" if leaks else "pass",
+            "; ".join(leaks) if leaks else (server_hdr or "已隐藏"),
+            "建议关闭 server_tokens 并移除 X-Powered-By" if leaks else "未暴露精确版本",
+        ))
+
+    if "web" in wanted or "cdn" in wanted:
+        acao = hdrs.get("access-control-allow-origin", "").strip()
+        acac = hdrs.get("access-control-allow-credentials", "").strip().lower()
+        if acao == "*" and acac == "true":
+            items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO / ACAC)", "fail", f"{acao} + credentials=true", "存在高危通配符跨域且允许携带凭据，请收敛可信 Origin 白名单"))
+        elif acao == "*":
+            items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO)", "warn", acao, "CORS 允许任意来源访问，如非纯公开静态资源建议收敛白名单"))
+
+        set_cookie = hdrs.get("set-cookie", "")
+        if set_cookie:
+            sc_low = set_cookie.lower()
+            missing_flags = [
+                flag
+                for flag, pat in (("HttpOnly", "httponly"), ("Secure", "secure"))
+                if pat not in sc_low and (flag != "Secure" or scheme == "https")
+            ]
+            if missing_flags:
+                items.append(("web", "access", "会话安全基线", "Set-Cookie 安全属性", "warn", "缺少 " + "/".join(missing_flags), "建议为敏感会话 Cookie 配置 HttpOnly 与 Secure（HTTPS）"))
+
+    if "web" in wanted:
+        hsts = hdrs.get("strict-transport-security", "")
+        if scheme == "https":
+            items.append((
+                "web",
+                "http_proto",
+                "安全响应头",
+                "Strict-Transport-Security",
+                "pass" if hsts else "warn",
+                hsts[:80] if hsts else "缺失",
+                "已配置 HSTS" if hsts else "建议配置 HSTS 防止协议降级",
+            ))
+
+        csp = hdrs.get("content-security-policy", "")
+        csp_lower = csp.lower()
+        csp_unsafe = bool(csp and ("'unsafe-eval'" in csp_lower or "'unsafe-inline'" in csp_lower))
+        items.append((
+            "web",
+            "xss",
+            "安全响应头",
+            "Content-Security-Policy (XSS 缓解)",
+            "pass" if (csp and not csp_unsafe) else "warn",
+            "含 unsafe-eval/inline" if csp_unsafe else ("已设置" if csp else "缺失"),
+            (
+                "CSP 包含 'unsafe-eval' 或 'unsafe-inline'，会削弱对 Vue/React 模板执行与 XSS 的防护"
+                if csp_unsafe
+                else ("已配置 CSP 缓解 XSS 风险" if csp else "建议配置 CSP 限制脚本与帧加载来源")
+            ),
+        ))
+
+        xcto = hdrs.get("x-content-type-options", "")
+        items.append((
+            "web",
+            "info_leak",
+            "安全响应头",
+            "X-Content-Type-Options",
+            "pass" if xcto.lower() == "nosniff" else "warn",
+            xcto or "缺失",
+            "已开启 nosniff" if xcto.lower() == "nosniff" else "建议设置 nosniff 防止 MIME 类型嗅探",
+        ))
+
+        xfo = hdrs.get("x-frame-options", "")
+        has_frame_ancestors = "frame-ancestors" in csp.lower()
+        items.append((
+            "web",
+            "access",
+            "安全响应头",
+            "防点击劫持 (XFO / frame-ancestors)",
+            "pass" if (xfo or has_frame_ancestors) else "warn",
+            xfo or ("CSP frame-ancestors" if has_frame_ancestors else "缺失"),
+            "已限制页面嵌套" if (xfo or has_frame_ancestors) else "建议设置 X-Frame-Options 或 CSP frame-ancestors",
+        ))
+    return items
+
+
+DEBUG_SIGNATURES = [
+    ("runtime", "python", "框架调试模式", "Django Debug 页面", re.compile(r"You're seeing this error because you have\s+<code>DEBUG\s*=\s*True</code>|Django Version:", re.I)),
+    ("runtime", "python", "框架调试模式", "Flask / Werkzeug 堆栈", re.compile(r"Werkzeug Powered Traceback|Traceback \(most recent call last\):", re.I)),
+    ("runtime", "php", "框架调试模式", "PHP / Laravel / ThinkPHP 调试堆栈", re.compile(r"Whoops, looks like something went wrong|ThinkPHP[^\n<]{0,40}Exception|Fatal error:[^\n<]{0,120}on line \d+", re.I)),
+    ("runtime", "nodejs", "框架调试模式", "Node.js / Express / SSR 堆栈", re.compile(r"at (?:Object|Module|Function)\.<anonymous>.*node_modules/", re.I | re.S)),
+    ("runtime", "java", "框架调试模式", "Java / Spring / Tomcat 报错页", re.compile(r"Whitelabel Error Page|Apache Tomcat/[0-9.]+ - Error report", re.I)),
+]
+
+
+def _extract_local_js(body: str) -> str:
+    for m in re.finditer(r'<script[^>]+src=["\']([^"\']+\.js)(?:\?[^"\']*)?["\']', body or "", re.I):
+        src = m.group(1).strip()
+        if not src or src.startswith(("http://", "https://", "//")):
+            continue
+        return src if src.startswith("/") else "/" + src
+    return ""
+
+
+def _inspect_home_html(body: str, wanted: set[str]):
+    items = []
+    if not body:
+        return items
+    if "runtime" in wanted:
+        if re.search(r'/@vite/client\b|/__webpack_hmr\b', body, re.I):
+            items.append(("runtime", "frontend", "前端构建基线", "开发热更新脚本引用", "fail", "命中 HMR/@vite/client", "首页引用 Vite/Webpack 开发热更新脚本，生产环境应关闭 dev-server 并构建静态产物"))
+        if re.search(r'vue(?:\.runtime)?\.global\.js|__VUE_PROD_DEVTOOLS__\s*[:=]\s*true', body, re.I):
+            items.append(("runtime", "frontend", "前端框架基线", "Vue 开发构建 / DevTools", "warn", "非 prod 构建或开启 DevTools", "检测到未压缩 Vue 构建或 DevTools 开启迹象，建议发布 .prod.js 并关闭生产 DevTools"))
+        if re.search(r'sourceMappingURL\s*=\s*[^\s<"\']+\.map', body, re.I):
+            items.append(("runtime", "frontend", "前端源码暴露", "HTML 内联 sourceMappingURL", "warn", "存在 .map 引用", "检测到源码映射引用，请确认网关已拦截 *.map 并移除构建产物中的 sourceMap"))
+        m_ssr = re.search(r'(?:__NEXT_DATA__|__NUXT__)[^{<\n]{0,30}\{.{1,2000}', body, re.I | re.S)
+        if m_ssr and re.search(r'"(?:api_?key|secret|private_?key|access_?token|password)"\s*:', m_ssr.group(0), re.I):
+            items.append(("runtime", "frontend", "SSR 状态暴露", "Nuxt / Next 初始状态敏感键", "warn", "包含敏感字段名", "检测到 __NUXT__/__NEXT_DATA__ 序列化敏感键名，请核查服务端状态脱敏与最小化输出"))
+    if "web" in wanted:
+        ext_no_sri = [
+            m.group(0)
+            for m in re.finditer(r'<script\b[^>]+src=["\']https?://[^"\']+["\'][^>]*>', body, re.I)
+            if not re.search(r'\bintegrity\s*=', m.group(0), re.I)
+        ]
+        if ext_no_sri:
+            items.append(("web", "xss", "前端安全基线", "第三方脚本 SRI 校验", "warn", f"{len(ext_no_sri)} 个外链缺少 integrity", "存在未配置 Subresource Integrity(integrity) 的外链脚本，建议补充哈希防 CDN 篡改"))
+    return items
+
+
+def _inspect_debug_trace(path: str, body: str, wanted: set[str], seen: set[str]):
+    items = []
+    if not body or "runtime" not in wanted:
+        return items
+    for flayer, ftag, cat, label, sig in DEBUG_SIGNATURES:
+        if label in seen:
+            continue
+        if sig.search(body):
+            seen.add(label)
+            items.append({
+                "layer": flayer,
+                "tag": ftag,
+                "category": cat,
+                "item": f"{label} ({path})",
+                "level": "fail",
+                "actual": "响应包含调试堆栈特征",
+                "detail": "命中语言/框架调试报错页面，生产环境必须关闭 DEBUG 模式并统一返回脱敏错误页",
+            })
+    return items
+
+
+def _targets(layer: str, wanted: set[str]):
+    if layer == "k8s":
+        return [p for p in SENSITIVE_PATHS if p[1] in ("k8s", "container")]
+    if layer == "cdn":
+        return []
+    return [p for p in SENSITIVE_PATHS if p[0] in wanted]
+
+
+def _stages(layer: str, wanted: set[str], paths) -> list:
+    stages = [("home", "首页与响应头", 1)]
+    if "runtime" in wanted:
+        stages.append(("sourcemap", "前端源码映射", 1))
+    if "web" in wanted:
+        stages.append(("methods", "危险 HTTP 方法", 2))
+    if paths:
+        stages.append(("fallback", "不存在路径对照", 1))
+        for key in dict.fromkeys(p[0] for p in paths):
+            label = LAYER_LABELS["k8s" if layer == "k8s" else key]
+            stages.append((f"paths:{key}", f"{label}路径", sum(p[0] == key for p in paths)))
+    return stages
+
+
+def _totals(findings) -> dict:
+    return {
+        "passed": sum(1 for f in findings if f["level"] == "pass"),
+        "warn": sum(1 for f in findings if f["level"] == "warn"),
+        "fail": sum(1 for f in findings if f["level"] == "fail"),
+        "findings": findings,
+    }
+
+
+def run_probe(target: str, layer: str = "all", observer: Observer | None = None) -> dict:
+    observer = observer or Observer()
+    label = LAYER_LABELS.get(layer, LAYER_LABELS["all"])
+    try:
+        return _run_probe(target, layer, observer)
+    except ScanStopped:
+        done, total = observer.progress["done"], observer.progress["total"]
+        return {
+            "state": "stopped",
+            "summary": f"[{label}] 已手动停止，完成 {done}/{total} 个请求",
+            **_totals(observer.findings),
+        }
+
+
+def _run_probe(target: str, layer: str, observer: Observer) -> dict:
+    if layer not in LAYER_LABELS:
+        layer = "all"
+    if layer == "all":
+        wanted = {"network", "platform", "runtime", "web", "cdn"}
+    elif layer == "k8s":
+        wanted = {"k8s"}
+    else:
+        wanted = {layer}
+    u = urlsplit(target)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    target_paths = _targets(layer, wanted)
+    observer.plan(_stages(layer, wanted, target_paths))
+
+    def fetch(stage, method, path, note):
+        observer.before(stage, method, path, note)
+        try:
+            reply = _single_request(addr_info, u.hostname, u.netloc, u.scheme, port, method, path)
+        except REQUEST_ERRORS as exc:
+            observer.after(getattr(exc, "exchange", None), error=describe(exc))
+            raise
+        observer.after(getattr(reply, "exchange", None), status=reply[0])
+        return reply
+
+    started = time.monotonic()
+    try:
+        addr_info = _resolve_public(u.hostname, port)
+        resolved = round((time.monotonic() - started) * 1000, 1)
+        home = fetch("home", "GET", "/", "首页、TLS 与安全响应头")
+        status, hdrs, home_body, tls_ver = home
+        if getattr(home, "exchange", None):
+            home.exchange["timing"]["dns"] = resolved
+    except (*REQUEST_ERRORS, ValueError) as exc:
+        return {
+            "state": "error",
+            "summary": f"[{LAYER_LABELS[layer]}] 连接失败：{describe(exc)}",
+            "passed": 0,
+            "warn": 0,
+            "fail": 0,
+            "findings": [],
+        }
+
+    class Findings(list):
+        def append(self, finding):
+            super().append(finding)
+            observer.found(finding)
+
+        def extend(self, items):
+            for finding in items:
+                self.append(finding)
+
+    findings = Findings()
+    seen_traces = set()
+    if "network" in wanted:
+        findings.append({
+            "layer": "network",
+            "tag": "port",
+            "category": "网络与端口",
+            "item": f"公网解析与端口 {port}",
+            "level": "pass",
+            "actual": addr_info[4][0],
+            "detail": "DNS 指向合法公网地址且标准端口连通",
+        })
+
+    for flayer, ftag, cat, item, level, actual, detail in _check_headers(u.scheme, tls_ver, hdrs, wanted):
+        findings.append(
+            {"layer": flayer, "tag": ftag, "category": cat, "item": item, "level": level, "actual": actual, "detail": detail}
+        )
+    for flayer, ftag, cat, item, level, actual, detail in _inspect_home_html(home_body, wanted):
+        findings.append(
+            {"layer": flayer, "tag": ftag, "category": cat, "item": item, "level": level, "actual": actual, "detail": detail}
+        )
+    findings.extend(_inspect_debug_trace("/", home_body, wanted, seen_traces))
+
+    local_js = _extract_local_js(home_body) if "runtime" in wanted else ""
+    if local_js:
+        map_path = local_js + ".map"
+        try:
+            m_status, m_hdrs, m_body, _ = fetch("sourcemap", "GET", map_path, "首屏 JS 源码映射是否可下载")
+            if m_status == 200 and re.search(r'"version"\s*:\s*3\b', m_body) and '"sources"' in m_body and '"mappings"' in m_body:
+                findings.append({
+                    "layer": "runtime",
+                    "tag": "frontend",
+                    "category": "前端源码暴露",
+                    "item": map_path,
+                    "level": "fail",
+                    "actual": f"HTTP {m_status} (SourceMap v3)",
+                    "detail": "前端 .js.map 源码映射可公开下载，可在构建中禁用 sourceMap 或在网关拦截 *.map",
+                })
+            elif m_status >= 400:
+                findings.append({
+                    "layer": "runtime",
+                    "tag": "frontend",
+                    "category": "前端源码暴露",
+                    "item": map_path,
+                    "level": "pass",
+                    "actual": f"HTTP {m_status}",
+                    "detail": "首屏 JS 源码映射未暴露",
+                })
+        except REQUEST_ERRORS:
+            pass
+    elif "runtime" in wanted:
+        observer.skip("sourcemap")
+
+    # Dangerous HTTP methods (L7 web layer)
+    if "web" in wanted:
+        try:
+            tr_status, _, _, _ = fetch("methods", "TRACE", "/", "TRACE 方法是否被拒绝")
+            if tr_status == 200:
+                findings.append({
+                    "layer": "web",
+                    "tag": "http_proto",
+                    "category": "HTTP 协议违背 / 危险方法",
+                    "item": "TRACE /",
+                    "level": "fail",
+                    "actual": f"HTTP {tr_status}",
+                    "detail": "启用了 TRACE 方法，建议在网关返回 403/405 禁用 TRACE/TRACK/CONNECT",
+                })
+            else:
+                findings.append({
+                    "layer": "web",
+                    "tag": "http_proto",
+                    "category": "HTTP 协议违背 / 危险方法",
+                    "item": "TRACE /",
+                    "level": "pass",
+                    "actual": f"HTTP {tr_status}",
+                    "detail": "TRACE 方法已被拒绝",
+                })
+        except REQUEST_ERRORS:
+            findings.append({
+                "layer": "web",
+                "tag": "http_proto",
+                "category": "HTTP 协议违背 / 危险方法",
+                "item": "TRACE /",
+                "level": "pass",
+                "actual": "连接关闭",
+                "detail": "未响应 TRACE 请求",
+            })
+
+        try:
+            opt_status, opt_hdrs, _, _ = fetch("methods", "OPTIONS", "/", "Allow 头是否暴露高危方法")
+            allow = opt_hdrs.get("allow", "")
+            risky_methods = [m for m in ("TRACE", "TRACK", "CONNECT", "PUT", "DELETE") if re.search(rf"\b{m}\b", allow, re.I)]
+            findings.append({
+                "layer": "web",
+                "tag": "http_proto",
+                "category": "HTTP 协议违背 / 危险方法",
+                "item": "OPTIONS Allow",
+                "level": "warn" if risky_methods else "pass",
+                "actual": f"HTTP {opt_status}" + (f" ({allow[:60]})" if allow else ""),
+                "detail": f"Allow 暴露 {', '.join(risky_methods)}，请核实是否必要" if risky_methods else "未在 Allow 头暴露高危方法",
+            })
+        except REQUEST_ERRORS:
+            pass
+
+    # Sensitive path exposure checks for selected layers
+    if target_paths:
+        spa_fallback = False
+        spa_sample = ""
+        try:
+            fb_status, fb_hdrs, fb_body, _ = fetch(
+                "fallback", "GET", NONEXISTENT_PATH, "对照：识别 SPA 统一回退"
+            )
+            if fb_status == 200 and "html" in fb_hdrs.get("content-type", "").lower():
+                spa_fallback = True
+                spa_sample = fb_body[:256]
+            findings.extend(_inspect_debug_trace(NONEXISTENT_PATH, fb_body, wanted, seen_traces))
+        except REQUEST_ERRORS:
+            pass
+
+        for flayer, ftag, cat, path, signature in target_paths:
+            try:
+                p_status, p_hdrs, p_body, _ = fetch(f"paths:{flayer}", "GET", path, cat)
+            except REQUEST_ERRORS as exc:
+                findings.append({
+                    "layer": flayer,
+                    "tag": ftag,
+                    "category": cat,
+                    "item": path,
+                    "level": "warn",
+                    "actual": "连接异常",
+                    "detail": f"探测中断：{describe(exc)}",
+                })
+                continue
+
+            ctype = p_hdrs.get("content-type", "").split(";")[0].lower()
+            if p_status == 200:
+                is_html = "html" in ctype or p_body.lstrip().lower().startswith(("<!doctype", "<html"))
+                matched_sig = bool(signature.search(p_body))
+                if matched_sig and (not is_html or path.endswith((".html", "/druid/index.html")) or path == "/console"):
+                    findings.append({
+                        "layer": flayer,
+                        "tag": ftag,
+                        "category": cat,
+                        "item": path,
+                        "level": "fail",
+                        "actual": f"HTTP 200 ({ctype or 'unknown'})",
+                        "detail": "命中敏感文件或管理接口特征，请立即在 Nginx/网关层配置 return 403 拦截",
+                    })
+                elif spa_fallback and is_html and p_body[:256] == spa_sample:
+                    findings.append({
+                        "layer": flayer,
+                        "tag": ftag,
+                        "category": cat,
+                        "item": path,
+                        "level": "warn",
+                        "actual": "HTTP 200 (SPA 回退)",
+                        "detail": "站点对不存在路径统一回退 HTML 200，建议在 Nginx 显式拦截该路径返回 403",
+                    })
+                elif not is_html and len(p_body.strip()) > 0:
+                    findings.append({
+                        "layer": flayer,
+                        "tag": ftag,
+                        "category": cat,
+                        "item": path,
+                        "level": "fail",
+                        "actual": f"HTTP 200 ({ctype or 'raw'})",
+                        "detail": "敏感路径返回非空 200 响应，存在信息泄露风险",
+                    })
+                else:
+                    findings.append({
+                        "layer": flayer,
+                        "tag": ftag,
+                        "category": cat,
+                        "item": path,
+                        "level": "warn",
+                        "actual": f"HTTP 200 ({ctype or 'html'})",
+                        "detail": "返回 HTTP 200 但未命中典型敏感正文，建议核实并显式返回 403/404",
+                    })
+            else:
+                findings.append({
+                    "layer": flayer,
+                    "tag": ftag,
+                    "category": cat,
+                    "item": path,
+                    "level": "pass",
+                    "actual": f"HTTP {p_status}",
+                    "detail": "已拦截或未开放",
+                })
+
+    totals = _totals(list(findings))
+    return {
+        "state": "done",
+        "summary": f"[{LAYER_LABELS[layer]}] 首页 HTTP {status} · 通过 {totals['passed']} / 警告 {totals['warn']} / 风险 {totals['fail']}",
+        **totals,
+    }
+
+
+def execute(scan: dict) -> dict:
+    """Worker entry point: probe with live progress, then flush the last request."""
+    observer = ScanObserver(scan)
+    try:
+        return run_probe(scan["target"], scan.get("layer", "all"), observer)
+    finally:
+        observer.progress.update(step="", note="正在汇总结果")
+        try:
+            observer.save(closing=True)
+        except (ScanStopped, sqlite3.Error):
+            pass
+
+
+def enqueue_scan(db, actor: str, asset_id: str, layer: str = "all") -> dict:
+    if layer not in LAYER_LABELS:
+        raise InputError("请选择有效的安全层级")
+    _, assets = config(db)
+    a = assets.get(asset_id)
+    if not a or not a.get("managed") or not a.get("enabled"):
+        raise InputError("请选择已启用的项目域名")
+    if not projects.allowed(db, asset_id, a):
+        raise InputError("该域名尚未获管理员授权，请先在「项目与域名」中勾选授权")
+    if not projects.web_enabled():
+        raise InputError("当前部署未开启站点检查（ATLAS_SITE_CHECKS=1）")
+    if not sources.site_active(sources.settings(db)):
+        raise InputError("当前数据源模式已暂停本地检查")
+    if db.execute(
+        "SELECT 1 FROM baseline_scans WHERE asset_id=? AND state IN ('queued','running')",
+        (asset_id,),
+    ).fetchone():
+        raise InputError("该域名已有基线核查正在运行")
+    if db.execute(
+        "SELECT 1 FROM baseline_scans WHERE asset_id=? AND ts>?",
+        (asset_id, now() - 5),
+    ).fetchone():
+        raise InputError("操作过于频繁，请 5 秒后再试")
+    sid = db.execute(
+        """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+           VALUES(?,?,?,?,?,?,'queued',?,0,0,0,'[]')""",
+        (now(), asset_id, a["project"], a["target"], actor, layer, f"[{LAYER_LABELS[layer]}] 等待调度执行"),
+    ).lastrowid
+    audit(db, actor, f"提交{LAYER_LABELS[layer]} #{sid} {a['target']}")
+    return {"id": sid, "state": "queued", "layer": layer}
+
+
+def enqueue_many(db, actor: str, ids, layer: str = "all") -> dict:
+    """Queue several domains and report each refusal instead of hiding it."""
+    if (
+        not isinstance(ids, list)
+        or not 1 <= len(ids) <= MAX_BATCH
+        or not all(isinstance(x, str) for x in ids)
+    ):
+        raise InputError(f"请选择 1–{MAX_BATCH} 个项目域名")
+    accepted, rejected = [], []
+    for key in dict.fromkeys(ids):
+        try:
+            accepted.append({"asset_id": key, **enqueue_scan(db, actor, key, layer)})
+        except InputError as exc:
+            rejected.append({"asset_id": key, "error": str(exc)})
+    if not accepted:
+        raise InputError(rejected[0]["error"])
+    return {"accepted": accepted, "rejected": rejected}
+
+
+def cancel(db, actor: str, key: int) -> dict:
+    row = db.execute("SELECT * FROM baseline_scans WHERE id=?", (key,)).fetchone()
+    if not row or row["state"] not in ("queued", "running"):
+        raise InputError("任务已结束")
+    progress = json.loads(row["progress"] or "{}")
+    progress.update(finished=now(), step="", note="")
+    label = LAYER_LABELS.get(row["layer"], "基线核查")
+    done = f"，完成 {progress.get('done', 0)}/{progress.get('total', 0)} 个请求" if row["state"] == "running" else "，未发送请求"
+    db.execute(
+        "UPDATE baseline_scans SET state='stopped',ts=?,summary=?,progress=? WHERE id=?",
+        (now(), f"[{label}] 已手动停止{done}", dump(progress), key),
+    )
+    audit(db, actor, f"停止{label} #{key} {row['target']}")
+    return {"ok": True}
+
+
+def recover(db) -> int:
+    """A scan cannot survive its worker. Close leftovers so the domain is usable again."""
+    stale = db.execute("SELECT id,layer,progress FROM baseline_scans WHERE state='running'").fetchall()
+    for row in stale:
+        progress = json.loads(row["progress"] or "{}")
+        progress.update(finished=now(), step="", note="")
+        label = LAYER_LABELS.get(row["layer"], "基线核查")
+        db.execute(
+            "UPDATE baseline_scans SET state='error',ts=?,summary=?,progress=? WHERE id=?",
+            (now(), f"[{label}] 调度器重启，扫描中断，请重新发起", dump(progress), row["id"]),
+        )
+    return len(stale)
+
+
+def claim(db):
+    row = db.execute(
+        "SELECT * FROM baseline_scans WHERE state='queued' ORDER BY id LIMIT 1"
+    ).fetchone()
+    if not row:
+        return None
+    label = LAYER_LABELS.get(row["layer"], "基线核查")
+    db.execute(
+        "UPDATE baseline_scans SET state='running', summary=?, progress=? WHERE id=?",
+        (
+            f"[{label}] 正在执行核查",
+            dump({"queued": row["ts"], "started": now(), "note": "正在解析域名并建立连接"}),
+            row["id"],
+        ),
+    )
+    return dict(row)
+
+
+def _cdn_ip_audit_findings(db, scan: dict):
+    items = []
+    project = scan.get("project", "")
+    asset_id = scan.get("asset_id", "")
+    _, assets = config(db)
+    env_val = (assets.get(asset_id) or {}).get("env", "")
+    vendor = cdn_pools.asset_vendor(db, asset_id)
+    nets, pmeta = ip_audit.resolve_policy(db, project, env_val, "", asset_id)
+    if nets:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "可信代理策略边界",
+            "level": "pass",
+            "actual": f"{len(nets)} 个网段 ({pmeta.get('scopeLabel', '全局')})",
+            "detail": "已有可信代理/CDN 网段边界，可隔离非可信来源的 XFF/真实 IP 头",
+        })
+    else:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "可信代理策略边界",
+            "level": "warn",
+            "actual": "未配置可信网段",
+            "detail": "未识别到已收录的 CDN，也没有配置可信代理，无法分辨外部伪造的 XFF / Real-IP 头。如经过自建网关或其他代理，请在「接口与防伪造 → 可信代理」填写其网段",
+        })
+
+    if vendor:
+        name = cdn_pools.label(vendor)
+        headers = "、".join(cdn_nodes.PRESETS_BY_VENDOR[vendor]["headers"])
+        actual, detail = name, f"连接地址属于 {name} 官方地址池，网段自动更新；应用应只信任来自该地址池的 {headers}"
+    else:
+        custom = cdn_nodes.active_for_profile(db, project)
+        actual = f"{len(custom)} 个指定节点" if custom else "直连或未收录的 CDN"
+        detail = "连接地址不在已收录的 CDN 官方地址池内。若确实使用了 CDN，请核对是否绕过 CDN 直接解析到源站"
+    items.append({
+        "layer": "network",
+        "tag": "cdn",
+        "category": "CDN 与 IP 伪造边界",
+        "item": "CDN 接入识别",
+        "level": "pass",
+        "actual": actual,
+        "detail": detail,
+    })
+
+    since = now() - 7 * 86400
+    stats = db.execute(
+        """SELECT count(*) total,
+                  sum(outcome='review') flagged,
+                  sum(outcome='review' AND status=200) review200
+           FROM xff_evidence WHERE asset_id=? AND ts>=?""",
+        (asset_id, since),
+    ).fetchone()
+    total = int(stats["total"] or 0)
+    flagged = int(stats["flagged"] or 0)
+    review200 = int(stats["review200"] or 0)
+    if review200 > 0:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造放行日志核验 (7 天)",
+            "level": "fail",
+            "actual": f"异常放行 200 共 {review200} 条 / 共 {total} 条",
+            "detail": "存在携带回环或不可信 XFF 仍返回 HTTP 200 的记录，请立即核查 Nginx ip.map 与 set_real_ip_from 规则",
+        })
+    elif flagged > 0:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造日志核验 (7 天)",
+            "level": "warn",
+            "actual": f"待复核 {flagged} 条 / 共 {total} 条",
+            "detail": "最近 7 天 XFF 日志存在异常链或不一致待复核记录",
+        })
+    elif total > 0:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造日志核验 (7 天)",
+            "level": "pass",
+            "actual": f"{total} 条日志均正常",
+            "detail": "最近 7 天转发日志未检出伪造 IP 放行风险",
+        })
+    else:
+        items.append({
+            "layer": "network",
+            "tag": "cdn",
+            "category": "CDN 与 IP 伪造边界",
+            "item": "IP 伪造日志核验 (7 天)",
+            "level": "warn",
+            "actual": "暂未接入转发日志",
+            "detail": "已完成线上响应与代理策略边界检查；如需验证应用实际 IP 取值是否被跳过，可导入 Nginx/Elastic 日志",
+        })
+    return items
+
+
+def finish(db, scan: dict, result: dict):
+    row = db.execute("SELECT state,progress FROM baseline_scans WHERE id=?", (scan["id"],)).fetchone()
+    if not row:
+        return
+    progress = json.loads(row["progress"] or "{}")
+    progress.update(finished=progress.get("finished") or now(), step="", note="")
+    if row["state"] == "stopped":
+        # The operator's stop wins. Keep what was verified, raise or clear no alert.
+        result = dict(result, state="stopped")
+        if not result["summary"].startswith(f"[{LAYER_LABELS.get(scan.get('layer', 'all'), '')}] 已手动停止"):
+            result["summary"] = f"[{LAYER_LABELS.get(scan.get('layer', 'all'), '基线核查')}] 已手动停止"
+    if result.get("state") == "done" and scan.get("layer") in ("all", "cdn"):
+        extra = _cdn_ip_audit_findings(db, scan)
+        result["findings"] = list(result.get("findings") or []) + extra
+        result["passed"] = sum(1 for f in result["findings"] if f["level"] == "pass")
+        result["warn"] = sum(1 for f in result["findings"] if f["level"] == "warn")
+        result["fail"] = sum(1 for f in result["findings"] if f["level"] == "fail")
+        label = LAYER_LABELS.get(scan.get("layer", "all"), "基线核查")
+        result["summary"] = f"[{label}] 通过 {result['passed']} / 警告 {result['warn']} / 风险 {result['fail']}"
+    db.execute(
+        """UPDATE baseline_scans SET ts=?, state=?, summary=?, passed=?, warn=?, fail=?, findings=?, progress=? WHERE id=?""",
+        (
+            now(),
+            result["state"],
+            result["summary"],
+            result["passed"],
+            result["warn"],
+            result["fail"],
+            dump(result["findings"]),
+            dump(progress),
+            scan["id"],
+        ),
+    )
+    if result["state"] == "stopped":
+        return
+    if result["fail"] > 0:
+        bad_items = [f"{f['item']}({f['actual']})" for f in result["findings"] if f["level"] == "fail"]
+        _, assets = config(db)
+        asset = assets.get(scan["asset_id"], {"project": scan["project"], "target": scan["target"]})
+        ev = event(
+            asset,
+            "暴露面基线",
+            f"基线核查发现 {result['fail']} 项风险：" + "、".join(bad_items[:6]),
+            f"baseline/{scan['asset_id']}",
+            "firing",
+            "baseline",
+        )
+        ev["severity"] = "critical"
+        enqueue(db, [ev])
+    elif result["state"] == "done":
+        _, assets = config(db)
+        asset = assets.get(scan["asset_id"], {"project": scan["project"], "target": scan["target"]})
+        prev = db.execute(
+            "SELECT status FROM events WHERE fingerprint=? ORDER BY id DESC LIMIT 1",
+            (event(asset, "暴露面基线", "", f"baseline/{scan['asset_id']}", "resolved", "baseline")["fingerprint"],),
+        ).fetchone()
+        if prev and prev["status"] == "firing":
+            enqueue(
+                db,
+                [
+                    event(
+                        asset,
+                        "暴露面基线",
+                        "敏感路径与危险方法基线核查已恢复正常",
+                        f"baseline/{scan['asset_id']}",
+                        "resolved",
+                        "baseline",
+                    )
+                ],
+            )
+
+
+def history(db, project: str = "", asset_id: str = "", limit: int = 20):
+    where = "WHERE 1"
+    args = []
+    if project:
+        where += " AND project=?"
+        args.append(project)
+    if asset_id:
+        where += " AND asset_id=?"
+        args.append(asset_id)
+    data = rows(
+        db,
+        f"""SELECT b.*,(SELECT count(*) FROM scan_requests r WHERE r.kind='baseline' AND r.scan_id=b.id) requests
+        FROM baseline_scans b {where} ORDER BY id DESC LIMIT ?""",
+        [*args, limit],
+    )
+    for item in data:
+        item["findings"] = json.loads(item["findings"] or "[]")
+        item["progress"] = json.loads(item["progress"] or "{}")
+        item["layerLabel"] = LAYER_LABELS.get(item.get("layer", "all"), "全四层基线核查")
+    return data

@@ -1,0 +1,13 @@
+id: cve-2023-0001
+title: 示例 SQL注入 + IP伪造组合链
+steps:
+  - ref: sqli_base
+    title: 基础SQL注入测试
+  - ref: xff_probe
+    title: XFF头探测
+evaluation:
+  mode: assessment
+  required_states:
+    sqli_base: "risk"
+    xff_probe: "risk"
+description: "SQL注入与IP伪造的组合检测"

@@ -1,0 +1,302 @@
+# AtlasSecOps 工具注册表（v3 · P5 基线）
+#
+# 约束（见架构 §4.2 / A1 / A11）：
+# - 不虚构“最新版”；version_pin / source_digest 必须由季度复核流程核验后回填。
+# - 未核验的占位符（"<registry-verified>" / "sha256:<digest>"）会被 registry.py
+#   自动降级为 report_import 或 disabled（fail-closed），不会静默启用主动扫描。
+# - 商业工具凭据仅服务端加密保存，禁止进入前端、日志、导出和仓库。
+meta:
+  schema: 1
+  reviewed_at: "2026-12-16"
+  review_cycle: quarterly
+  verification_status: "pending-release-pin"
+  notes: "能力矩阵按能力而非品牌调度；真实接入前由运维回填版本锁与制品摘要。"
+
+tools:
+  - id: zap
+    name: OWASP ZAP
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active, report_import]
+    capabilities: [crawl, passive, active_safe, openapi]
+    allowed_profiles: [baseline, api_import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "Apache-2.0"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: nuclei
+    name: Nuclei
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active, report_import]
+    capabilities: [templates, fingerprint, cve_candidates]
+    allowed_profiles: [baseline, cve-detect]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "MIT"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: wapiti
+    name: Wapiti
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active, report_import]
+    capabilities: [active_safe, web_scan]
+    allowed_profiles: [baseline]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: nikto
+    name: Nikto
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active, report_import]
+    capabilities: [server_config, sensitive_files, methods]
+    allowed_profiles: [baseline]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: ffuf
+    name: ffuf
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active]
+    capabilities: [content_discovery, subdomain_fuzz]
+    allowed_profiles: [catalog]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "MIT"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: wfuzz
+    name: Wfuzz
+    status: available
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active]
+    capabilities: [content_discovery, header_enum]
+    allowed_profiles: [catalog]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: sqlmap
+    name: SQLmap
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active, report_import]
+    capabilities: [sqli]
+    allowed_profiles: [readonly-check]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L2
+    read_only: true
+  - id: nessus
+    name: Nessus
+    status: active
+    execution_mode: api_import
+    modes: [api_import, report_import]
+    capabilities: [host_scan, network_scan, compliance]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "commercial"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: openvas
+    name: OpenVAS / Greenbone
+    status: active
+    execution_mode: sandboxed_active
+    modes: [sandboxed_active, report_import]
+    capabilities: [network_scan, service_vuln]
+    allowed_profiles: [baseline, import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: burp
+    name: Burp Suite Pro / Enterprise
+    status: active
+    execution_mode: api_import
+    modes: [api_import, report_import]
+    capabilities: [dast, api_scan]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "commercial"
+    last_verified: "2026-12-16"
+    gate: L2
+  - id: metasploit
+    name: Metasploit
+    status: active
+    execution_mode: lab_only
+    modes: [lab_only, metadata_import]
+    capabilities: [auxiliary_scan, lab_poc]
+    allowed_profiles: [lab-poc]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "BSD-3-Clause"
+    last_verified: "2026-12-16"
+    gate: L3
+  - id: beef
+    name: BeEF
+    status: active
+    execution_mode: lab_only
+    modes: [lab_only]
+    capabilities: [lab_browser_xss]
+    allowed_profiles: [lab-poc]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L3
+  - id: arachni
+    name: Arachni
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "Apache-2.0"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: w3af
+    name: w3af
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: vega
+    name: Vega
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "MPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: grabber
+    name: Grabber
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: golismero
+    name: Golismero
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-2.0"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: xsspy
+    name: XssPy
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "MIT"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: xenotix
+    name: Xenotix XSS Exploit Framework
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "GPL-3.0"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: jsky
+    name: JSky
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "commercial"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: safe3wvs
+    name: Safe3 WVS
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "commercial"
+    last_verified: "2026-12-16"
+    gate: L1
+  - id: acunetix
+    name: Acunetix WVS
+    status: legacy
+    execution_mode: report_import
+    modes: [report_import]
+    capabilities: [legacy_import]
+    allowed_profiles: [import]
+    version_pin: "<registry-verified>"
+    source_digest: "sha256:<digest>"
+    license_review: approved
+    license: "commercial"
+    last_verified: "2026-12-16"
+    gate: L1

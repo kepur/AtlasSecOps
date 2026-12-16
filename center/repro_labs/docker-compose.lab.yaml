@@ -1,0 +1,23 @@
+# 隔离规则回归靶场（v3 §3 / P3）
+# 独立 bridge 内网，internal: true 禁映射公网出口，不发布任何宿主端口。
+# 仅用于 CRS 3.3 / 4.22 与 Nginx/ip.map 规则回归；不连接线上 Cloud Armor / Nginx。
+name: atlasec-repro-lab
+services:
+  waf:
+    image: owasp/modsecurity-crs:nginx-alpine
+    environment:
+      BLOCKING_PARANOIA: "1"
+    networks: [labnet]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  origin:
+    image: nginx:alpine
+    networks: [labnet]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  labnet:
+    driver: bridge
+    internal: true

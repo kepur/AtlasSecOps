@@ -214,9 +214,11 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(
             [r[k] for k in ("state", "avg", "p95", "ok")], ["stopped", 20, 30, 1]
         )
+        # The answer that worked is only kept for the sample's own detail view.
         entries = self.get("requests")["items"]
-        self.assertEqual(len(entries), 2)
+        self.assertEqual([r["result"]["status"] for r in entries], [503])
         self.assertEqual(entries[0]["uri"], "/health")
+        self.assertEqual(len(self.get("requests?view=all")["items"]), 2)
         self.assertIn("/health", self.c.get("/api/report?format=csv").data.decode())
 
     def test_trial_revoke(self):
@@ -292,18 +294,19 @@ class SecurityTests(unittest.TestCase):
                     {"status": 200, "headers": journal.headers(rsp), "body": "secret"},
                     "scheduled",
                 )
-        first = self.get("requests")
+        self.assertFalse(self.get("requests")["items"])
+        first = self.get("requests?view=all")
         self.assertEqual(len(first["items"]), 20)
         self.assertEqual(
-            len(self.get("requests?before=" + str(first["before"]))["items"]), 1
+            len(self.get("requests?view=all&before=" + str(first["before"]))["items"]), 1
         )
-        full = self.c.get("/api/requests?format=jsonl&project=甲").data.decode()
+        full = self.c.get("/api/requests?format=jsonl&view=all&project=甲").data.decode()
         self.assertEqual(len(full.splitlines()), 22)
         self.assertNotIn("secret", full)
         self.assertIn("text/html", full)
         with database(True) as db:
             journal.cleanup(db, now() + 604801)
-        self.assertFalse(self.get("requests")["items"])
+        self.assertFalse(self.get("requests?view=all")["items"])
 
     def test_manual_request(self):
         req = {

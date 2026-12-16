@@ -1,5 +1,60 @@
 # 验证记录 · 2026-12-16
 
+## 后台共享脚本与隔离证据核对
+
+- 按 `index.html` 真实脚本顺序逐个在 jsdom 加载，使用 Flask 测试客户端。验证有数据的漏洞情报页、9.8 分与 0 分、项目筛选、请求日志、报表、IP 核验、接口测试、组合选择、无授权提示、报告导入与逐项复核。
+- v3 测试 51 项通过，覆盖失效授权、目标端口、越权、伪造结论、无效目录、六个类别组合、补证与重复复核。全量 165 项中 154 项通过，11 项因本环境禁止监听回环端口未运行完成。
+- 使用现有 SQLite 的临时副本从 v12 升至 v13 并重复初始化。8 张业务表行数不变，完整性与外键检查通过。Docker Compose 配置有效。当前环境无法访问 Docker 套接字，未重建运行中服务。
+
+## 自定义健康检查路径与 404 判定
+
+- 临时 SQLite 与模拟 HTTP 响应验证了路径授权、批量更新、路径切换后的样本隔离，以及 404 的展示、可用率、日志、告警和恢复。使用模拟连接运行 Worker，核对 `/`、`/health`、`/version.txt` 的定期请求与记录一致。未请求真实站点。
+- jsdom 对接 Flask 测试客户端，已验证自定义路径、404 显示在线、待处理列表不出现该实例以及详情页修改路径。
+- 本轮 160 项 Python 测试中 149 项通过。11 项依赖本地监听的测试因环境禁止绑定端口未能运行。Docker Compose 配置检查通过，运行中的容器未更新。
+
+## 技能组合复现与双渠道通知
+
+- 临时 SQLite 和 Flask 客户端覆盖 v11 升级至 v12、重复初始化、旧渠道禁用、历史投递保留、预设与自定义组合、证据隔离、只读权限和前后两次状态对比。
+- jsdom 与 Flask 联调覆盖周报渠道选择、添加和排序步骤、查看历史、重复回放及预设链。未做外部投递或目标请求。
+- 运行环境禁止监听本机端口，完整测试中 11 个依赖回环服务的用例无法执行。Docker Compose 配置检查通过，当前环境无法连接 Docker 守护进程，运行中的容器未更新。
+
+## 后台界面改造、实时进度与请求明细
+
+在本机临时 SQLite、回环模拟站点和真实浏览器中执行。未访问真实业务域名、未发送真实告警、未改动运行中的 Docker 容器。
+
+| 验证内容 | 结果 |
+| --- | --- |
+| 闪烁：扫描约 20 秒期间监听页面节点。改造前容器重建 35 次、空白占位 11 次、移除节点 125 个。改造后空白 0 次、移除节点 3 个，扫描区域始终是同一节点 | 通过 |
+| 静默刷新：13 个导航页各触发一次，空白 0 次、高度不跳动、每页移除节点不超过 2 个 | 通过 |
+| 分层扫描（单个、批量、停止、冷却期拒绝、未授权跳过）、首页检查、对比复测 | 通过 |
+| 接口采样 10 次、主动验证的注入与 IP 伪造：实时进度、判定回填、明细与 JSONL 导出 | 通过 |
+| 脱敏：模拟站点返回的会话值、密钥文件内容、登录凭据与令牌在数据库和接口中命中 0 次 | 通过 |
+| 14 个页面与全部标签、50 余个弹窗，1440 px 与 375 px 宽度：无脚本错误、无横向溢出 | 通过 |
+| 全量 Python 测试（新增 `test_scan_progress.py` 12 项、`test_v3_worker.py` 1 项） | 139 项全部通过 |
+| `tests/ui.cjs`（新增扫描进度、请求详情、刷新不重建、v3 标签断言）、`node --check static/*.js` | 通过 |
+
+未执行：真实域名扫描、真实告警投递、Docker 镜像重建与容器内回归。
+
+## 企业架构 v3 落地（目录重构 + 分级门禁 + 新增能力）
+
+本轮在本地临时 SQLite 与 Flask 测试客户端执行，未访问真实业务域名、未发送真实告警、未改动运行中的 Docker 容器、Prometheus 或 Nginx 配置。
+
+| 验证内容 | 结果 |
+| --- | --- |
+| 目录重构：`src/atlasec/`（`core`、`modules`、`scanners`）与根目录兼容 shim；重构后原有测试全量回归 | 通过 |
+| 数据库 v11：`migrations/0001_v3_platform.sql` 与 `schema.sql` 同步，`apply_migrations()` 幂等、`backup_to()`、`manage.py restore` 版本 1–11 校验 | 通过 |
+| `test_v3_core.py`（17 项）：RBAC 与角色映射、L1/L2/L3 门禁、越权目标拒绝、L3 双人审批与自批拒绝、引擎注册表 fail-closed 降级与能力选择、任务契约/归一化、沙箱计划与环境校验、CVE 库结构与 payload 安全标记、组合链结论、调度器租约/退避 | 通过 |
+| `test_v3_platform.py`（16 项）：多级发现（软 404、拦截页分类、候选 `unreviewed`）、CDN/XFF 边界与目录来源、Cloud Armor CRS 矩阵、双栈/DNS/ICMP/TLS 评估、API Lab 双身份差异、告警/周报模板与双渠道限制、离线组合回放、导出器指标、AI 辅助脱敏/Schema/审核、v3 API 与角色权限（viewer 403 / security_analyst 200 / admin）、周报 API 与 `/metrics` 合并 | 通过 |
+| `test_v3_worker.py`（13 项）：周报配置校验与周期计算、到点入队且同周期不重复、渠道未启用跳过、旧渠道拦截与历史配置兼容、Scanner 任务门禁重校验与 `rejected`/`import_only`/`awaiting_executor`/环境不安全/执行成功与异常/残留 running 回收、Campaign 授权撤销/超时/作用域变化守卫 | 通过 |
+| Worker 冒烟（`tests/worker_smoke.py`，独立进程启动 `worker.py` 并验证单实例、版本确认、模拟投递、备份恢复） | 通过 |
+| 安全修复：`_matches` 白名单绕过（IPv4 端口剥离为空串）、`mask_ip` IPv6 压缩、`redact_text` Bearer 令牌脱敏 | 通过（含回归用例） |
+| 全量 Python 测试（`PYTHONPATH=tests .venv/bin/python -m unittest discover -s tests -p "test_*.py"`） | 126 项全部通过 |
+| `tests/ui.cjs`（jsdom 对接 Flask 测试客户端，含新增第 13 个导航「企业架构 v3」） | 通过 |
+| `node --check static/*.js`（含 `v3.js`、`app.js`）、`compileall src/atlasec app.py manage.py worker.py`、`.venv/bin/python -m gunicorn --check-config app:app` | 通过 |
+| `Dockerfile`、`.dockerignore`、`deploy/install.sh`、`deploy/build-bundle.sh` 同步 `src/`、`migrations/`、`cve_poc/`、`repro_labs/` | 已修改（未构建镜像、未重启容器） |
+
+未执行 / 未验证：真实浏览器渲染验收；Worker 未注入隔离执行器（主动任务停在 `awaiting_executor`）、未做真实消息投递、AI 真实模型调用、L3 靶场实跑与 `cve_poc` 实测；生产数据源与真实域名验证。以上保持未验证。
+
 ## XFF 核验、分级可信代理与离线复算（v9 增量）
 
 本轮在本地临时 SQLite 与 Flask 测试客户端执行，不访问真实业务域名、不发送告警、不改动运行中的 Docker 容器或 Prometheus / Nginx 配置。

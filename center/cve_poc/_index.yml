@@ -1,0 +1,14 @@
+schema: 1
+updated: "2026-12-16"
+cves:
+  - id: CVE-2016-2183
+    title: "SWEET32: 3DES/Blowfish 等 64-bit 分组密码在 TLS 中的生日攻击风险"
+    component: "TLS / OpenSSL"
+    engines: [nuclei, zap]
+    gate: L2
+    modes: [fingerprint, detect]
+    verification_level: detect
+    poc_available: false
+    priority: sample
+    no_safe_verification: false
+    lab_status: "structure-only; 镜像与断言待 L3 靶场验证"

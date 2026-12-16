@@ -32,7 +32,7 @@
 | 旧告警程序 | `whatsapp-webhook/` 下 `webhook_alert.py`、`alert_config.ini`、`alert_control_bot.py`、`env.py`、模板、重启脚本、发送额度重置脚本、文件监控程序及日志 | 绝对路径、服务启动方式、全部路由、认证、依赖、计划任务及其他调用方 |
 | Webhook | `POST /webhook` 接收 Alertmanager JSON；`GET /set-channel` 修改渠道 | 真实 HTTP 返回契约、调用方、认证边界、请求体大小及历史消息格式 |
 | 告警模板 | `templates/group_msg.html`、`idc_msg.html`、`instance_msg.html`；截图有 800 字符分片和 UTC+8 转换 | 模板选择规则、emoji/字符限制、时区、编码、历史消息示例 |
-| 通知通道 | WhatsApp、Telegram、Signal；配置中包含发送额度；实际 WhatsApp 代码向配置的网关发 JSON | 各渠道现行 API 合同、鉴权、响应成功语义、额度重置周期和告警优先级 |
+| 通知通道 | WhatsApp、Telegram；配置中包含发送额度；实际 WhatsApp 代码向配置的网关发 JSON | 各渠道现行 API 合同、鉴权、响应成功语义、额度重置周期和告警优先级 |
 | WAF | 截图包含 Cloud Armor `evaluatePreconfiguredWaf`、旧 `evaluatePreconfiguredExpr`，CRS v33/v422 规则集合 | 实际生效 policy、priority、preview、action、sensitivity、exclusion、产品版本与权限 |
 | Nginx | 之前的公共安全规则涵盖 API 文档、敏感目录/文件、配置、备份与方法拦截 | 实际 include 范围、location/rewrite、内外网 LB、可信代理、日志字段 |
 
@@ -64,7 +64,7 @@ flowchart TD
   D --> N[统一告警事件与持久化通知队列]
   AM[现有 Alertmanager] --> G[兼容旧 POST /webhook]
   G --> N
-  N --> C[WhatsApp / Telegram / Signal]
+  N --> C[WhatsApp / Telegram]
   D --> W
 ```
 
@@ -180,15 +180,15 @@ TLS 独立监控后台新增的所有启用 HTTPS 资产，无需用户手动配
 
 - 保留 `POST /webhook` 接收标准 Alertmanager JSON（包括 grouped alerts、firing/resolved、labels、annotations、startsAt、endsAt、fingerprint、groupKey 等可选字段）；兼容旧告警实际字段与模板。收到合法请求并持久化后才返回成功；无效请求明确返回 4xx，暂时不可接收返回 5xx，使发送方有重试机会。需验证旧调用方是否依赖原响应正文 `done`，如依赖则保留。
 - 默认兼容 `group_msg.html`，其他模板按真实历史规则迁移。旧代码 UTC+8 展示、约 800 字符分片需要配置化；内部 UTC 存储。按消息渠道实际长度/编码规则分片，保证事件关键字段不被切断或丢失。
-- 保持旧 channel 语义：0 停用旧路由（必须经权限控制、审计并可设置到期），1 Telegram，2 WhatsApp，3 Signal；截图 channel 4 实际代码调用 WhatsApp + Signal，Telegram 被注释，文案却称三渠道。以实际配置、历史行为及用户确认决定兼容映射，不擅自开启 Telegram。
+- 旧渠道编号 0 停发，1 仅 Telegram，2 和 4 仅 WhatsApp。拒绝其他编号，保留权限控制与审计。
 - 旧 `GET /set-channel` 为有副作用的接口；新管理接口使用鉴权 POST/PATCH。若旧 Bot/脚本仍依赖 GET，提供仅限受信内网、机器身份和明确启用的兼容适配器，避免破坏旧调用；提供迁移计划，最终关闭。不得公开暴露可停用告警的接口。
-- WhatsApp：截图现行逻辑为配置网关的 `/api/v1/message/send/whatsapp`，请求包含 name/type/message，并使用受保护的 Cookie 凭据。以完整本地源码及实际合同确认，不能误用截图中已注释的旧 WhatsMate API。Signal 及 Telegram 同样复用现行协议。所有测试默认 mock，不发送给真实群组。
+- WhatsApp：截图现行逻辑为配置网关的 `/api/v1/message/send/whatsapp`，请求包含 name/type/message，并使用受保护的 Cookie 凭据。以完整本地源码及实际合同确认，不能误用截图中已注释的旧 WhatsMate API。Telegram 同样复用现行协议。所有测试默认 mock，不发送给真实群组。
 - 兼容旧配置导入，但不回写其明文密钥，不依赖反复修改 INI 来维护运行时计数器。支持渠道启停、按团队/环境/严重度路由、消息模板、维护窗口与单独的发送测试权限。
 
 ### 10.2 必须修复的旧实现风险（据截图观察，完整影响待本地审计）
 
 1. 代码示例和配置含明文凭据：轮换并迁入受保护的 Secret；配置导出和日志脱敏。
-2. 旧 Signal CLI 函数存在字符串拼接后 `shell=True` 的风险：删除不必要的 shell 调用，优先现有 HTTP API；必要时采用固定参数数组与严格权限隔离。
+2. 告警与周报仅使用 WhatsApp 或 Telegram 的 HTTP 接口，禁用其他渠道的旧投递任务。
 3. `requests.post` 未见超时和明确成功状态校验：增加连接/读取超时、状态及响应体业务成功判定；失败不可计为成功。
 4. Webhook 异常后仍返回 `done`，可能吞掉真实告警：持久化入队后确认接收，失败可重试。
 5. 发送额度直接改写 INI，在并发下存在丢更新风险：SQLite 原子事务计数、时段限额和 reset 任务，严重告警预留额度；达到上限仍记录事件并走已配置的备用通道。
@@ -251,7 +251,7 @@ Agent 只读解析已有 `prometheus.yml` 及被引用的目标文件（如存�
 
 ### Phase 1 — 可用 MVP（P0）
 
-交付 SSO/RBAC、SQLite、资产后台、只读导入、配置发布与回滚、HTTP/DNS/IP/TCP/TLS 探测、独立告警事件、旧 Webhook 兼容、WhatsApp/Telegram/Signal 适配、Exporter、Docker Compose、单机部署说明和自动化测试。所有页面均连接真实本地数据和任务，不使用假成功界面。
+交付 SSO/RBAC、SQLite、资产后台、只读导入、配置发布与回滚、HTTP/DNS/IP/TCP/TLS 探测、独立告警事件、旧 Webhook 兼容、WhatsApp/Telegram 适配、Exporter、Docker Compose、单机部署说明和自动化测试。所有页面均连接真实本地数据和任务，不使用假成功界面。
 
 ### Phase 2 — 安全能力（P1）
 

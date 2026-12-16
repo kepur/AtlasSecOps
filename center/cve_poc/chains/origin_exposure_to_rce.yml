@@ -1,0 +1,11 @@
+id: CHAIN-ORIGIN-RCE-001
+title: "CDN 源站暴露 + XFF 信任 + 组件 CVE 组合可达性（研判，不自动利用）"
+gate: L2
+steps:
+  - ref: cdn_xff/origin_exposure
+  - ref: cdn_xff/xff_spoofable
+  - ref: CVE-2016-2183
+evaluation:
+  mode: assessment + sandbox_reproduce
+  sandbox_reproduce_gate: L3
+report: "组合攻击路径图 + 每跳证据 + 阻断点建议"

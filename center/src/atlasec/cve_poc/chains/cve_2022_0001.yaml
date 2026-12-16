@@ -1,0 +1,14 @@
+id: cve-2022-0001
+title: XSS + SQL注入组合链
+steps:
+  - ref: xss_reflected
+    title: 反射型XSS测试
+  - ref: sqli_boolean_blind
+    title: 布尔盲注SQL注入
+evaluation:
+  mode: assessment
+  required_states:
+    xss_reflected: "risk"
+    sqli_boolean_blind: "risk"
+description: "反射型XSS与布尔盲注SQL注入的组合检测"
+expected_cvss_base: 6.1

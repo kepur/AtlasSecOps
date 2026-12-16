@@ -12,8 +12,11 @@ const esc = (v) =>
 const tm = (t) =>
   t ? new Date(t * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
 const fmt = (v, s = "") => (v == null ? "—" : Number(v.toFixed(2)) + s);
+// Server time decides freshness: a wrong clock on this device must not matter.
+const nowAt = () => state?.now || Date.now() / 1000;
+const workerLive = () => nowAt() - (state?.worker || 0) < 15;
 const days = (r) =>
-  r.expiry == null ? null : Math.floor((r.expiry - Date.now() / 1000) / 86400);
+  r.expiry == null ? null : Math.floor((r.expiry - nowAt()) / 86400);
 const badge = (s, c = "") =>
   '<span class="badge ' + c + '">' + esc(s) + "</span>";
 const btn = (s, action, id = "", c = "") =>
@@ -26,7 +29,11 @@ const btn = (s, action, id = "", c = "") =>
   '">' +
   s +
   "</button>";
-const link = (s, action, id) => btn(esc(s), action, id, "link");
+const link = (s, action, id) =>
+  btn(esc(s), action, id, "link").replace(
+    "<button",
+    String(s).length > 24 ? '<button title="' + esc(s) + '"' : "<button",
+  );
 const paths = [
   "M3 12h4l3-8 4 16 3-8h4",
   "M3 5h18v6H3zM3 15h18v5H3zM7 8h1m-1 10h1",
@@ -95,7 +102,8 @@ const pages = [
   "分层扫描",
   "防伪造 IP",
   "接口测试",
-  "主动验证",
+  "隔离验证",
+  "企业架构 v3",
 ];
 const desc = [
   "查看实时可用性、异常目标和采集状态",
@@ -107,10 +115,34 @@ const desc = [
   "配置采集模式、只读联动与目标发现",
   "按项目与时间查看业务流量、可用性和风险分布",
   "跟踪公开漏洞、厂商零日预警和项目处置进度",
-  "检查授权域名的首页，按层核对资产评估与请求记录",
+  "对授权域名执行分层安全扫描，实时查看进度、结论与每一个请求",
   "核对可信代理、转发链与应用记录的客户端地址",
   "对已授权的隔离测试接口进行低频采样，查看响应与耗时",
-  "在隔离授权环境验证 IP 伪造、参数注入与外部扫描器结果",
+  "核对授权隔离环境的测试报告、证据与人工复核结果",
+  "授权台账、引擎注册、CVE 复现库、Campaign、AI 辅助与配置发布",
+];
+const navGroups = [
+  ["监测", [0, 1, 2]],
+  ["扫描与验证", [9, 10, 11]],
+  ["风险与告警", [3, 8, 7, 4]],
+  ["平台", [6, 5, 13]],
+];
+const navIcons = [0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 13, 1];
+const slugs = [
+  "overview",
+  "projects",
+  "certificates",
+  "alerts",
+  "routes",
+  "system",
+  "sources",
+  "reports",
+  "intel",
+  "scan",
+  "client-ip",
+  "api-tests",
+  "lab",
+  "platform",
 ];
 let state,
   me,
@@ -118,7 +150,8 @@ let state,
   filters = {},
   pending,
   submitter,
-  timer;
+  timer,
+  readAt = 0;
 const dlg = $("dialog");
 function toast(msg) {
   if (dlg.open) {
@@ -128,7 +161,7 @@ function toast(msg) {
   clearTimeout(timer);
   $("#toast").textContent = msg;
   $("#toast").hidden = false;
-  timer = setTimeout(() => ($("#toast").hidden = true), 4200);
+  timer = setTimeout(() => ($("#toast").hidden = true), 5200);
 }
 async function api(name, data) {
   const resp = await fetch(
@@ -163,14 +196,18 @@ async function api(name, data) {
   }
   return obj;
 }
-function modal(title, html, submit = "", callback = null) {
+function modal(title, html, submit = "", callback = null, size = "") {
+  dlg.className = size;
   $("dialog h2").textContent = title;
   $("#fields").innerHTML = html + '<div class="error" role="alert"></div>';
   $("dialog footer").innerHTML =
     btn(submit ? "取消" : "关闭", "close") +
     (submit ? '<button class="primary">' + submit + "</button>" : "");
   submitter = callback;
+  // The form is shared: work left over from the previous dialog must not block this one.
+  delete $("#modal").dataset.busy;
   if (!dlg.open) dlg.showModal();
+  $("#fields").scrollTop = 0;
 }
 function values(form) {
   return Object.fromEntries(new FormData(form));
@@ -178,10 +215,14 @@ function values(form) {
 function bind(el, handler) {
   el.onsubmit = async (ev) => {
     ev.preventDefault();
+    if (el.dataset.busy) return;
+    el.dataset.busy = "1";
     try {
       await handler(values(el));
     } catch (e) {
       toast(e.message);
+    } finally {
+      delete el.dataset.busy;
     }
   };
 }
@@ -205,56 +246,89 @@ async function enter() {
   $("#shell").hidden = me.rotate;
   if (me.rotate) return;
   $("#identity").innerHTML =
-    "<strong>" +
+    "<div><strong>" +
     esc(me.actor) +
     "</strong><p>" +
-    esc(me.role) +
-    "</p>" +
+    esc(roleNames[me.role] || me.role) +
+    "</p></div>" +
     btn("退出登录", "logout");
   state = await api("state");
-  page = state.assets.length ? 0 : 1;
+  readAt = Date.now();
+  const asked = slugs.indexOf(location.hash.slice(1));
+  page = asked >= 0 ? asked : state.assets.length ? 0 : 1;
   render();
+  followScans();
 }
+const roleNames = {
+  admin: "管理员",
+  operator: "运维员",
+  security_analyst: "安全分析员",
+  approver: "审批人",
+  viewer: "只读",
+};
 async function reload() {
   state = await api("state");
-  render();
+  readAt = Date.now();
+  await render();
 }
 const panel = (name, html, action = "") =>
   '<section class="panel"><div class="bar"><h2>' +
   name +
-  '</h2><div class="actions">' +
-  action +
-  "</div></div>" +
+  "</h2>" +
+  (action ? '<div class="actions">' + action + "</div>" : "") +
+  "</div>" +
   html +
   "</section>";
 const empty = (name, note = "", action = "") =>
   '<div class="empty">' +
-  icon(page, 33) +
-  "<h2>" +
+  icon(navIcons[page] ?? 2, 30) +
+  "<h3>" +
   name +
-  "</h2><p>" +
+  "</h3><p>" +
   note +
   "</p>" +
   action +
   "</div>";
-const table = (cols, rows) =>
+// Long plain text is cut by the column, so the full value goes in its tooltip.
+const table = (cols, rows, keys) =>
   '<div class="scroll"><table><thead><tr>' +
-  cols.map((c) => "<th>" + c + "</th>").join("") +
+  cols
+    .map((c) => "<th" + (c === "操作" ? ' class="ops"' : "") + ">" + c + "</th>")
+    .join("") +
   "</tr></thead><tbody>" +
   rows
     .map(
-      (r) =>
-        "<tr>" + r.map((c) => "<td>" + (c ?? "—") + "</td>").join("") + "</tr>",
+      (r, i) =>
+        "<tr" +
+        (keys ? ' data-key="' + esc(keys[i]) + '"' : "") +
+        ">" +
+        r
+          .map((c, j) => {
+            const v = c === "" || c == null ? "—" : String(c);
+            return (
+              "<td" +
+              (cols[j] === "操作"
+                ? ' class="ops"'
+                : v.length > 24 && !v.includes("<")
+                  ? ' title="' + v.replaceAll('"', "&quot;") + '"'
+                  : "") +
+              ">" +
+              v +
+              "</td>"
+            );
+          })
+          .join("") +
+        "</tr>",
     )
     .join("") +
   "</tbody></table></div>";
 const card = (name, value, foot, i, c) =>
-  '<div class="card"><div class="line">' +
+  '<div class="card"><div class="line"><span>' +
   name +
-  '<span class="ico ' +
+  '</span><span class="ico ' +
   c +
   '">' +
-  icon(i) +
+  icon(i, 16) +
   "</span></div><b>" +
   value +
   "</b><p>" +
@@ -318,7 +392,7 @@ function matched(r) {
     ([k, v]) =>
       !v ||
       (k === "q"
-        ? [r.target, r.name, r.project, r.idc, r.summary]
+        ? [r.target, r.health_path, r.name, r.project, r.idc, r.summary]
             .join(" ")
             .toLowerCase()
             .includes(v.toLowerCase())
@@ -371,7 +445,7 @@ function assetRows(rows) {
         : btn("查看接入方式", "guide"),
     );
   const main = (r) => [
-    link(r.target, "detail", r.id),
+    link(healthTarget(r), "detail", r.id),
     esc(r.project || "未分组"),
     esc(r.category || "—"),
     projectHealth(r),
@@ -399,6 +473,7 @@ function assetRows(rows) {
           ? [canProbe(r) ? link("立即探测", "probeOne", r.id) : "—"]
           : []),
       ]),
+      rows.map((r) => r.id),
     );
   return table(
     [
@@ -430,13 +505,23 @@ function assetRows(rows) {
       esc(r.idc || "—"),
       esc(r.env || "—"),
     ]),
+    rows.map((r) => r.id),
   );
 }
+const severityNames = {
+  critical: ["严重", "red"],
+  warning: ["警告", "amber"],
+  info: ["信息", "blue"],
+};
+const channelNames = {
+  telegram: "Telegram",
+  whatsapp: "WhatsApp",
+};
 const routeName = (v) =>
   v
     ? v
         .split(",")
-        .map((k) => (k === "telegram" ? "Telegram" : "WhatsApp"))
+        .map((k) => Object.hasOwn(channelNames, k) ? channelNames[k] : "已停用渠道")
         .join(" + ")
     : "未投递";
 function eventRows(rows) {
@@ -463,7 +548,7 @@ function eventRows(rows) {
             r.status === "firing" ? "告警" : "恢复",
             r.status === "firing" ? "red" : "green",
           ),
-          esc(r.severity),
+          badge(...(severityNames[r.severity] || [r.severity, ""])),
           esc(r.target),
           link(r.summary, "event", r.id),
           routeName(r.route),
@@ -472,6 +557,7 @@ function eventRows(rows) {
             ? link("生成建议", "plan", r.id)
             : "—",
         ]),
+        rows.map((r) => r.id),
       )
     : empty("暂无告警事件", "只展示本地接收或生成的事件");
 }
@@ -479,7 +565,7 @@ function refreshRows() {
   const data = page === 3 ? state.events : state.assets;
   const rows = data.filter(matched);
   $("#count").textContent = rows.length + " / " + data.length;
-  $("#list").innerHTML = page === 3 ? eventRows(rows) : assetRows(rows);
+  patch($("#list"), page === 3 ? eventRows(rows) : assetRows(rows));
   const cards = $("#stats");
   if (!cards) return;
   const ok = rows.filter((r) => r.ok === 1).length,
@@ -494,29 +580,34 @@ function refreshRows() {
           (r.ok === 0 || r.up === 0 || (r.expiry && !r.stale && days(r) <= 30)),
       )
       .sort((a, b) => b.ts - a.ts);
-    issues.innerHTML = attention.length
-      ? table(
-          ["项目", "实例", "待处理", "最近采集"],
-          attention
-            .slice(0, 8)
-            .map((r) => [
-              esc(r.project),
-              link(r.target, "detail", r.id),
-              r.up === 0
-                ? badge("采集失败", "red")
-                : r.ok === 0
-                  ? badge(r.error || "探测异常", "red")
-                  : badge("证书剩余 " + days(r) + " 天", "amber"),
-              tm(r.ts),
-            ]),
-        )
-      : '<p class="pad">当前筛选范围内暂无已知异常，未判定目标请查看下方明细。</p>';
+    patch(
+      issues,
+      attention.length
+        ? table(
+            ["项目", "实例", "待处理", "最近采集"],
+            attention
+              .slice(0, 8)
+              .map((r) => [
+                esc(r.project || "未分组"),
+                link(healthTarget(r), "detail", r.id),
+                r.up === 0
+                  ? badge("采集失败", "red")
+                  : r.ok === 0
+                    ? badge(r.error || "探测异常", "red")
+                    : badge("证书剩余 " + days(r) + " 天", "amber"),
+                tm(r.ts),
+              ]),
+            attention.slice(0, 8).map((r) => r.id),
+          )
+        : '<p class="note">当前筛选范围内暂无已知异常，未判定目标请查看下方明细。</p>',
+    );
     $("#liveCount").textContent =
       attention.length > 8
         ? "最近采集的 8 项 / " + attention.length + " 项"
         : attention.length + " 项";
   }
-  cards.innerHTML =
+  patch(
+    cards,
     card(
       "监控实例",
       rows.length,
@@ -524,88 +615,138 @@ function refreshRows() {
       1,
       "blue",
     ) +
-    card(
-      "在线目标",
-      ok,
-      "未判定 " + (rows.length - ok - bad) + " 个",
-      0,
-      "green",
-    ) +
-    card(
-      "探测异常",
-      bad,
-      "采集失败 " + rows.filter((r) => r.up === 0).length + " 个",
-      3,
-      "red",
-    ) +
-    card("证书提醒", exp, "剩余不超过 30 天", 2, "amber");
+      card(
+        "在线目标",
+        ok,
+        "未判定 " + (rows.length - ok - bad) + " 个",
+        0,
+        "green",
+      ) +
+      card(
+        "探测异常",
+        bad,
+        "采集失败 " + rows.filter((r) => r.up === 0).length + " 个",
+        3,
+        bad ? "red" : "",
+      ) +
+      card("证书提醒", exp, "剩余不超过 30 天", 2, exp ? "amber" : ""),
+  );
 }
+const deliveryNames = {
+  pending: ["待发送", "blue"],
+  sending: ["发送中", "blue"],
+  sent: ["已发送", "green"],
+  mock: ["已模拟", "blue"],
+  held: ["已暂停", "amber"],
+  quota: ["超出每日上限", "amber"],
+  disabled: ["渠道已关闭", ""],
+  failed: ["发送失败", "red"],
+};
+const deliveryState = (v) => badge(...(deliveryNames[v] || [v, ""]));
+function drawNav() {
+  const count = {
+    0: [state.assets.filter((r) => r.enabled !== false && r.ok === 0).length, "red"],
+    9: [live.active.filter((r) => r.kind === "baseline").length, "blue"],
+    11: [live.active.filter((r) => r.kind !== "baseline").length, "blue"],
+  };
+  patch(
+    $("nav"),
+    navGroups
+      .map(
+        ([title, list]) =>
+          "<div><small>" +
+          title +
+          "</small>" +
+          list
+            .map((i) =>
+              btn(
+                icon(navIcons[i]) +
+                  "<span>" +
+                  pages[i] +
+                  "</span>" +
+                  (count[i]?.[0] ? badge(count[i][0], count[i][1]) : ""),
+                "page",
+                i,
+                i === page || (i === 11 && page === 12) ? "active" : "",
+              ),
+            )
+            .join("") +
+          "</div>",
+      )
+      .join(""),
+  );
+}
+// Actions belong to the page title; pages that load data fill them themselves.
+const titleActions = (html) => patch($("#title .actions"), html);
 function render() {
   const s = state,
     admin = me.role === "admin",
-    running = Date.now() / 1000 - s.worker < 15;
-  $("nav").innerHTML = [0, 1, 9, 10, 11, 2, 8, 7, 3, 4, 6, 5]
-    .map((i) =>
-      btn(
-        icon([0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13][i] ?? 2) + pages[i],
-        "page",
-        i,
-        i === page ? "active" : "",
-      ),
-    )
-    .join("");
-  $("#crumb").innerHTML = "AtlasSecOps　/　<b>" + pages[page] + "</b>";
-  $("#tools").innerHTML =
-    badge(
-      running ? "● 调度运行中" : "调度未连接",
-      running ? "green" : "amber",
-    ) +
-    badge(s.live ? "真实投递" : "模拟投递", s.live ? "amber" : "blue") +
-    btn(icon(6) + " 刷新", "refresh");
-  $("#title").innerHTML =
+    running = workerLive();
+  if (location.hash.slice(1) !== slugs[page])
+    history[location.hash ? "pushState" : "replaceState"](
+      null,
+      "",
+      "#" + slugs[page],
+    );
+  document.title = pages[page] + " · AtlasSecOps";
+  drawNav();
+  patch(
+    $("#crumb"),
+    (navGroups.find(([, list]) => list.includes(page))?.[0] || "扫描与验证") +
+      "<i>/</i><b>" +
+      pages[page] +
+      "</b>",
+  );
+  patch(
+    $("#tools"),
+    keep("scanPill") +
+      badge(
+        running ? "● 调度运行中" : "调度未连接",
+        running ? "green" : "amber",
+      ) +
+      badge(s.live ? "真实投递" : "模拟投递", s.live ? "amber" : "blue") +
+      btn(icon(6, 16) + "<span>刷新</span>", "refresh"),
+  );
+  drawPill();
+  patch(
+    $("#title"),
     "<div><h1>" +
-    pages[page] +
-    "</h1><p>" +
-    desc[page] +
-    '</p></div><div class="actions">' +
-    (page <= 1
-      ? adds()
+      pages[page] +
+      "</h1><p>" +
+      desc[page] +
+      '</p></div><div class="actions" data-keep="actions' +
+      page +
+      '"></div>',
+  );
+  if (page === 1) return projectPage();
+  if (page === 13) return v3Page();
+  if (page >= 9) return securityPage();
+  if (page === 8) return intelPage();
+  if (page === 7) {
+    titleActions("");
+    mount($("#content"), "7", reportShell());
+    return loadReport();
+  }
+  titleActions(
+    page === 0 && canEdit()
+      ? btn("新建项目", "newProject") +
+          btn(icon(7, 16) + " 添加域名", "addDomain", "", "primary")
       : page === 2 && canEdit()
-        ? btn("Nginx 配置审计", "page", 10) +
-          btn("基线与暴露面核查", "page", 9) +
+        ? btn("Nginx 配置审计", "openAudit") +
+          btn("分层安全扫描", "page", 9) +
           btn("指定域名立即探测", "probePicker", "", "primary")
         : page === 4 && admin
-          ? btn(icon(7) + " 新增路由", "route", "", "primary")
-          : "") +
-    "</div>";
-  if (page === 1) {
-    projectPage();
-    return;
-  }
-  if (page >= 9) { securityPage(); return; }
-  if(page===8){intelPage();return}
-  if (page === 7) {
-    $("#content").innerHTML = reportShell();
-    loadReport();
-    return;
-  }
-  if (page === 0) {
-    $("#title .actions").innerHTML = canEdit()
-      ? btn("新建项目", "newProject") +
-        btn(icon(7) + " 添加域名", "addDomain", "", "primary")
-      : "";
-    filters.project = reportProject;
-  }
+          ? btn(icon(7, 16) + " 新增路由", "route", "", "primary")
+          : "",
+  );
   let html = "";
-  if (page === 0 && tabIndex === 0)
-    html += '<div id="stats" class="cards"></div>';
   if (page === 0) {
-    html += reportShell();
+    filters.project = reportProject;
     if (tabIndex !== 0) {
-      $("#content").innerHTML = html;
-      loadReport();
-      return;
+      mount($("#content"), "0", reportShell());
+      return loadReport();
     }
+    html += reportShell();
   }
   if (page === 3) {
     const sup = s.suppression || {
@@ -617,7 +758,7 @@ function render() {
     };
     html += panel(
       "告警抑制策略",
-      '<div class="pad"><p>' +
+      '<div class="pad line"><p>' +
         (sup.enabled
           ? "常规重复间隔：每 <b>" +
             sup.repeat_minutes +
@@ -645,7 +786,7 @@ function render() {
     );
   }
   if (page <= 3) {
-    const ops = page === 0 ? link("查看采集服务", "sourcePage") : "";
+    const ops = page === 0 ? link("查看采集服务", "page", 6) : "";
     html += panel(
       ["探测明细", "资产清单", "证书与基线", "最近 200 条事件"][page] +
         '　<small id="count"></small>',
@@ -656,7 +797,7 @@ function render() {
           : page === 0
             ? ["company", "category", "env", "job", "name", "idc"]
             : ["company", "project", "category", "env", "job", "name", "idc"],
-      ) + '<div id="list"></div>',
+      ) + keep("list"),
       ops,
     );
   }
@@ -683,7 +824,7 @@ function render() {
     html += panel(
       "漏洞报告",
       eventRows(s.events.filter((e) => e.source === "inventory")),
-      link("漏洞情报库","page",8)+link("报告接入", "findings"),
+      link("漏洞情报库", "page", 8) + link("报告接入", "findings"),
     );
     html += panel(
       "代理链异常",
@@ -718,9 +859,9 @@ function render() {
             ["序号", "首条事件", "渠道", "状态", "尝试次数"],
             s.deliveries.map((x) => [
               x.id,
-              "#" + x.event_id,
+              x.event_id ? "#" + x.event_id : "周报",
               routeName(x.channel),
-              esc(x.state),
+              deliveryState(x.state),
               x.tries,
             ]),
           )
@@ -848,21 +989,42 @@ function render() {
   if (page === 5) {
     html += panel(
       "服务状态",
-      '<div class="pad"><p>调度心跳　' +
-        tm(s.worker) +
-        "　　已读取版本　v" +
-        s.ack +
-        "</p><p>Prometheus　" +
-        esc(s.prom.error || tm(s.prom.ts)) +
-        "　缺失查询　" +
-        esc(s.prom.warnings?.join(", ") || "无") +
-        "</p><p>通知队列　" +
-        esc(
+      factsView([
+        [
+          "调度服务",
+          badge(running ? "运行中" : "未连接", running ? "green" : "amber") +
+            "<br><small>心跳 " +
+            tm(s.worker) +
+            "</small>",
+        ],
+        [
+          "配置版本",
+          "v" +
+            s.revision +
+            "<br><small>" +
+            (s.revision === s.ack ? "调度已读取" : "调度当前使用 v" + s.ack) +
+            "</small>",
+        ],
+        [
+          "Prometheus",
+          !s.configured
+            ? "未接入"
+            : s.prom.error
+              ? badge(s.prom.error, "red")
+              : "更新于 " + tm(s.prom.ts),
+        ],
+        ["缺失查询", esc(s.prom.warnings?.join("、") || "无")],
+        [
+          "通知队列",
           s.queue
-            .map((q) => q.channel + " / " + q.state + " × " + q.n)
-            .join("　") || "空",
-        ) +
-        "</p></div>",
+            .map(
+              (q) =>
+                routeName(q.channel) + " " + deliveryState(q.state) + " " + q.n,
+            )
+            .join("<br>") || "空",
+        ],
+        ["投递方式", s.live ? "真实投递" : "模拟投递，不会发出消息"],
+      ]),
       btn("接入说明", "guide"),
     );
     html += panel(
@@ -889,7 +1051,7 @@ function render() {
       );
   }
   if (page === 6) html = sourcePanel(s);
-  $("#content").innerHTML = html;
+  mount($("#content"), String(page), html);
   if (page === 0) bindProjectFilter();
   if (page <= 3) {
     refreshRows();
@@ -1021,11 +1183,9 @@ function editRoute(r = {}) {
   );
 }
 async function runProbe(ids) {
-  await api("probe-now", { ids });
-  toast("已提交立即探测请求，正在采集证书与安全基线…");
-  setTimeout(() => {
-    if (me && !dlg.open) reload().catch(() => {});
-  }, 4000);
+  const r = await api("probe-now", { ids });
+  trackProbes(ids, r.ts);
+  toast("已提交健康检查，完成后自动更新结果");
 }
 function probePicker() {
   const ready = state.assets.filter(canProbe);
@@ -1061,12 +1221,8 @@ function probePicker() {
       '</select></label><p class="full">执行非侵入式安全探测：检查 DNS、HTTP/HTTPS 连通性、TLS 证书有效期、HTTPS/HSTS/CSP 安全响应头基线，不进行主动漏洞利用。CVE 漏洞请前往「漏洞情报库」比对或接入可信扫描报告。</p></div>',
     "立即开始探测",
     async (v) => {
-      await api("probe-now", { id: v.id });
       dlg.close();
-      toast("已提交立即探测请求，约 4 秒后自动刷新结果");
-      setTimeout(() => {
-        if (me && !dlg.open) reload().catch(() => {});
-      }, 4000);
+      await runProbe([v.id]);
     },
   );
 }
@@ -1227,9 +1383,15 @@ function configWhatsapp() {
       }),
   );
 }
+const rawView = (value) =>
+  '<details class="raw"><summary>原始数据</summary><pre>' +
+  esc(JSON.stringify(value, null, 2)) +
+  "</pre></details>";
 async function detail(a) {
+  if (!a) throw Error("该目标已不在清单中，请刷新后重试");
   const samples = await api("history/" + a.id);
-  let chart = "<p>暂无历史样本</p>";
+  let chart =
+    '<p class="muted">暂无历史样本。只有 Atlas 自身的定期检查会写入耗时曲线。</p>';
   if (samples.length) {
     const peak = Math.max(1, ...samples.map((s) => s.ms || 0));
     const bars = samples
@@ -1261,25 +1423,89 @@ async function detail(a) {
       tm(samples.at(-1).ts) +
       " · 峰值 " +
       fmt(peak, " ms") +
-      "</p>";
+      " · 红色为失败</p>";
   }
+  const node = a.kind === "node";
   modal(
     "目标详情",
-    "<code>" +
-      esc(a.target) +
-      "</code><p>" +
-      esc(a.project || "未分组") +
-      " · " +
-      esc(a.category) +
+    '<p class="requestLine"><code>' +
+      esc(healthTarget(a)) +
+      "</code></p><p>" +
+      esc([a.project || "未分组", a.name, a.category].filter(Boolean).join(" · ")) +
       "　" +
-      health(a) +
-      "</p><h3>最近 24 小时 · 本地采样耗时</h3>" +
+      projectHealth(a) +
+      "</p>" +
+      (a.error || a.notes?.length
+        ? '<div class="verdict ' +
+          (a.error ? "fail" : "warn") +
+          '">' +
+          badge(a.error ? "异常" : "提示", a.error ? "red" : "amber") +
+          "<span>" +
+          esc(a.error || a.notes.join("、")) +
+          "</span></div>"
+        : "") +
+      factsView([
+        ...(node
+          ? [
+              ["CPU", fmt(a.cpu, "%")],
+              ["内存", fmt(a.memory, "%")],
+              ["1 分钟负载", fmt(a.load)],
+            ]
+          : [
+              ...(a.managed ? [["健康检查路径", esc(a.health_path || "/") +
+                (canEdit() ? " " + link("修改路径", "edit", a.id) : "")]] : []),
+              ["HTTP 状态", a.status ? statusBadge(a) +
+                (a.status === 404 && a.ok === 1 ? " 已连通，路径未找到" : "") : "—"],
+              ["响应耗时", fmt(a.ms, " ms")],
+              ["DNS 耗时", fmt(a.dns, " ms")],
+              ["协议", esc([a.http && "HTTP/" + String(a.http).replace(/^HTTP\//, ""), a.tls].filter(Boolean).join(" · ") || "—")],
+              ["证书", a.expiry ? cert(a) + "<br><small>至 " + tm(a.expiry) + "</small>" : "—"],
+              ["1 小时可用率", fmt(a.availability, "%")],
+            ]),
+        ["检查周期", a.interval ? intervals[a.interval] || a.interval + " 秒" : a.id.startsWith("p-") ? "由 Prometheus 采集" : "—"],
+        ["环境 / 机房", esc([a.env, a.idc].filter(Boolean).join(" / ") || "—")],
+        ["最近采集", tm(a.ts)],
+      ]) +
+      "<h3>最近 24 小时 · 本地采样耗时</h3>" +
       chart +
-      "<pre>" +
-      esc(JSON.stringify(a, null, 2)) +
-      "</pre>",
+      rawView(a),
+    "",
+    null,
+    "wide",
+  );
+  if (a.managed)
+    footerTools(btn("分层扫描与请求记录", "secOpen", a.id));
+}
+function eventDetail(r) {
+  if (!r) throw Error("该事件已过期，请刷新后重试");
+  modal(
+    "告警事件 #" + r.id,
+    '<div class="verdict ' +
+      (r.status === "firing" ? "fail" : "pass") +
+      '">' +
+      badge(r.status === "firing" ? "告警" : "恢复", r.status === "firing" ? "red" : "green") +
+      "<span>" +
+      esc(r.summary) +
+      "</span></div>" +
+      factsView([
+        ["发生时间", tm(r.ts)],
+        ["级别", badge(...(severityNames[r.severity] || [r.severity, ""]))],
+        ["目标", esc(r.target || "—")],
+        ["项目 / 环境", esc([r.project || "未分组", r.env].filter(Boolean).join(" / "))],
+        ["分类", esc(r.category || "—")],
+        ["来源", esc(eventSources[r.source] || r.source)],
+        ["计划渠道", routeName(r.route)],
+      ]) +
+      rawView(r),
   );
 }
+const eventSources = {
+  alertmanager: "Alertmanager 推送",
+  inventory: "漏洞报告",
+  edge: "代理链日志",
+  atlas: "Atlas 检查与扫描",
+  waf: "WAF 日志",
+};
 document.addEventListener("click", async (e) => {
   const el = e.target.closest("[data-do]");
   if (!el) return;
@@ -1295,29 +1521,21 @@ document.addEventListener("click", async (e) => {
       location.reload();
     }
     if (action === "page" || action === "clear") {
-      if (action === "page") {
-        page = +id;
-        if (page === 0) tabIndex = 0;
-        if (page === 1) domainQuery = "";
-      }
+      if (action === "page") openPage(+id);
       filters = {};
       render();
     }
+    if (action === "menu") $("#shell").classList.toggle("menuOpen");
     if (action === "refresh") {
       await reload();
       toast("已重新读取本地数据");
-    }
-    if (action === "sourcePage") {
-      page = 6;
-      filters = {};
-      render();
     }
     if (action === "configure") configureSource();
     if (action === "scan") {
       await api("discover", {});
       await reload();
       toast("已请求只读发现");
-      for (let i = 0; i < 5 && page === 6 && state.source.pending; i++) {
+      for (let i = 0; i < 10 && page === 6 && state.source.pending; i++) {
         await new Promise((done) => setTimeout(done, 1100));
         if (page === 6 && !dlg.open) await reload();
       }
@@ -1339,18 +1557,25 @@ document.addEventListener("click", async (e) => {
         "接入监控数据",
         "<p>前往「数据源与采集」配置运行模式。API 使用部署时授权的地址。本地配置放入 prom-config 目录，支持只读自动发现，选择需要登记的目标后预览并发布。</p><h3>离线导入</h3><p>项目与域名 → 导入配置，粘贴脱敏的 static_configs 或 file_sd 目标列表。只导入资产标签，无历史数据。</p><h3>启用独立检查</h3><p>选择「项目与域名 → 添加域名」并勾选授权。高级资产检查另需 ATLAS_ALLOW_FILE 和 ATLAS_CHECKS。操作说明见 README。</p>",
       );
-    if(action.startsWith("intel"))await intelAction(action,id);
+    if (action.startsWith("scan") && action !== "scan") await scanAction(action, id);
+    if (action.startsWith("intel")) await intelAction(action, id);
     if (action === "findings")
       modal(
         "接入已有安全报告",
         "<p>由授权的资产清单或审计系统向 POST /ingest/findings 提交 records 数组，使用独立 FINDINGS_TOKEN。记录需包含已登记的 asset_id、cve、component、severity 和 status。支持疑似、确认、修复三种状态。可附加已脱敏的 request 摘要，关联审计编号、方法、URI 与响应码。也可在公告详情中「关联资产」并填写请求证据。</p>",
       );
     if (/^sec[A-Z]/.test(action)) await securityAction(action, id);
+    if (action.startsWith("v3")) await v3Action(action, id);
     if (action === "accessImport") importAccess();
     if (action === "accessHelp") accessHelp();
     if (action === "accessAll") {
       page = 0;
       tabIndex = 8;
+      render();
+    }
+    if (action === "openAudit") {
+      page = 10;
+      secTabs[10] = "nginx";
       render();
     }
     if (action === "edge")
@@ -1403,19 +1628,7 @@ document.addEventListener("click", async (e) => {
     }
     if (action === "detail")
       await detail(state.assets.find((a) => a.id === id));
-    if (action === "event")
-      modal(
-        "告警事件",
-        "<pre>" +
-          esc(
-            JSON.stringify(
-              state.events.find((r) => r.id === +id),
-              null,
-              2,
-            ),
-          ) +
-          "</pre>",
-      );
+    if (action === "event") eventDetail(state.events.find((r) => r.id === +id));
     if (action === "import")
       modal(
         "导入静态目标",
@@ -1464,18 +1677,38 @@ document.addEventListener("click", async (e) => {
 enter().catch((e) => {
   if (!e.message.includes("会话")) toast(e.message);
 });
+function openPage(next) {
+  page = next;
+  if (page === 0) tabIndex = 0;
+  if (page === 1) domainQuery = "";
+  $("#shell").classList.remove("menuOpen");
+}
+addEventListener("popstate", () => {
+  const next = slugs.indexOf(location.hash.slice(1));
+  if (!me || me.rotate || next < 0 || next === page) return;
+  dlg.close();
+  openPage(next);
+  filters = {};
+  render();
+});
+// A dialog holds the version it was opened with, so nothing is reloaded behind it.
+const idle = () => me && !me.rotate && state && !dlg.open && !document.hidden;
+dlg.addEventListener("close", () => {
+  const notes = live.stale;
+  live.stale = null;
+  if (notes && me) reload().then(() => toast(notes)).catch(() => {});
+});
 setInterval(() => {
-  if (
-    me &&
-    !me.rotate &&
-    !dlg.open &&
-    !document.hidden &&
-    !document.querySelector(
-      "input:focus,select:focus,[name=selected]:checked,[name=candidate]:checked",
-    )
-  )
+  if (idle()) {
     reload().catch((e) => toast(e.message));
+    if (!live.active.length) followScans();
+  }
 }, 30000);
+document.addEventListener("visibilitychange", () => {
+  if (!idle()) return;
+  if (Date.now() - readAt > 30000) reload().catch(() => {});
+  followScans();
+});
 
 const modes = {
   standalone: "独立运行",
@@ -1494,16 +1727,16 @@ function sourcePanel(s) {
     d = src.discovery,
     candidates = d.candidates || [];
   const admin = me.role === "admin";
-  const live = Date.now() / 1000 - s.worker < 15;
+  const running = workerLive();
   const tags =
     badge(modes[o.mode], "blue") +
     badge(
-      !live
+      !running
         ? "调度未连接"
         : src.ack === o.version
           ? "配置已生效"
           : "等待调度读取",
-      live && src.ack === o.version ? "green" : "amber",
+      running && src.ack === o.version ? "green" : "amber",
     );
   let out =
     '<div class="info line"><div class="actions">' +
@@ -1530,7 +1763,11 @@ function sourcePanel(s) {
             s.prom.error ? "red" : s.prom.ts ? "green" : "amber",
           )
         : badge("未启用")) +
-      '</div><div class="sourcebox"><b>Atlas 本地检查</b><p>项目域名 " + (s.siteChecks?"运行中":"已暂停") + "　·　高级检查 " + (s.checks?"运行中":"已暂停") + "</p>' +
+      '</div><div class="sourcebox"><b>Atlas 本地检查</b><p>项目域名 ' +
+      (s.siteChecks ? "运行中" : "已暂停") +
+      "　·　高级检查 " +
+      (s.checks ? "运行中" : "已暂停") +
+      "</p>" +
       badge(
         src.local
           ? "按已发布清单运行"
@@ -1542,7 +1779,8 @@ function sourcePanel(s) {
       "</div></div></div>",
     s.configured && canEdit() ? btn("同步指标", "sync") : "",
   );
-  if (!admin) return out + "<p>数据源设置与清单审核仅管理员可用。</p>";
+  if (!admin)
+    return out + '<p class="muted">数据源设置与清单审核仅管理员可用。</p>';
   let info =
     '<div class="pad"><p>' +
     esc(methods[o.method]) +
@@ -1578,7 +1816,7 @@ function sourcePanel(s) {
       [
         mark
           ? "状态"
-          : '<input type="checkbox" id="select-candidates" aria-label="全选待登记目标">',
+          : '<input type="checkbox" data-own id="select-candidates" aria-label="全选待登记目标">',
         "目标",
         "Job",
         "项目",
@@ -1591,13 +1829,14 @@ function sourcePanel(s) {
           ? badge("已登记", "green")
           : mark
             ? "—"
-            : '<input type="checkbox" name="candidate" aria-label="选择待登记目标" value="' +
+            : '<input type="checkbox" data-own name="candidate" aria-label="选择待登记目标" value="' +
               esc(r.id) +
               '">',
         ...[r.target, r.job, r.project, r.category, r.env, r.idc].map((v) =>
           esc(v || "—"),
         ),
       ]),
+      candidates.map((r) => r.id),
     );
   } else if (o.method !== "off" && !src.pending && !d.error)
     info += empty(

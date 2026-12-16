@@ -62,6 +62,18 @@ function newProject(editing = false) {
     },
   );
 }
+function healthTarget(a) {
+  return a.managed ? a.target.replace(/\/$/, "") + (a.health_path || "/") : a.target;
+}
+function healthField(value, locked = false, batch = false) {
+  return '<label class="full">' + (batch ? "统一健康检查路径" : "健康检查路径") +
+    '<input name="health_path" maxlength="512" autocomplete="off" list="healthPaths" placeholder="/health 或 /version.txt" value="' +
+    esc(value) + '"' + (locked ? " readonly" : "") + '></label>' +
+    '<datalist id="healthPaths"><option value="/">根路径</option><option value="/health">后端健康接口</option><option value="/version.txt">前端版本文件</option></datalist>' +
+    '<p class="full muted">' + (locked ? "已授权的路径需由管理员修改。" :
+      "填写以 / 开头的路径，例如 /health 或 /version.txt。留空使用 /。") +
+    "HTTP 2xx 和 404 均计为在线，保留实际状态码。</p>";
+}
 function domainModal(batch = false, asset = null) {
   const names = projectChoices(),
     selected =
@@ -96,11 +108,12 @@ function domainModal(batch = false, asset = null) {
     '" value="' +
     esc(asset?.name) +
     '"></label>';
+  html += healthField(asset?.health_path || "/", !admin && asset?.approved, batch);
   if (admin)
     html +=
       '<label class="check full enrollment"><input type="checkbox" name="authorize" ' +
       (asset?.approved ? "checked" : "") +
-      ">我已获授权，允许定期检查以上域名的首页</label>";
+      ">我已获授权，允许定期访问以上域名的健康检查路径</label>";
   const hint = !admin
     ? "运维员可登记域名，定期检查需管理员授权。"
     : !state.siteAllowed
@@ -124,6 +137,7 @@ function domainModal(batch = false, asset = null) {
         revision: state.revision,
         id: asset?.id,
         domains: v.domains,
+        health_path: v.health_path,
         note: v.note,
         authorize: admin ? !!v.authorize : undefined,
       });
@@ -132,15 +146,14 @@ function domainModal(batch = false, asset = null) {
       domainQuery = "";
       dlg.close();
       await reload();
-      if (v.authorize && state.siteChecks && result.ids?.length) {
-        api("probe-now", { ids: result.ids.slice(0, 50) }).catch(() => {});
-        for (const aid of result.ids.slice(0, 10))
-          api("baseline-scan", { id: aid, layer: "all" }).catch(() => {});
-      }
+      const started =
+        v.authorize && state.siteChecks && asset?.enabled !== false
+          ? "，已设置健康检查 " + (v.health_path || "/")
+          : "";
       toast(
         (asset ? "已保存" : "已添加 " + result.count + " 个域名") +
           (result.skipped ? "，跳过 " + result.skipped + " 个重复项" : "") +
-          (v.authorize && state.siteChecks ? "，已自动启动全局扫描（L3–L7 / K8s / IP边界）" : ""),
+          started,
       );
     },
   );
@@ -149,7 +162,7 @@ function domainModal(batch = false, asset = null) {
     if (grant && state.siteChecks) {
       grant.onchange = () => {
         $("#modal footer .primary").textContent = grant.checked
-          ? "保存并开始扫描"
+          ? "保存并检查"
           : batch
             ? "仅导入域名"
             : "仅保存域名";
@@ -164,7 +177,7 @@ function domainModal(batch = false, asset = null) {
       switcher.onclick = () => {
         const v = values($("#modal"));
         domainModal(true);
-        for (const name of ["project", "newName", "domains", "note"])
+        for (const name of ["project", "newName", "domains", "note", "health_path"])
           $("#modal").elements[name].value = v[name] || "";
         $("#modal").elements.project.onchange();
         if (v.authorize && $("#modal").elements.authorize) {
@@ -199,29 +212,61 @@ function projectHealth(r) {
   if (!r.approved) return badge("仅登记");
   if (!state.siteAllowed) return badge("部署未启用", "amber");
   if (!state.siteChecks) return badge("采集已暂停", "amber");
-  if (Date.now() / 1000 - state.worker > 15) return badge("等待调度", "amber");
+  if (!workerLive()) return badge("等待调度", "amber");
   return !r.ts ? badge("等待首检", "blue") : health(r);
+}
+// Scans run one after another, so each batch is limited and the rest reported.
+async function startScans(ids, layer) {
+  const batch = ids.slice(0, 50),
+    r = await api("baseline-scan", { ids: batch, layer });
+  if (r.accepted.length)
+    api("probe-now", r.accepted.length === 1 ? { id: r.accepted[0].asset_id } : { ids: r.accepted.map((x) => x.asset_id) })
+      .then((p) => trackProbes(r.accepted.map((x) => x.asset_id), p.ts))
+      .catch(() => {});
+  followScans();
+  const name = (id) =>
+    state.assets.find((a) => a.id === id)?.target.replace(/^https?:\/\/|\/$/g, "") || id;
+  return (
+    "已加入扫描队列 " +
+    r.accepted.length +
+    " 个" +
+    (r.rejected.length
+      ? "，未启动 " +
+        r.rejected.length +
+        " 个（" +
+        r.rejected
+          .slice(0, 2)
+          .map((x) => name(x.asset_id) + "：" + x.error)
+          .join("；") +
+        (r.rejected.length > 2 ? " 等" : "") +
+        "）"
+      : "") +
+    (ids.length > batch.length
+      ? "，每批最多 50 个，其余 " + (ids.length - batch.length) + " 个请稍后再提交"
+      : "")
+  );
 }
 function showDomains() {
   const list = state.assets.filter(
     (r) =>
       (!currentProject || r.project === currentProject) &&
-      [r.target, r.name, r.project, r.idc]
+      [r.target, r.health_path, r.name, r.project, r.idc]
         .join(" ")
         .toLowerCase()
         .includes(domainQuery.toLowerCase()),
   );
   $("#domainCount").textContent = list.length + " 条";
   const write = canEdit();
-  $("#list").innerHTML = list.length
+  patch($("#list"), list.length
     ? table(
         [
           ...(write
             ? [
-                '<input type="checkbox" id="allDomains" aria-label="全选本地资产">',
+                '<input type="checkbox" data-own id="allDomains" aria-label="全选本地资产">',
               ]
             : []),
           "域名 / 实例",
+          "健康检查路径",
           "备注",
           "项目",
           "状态",
@@ -234,7 +279,7 @@ function showDomains() {
           ...(write
             ? [
                 r.id.startsWith("a-")
-                  ? '<input type="checkbox" name="selected" aria-label="选择域名" value="' +
+                  ? '<input type="checkbox" data-own name="selected" aria-label="选择域名" value="' +
                     r.id +
                     '">'
                   : "—",
@@ -247,9 +292,15 @@ function showDomains() {
             r.managed ? "secOpen" : "detail",
             r.id,
           ),
+          r.managed ? (write ? link(r.health_path || "/", "edit", r.id) : esc(r.health_path || "/")) : "—",
           esc(r.name || "—"),
           esc(r.project || "未分组"),
-          projectHealth(r),
+          projectHealth(r) +
+            '<div class="scanSlot" data-keep="slot-' +
+            esc(r.id) +
+            '" data-asset="' +
+            esc(r.id) +
+            '"></div>',
           r.managed && !r.approved
             ? "—"
             : r.kind === "observe"
@@ -261,22 +312,25 @@ function showDomains() {
           tm(r.ts),
           ...(write
             ? [
-                (r.managed
-                  ? btn("全局扫描", "secStart", r.id, "primary quickScan") +
-                    ' <select class="layerPick" aria-label="指定层扫描" data-asset-id="' +
-                    esc(r.id) +
-                    '"><option value="">按层扫描…</option><option value="network">L3/L4 网络与TLS</option><option value="platform">L5 系统与环境</option><option value="k8s">Kubernetes 专项</option><option value="runtime">L6 中间件与框架</option><option value="web">L7 Web 安全</option><option value="cdn">CDN / IP 伪造边界</option></select>　' +
-                    link("结果", "secOpen", r.id) +
-                    "　" +
-                    link("详情", "detail", r.id) +
-                    "　"
-                  : canProbe(r)
-                    ? link("立即探测", "probeOne", r.id) + "　"
-                    : "") +
-                  link(r.id.startsWith("p-") ? "分组" : "编辑", "edit", r.id),
+                '<div class="rowOps">' +
+                  (r.managed
+                    ? (canProbe(r) ? link("立即检查", "probeOne", r.id) : "") +
+                      btn("全局扫描", "secStart", r.id, "primary small") +
+                      '<select class="layerPick" aria-label="指定层扫描" data-asset-id="' +
+                      esc(r.id) +
+                      '"><option value="">按层…</option>' +
+                      selectItems(scanLayers, "") +
+                      "</select>" +
+                      link("详情", "detail", r.id)
+                    : canProbe(r)
+                      ? link("立即探测", "probeOne", r.id)
+                      : "") +
+                  link(r.id.startsWith("p-") ? "分组" : "编辑", "edit", r.id) +
+                  "</div>",
               ]
             : []),
         ]),
+        list.map((r) => r.id),
       )
     : empty(
         domainQuery
@@ -292,36 +346,17 @@ function showDomains() {
             ? btn("添加域名", "addDomain", "", "primary")
             : btn("新建项目", "newProject", "", "primary")
           : "",
-      );
+      ));
+  drawSlots();
   if ($("#allDomains"))
     $("#allDomains").onchange = (e) =>
       all("[name=selected]").forEach((x) => (x.checked = e.target.checked));
   all(".layerPick").forEach((sel) => {
-    sel.onchange = async () => {
-      const layer = sel.value,
-        assetId = sel.dataset.assetId;
+    sel.onchange = () => {
+      const layer = sel.value;
       sel.value = "";
-      if (!layer || !assetId) return;
-      const asset = state.assets.find((x) => x.id === assetId);
-      if (!asset) return;
-      if (!asset.approved) {
-        if (me.role !== "admin") throw Error("请管理员先授权该域名");
-        await api("domains", {
-          project: asset.project,
-          id: asset.id,
-          note: asset.name || "",
-          revision: state.revision,
-          authorize: true,
-        });
-        state = await api("state");
-      }
-      await api("baseline-scan", { id: assetId, layer });
-      secProject = asset.project;
-      secAsset = assetId;
-      secWait = { id: assetId, previous: asset.ts || 0, start: Date.now() };
-      page = 9;
-      render();
-      toast("已启动指定层级扫描，正在实时刷新结果…");
+      if (layer)
+        startScan(sel.dataset.assetId, layer).catch((e) => toast(e.message));
     };
   });
 }
@@ -338,8 +373,8 @@ function projectPage() {
       btn("批量导入", "bulkDomain") +
       btn(icon(7) + " 添加域名", "addDomain", "", "primary")
     : "";
-  $("#title .actions").innerHTML = actions;
-  $("#content").innerHTML =
+  titleActions(actions);
+  mount($("#content"), "1",
     '<section class="panel projectBar"><div class="line"><div class="actions">' +
     icon(8, 23) +
     projectMenu(currentProject) +
@@ -365,7 +400,7 @@ function projectPage() {
     "</div></section>" +
     (managed.length && !state.siteChecks
       ? '<div class="info line">已授权的域名正在等待独立检查启用。' +
-        link("查看采集配置", "sourcePage") +
+        link("查看采集配置", "page", 6) +
         "</div>"
       : "") +
     panel(
@@ -374,13 +409,13 @@ function projectPage() {
         esc(domainQuery) +
         '">' +
         (canEdit()
-          ? (managed.length ? btn("开始扫描选中/已授权", "secBatchScan", "", "primary") : "") +
+          ? (managed.length ? btn("扫描选中或全部已授权", "secBatchScan", "", "primary") : "") +
             (me.role === "admin" ? link("定期检查", "batchGrant") : "") +
             link("批量启用", "enable") +
             link("停用", "disable") +
             link("删除", "delete")
           : "") +
-        '</div><div id="list"></div>',
+        "</div>" + keep("list"),
       (canEdit() ? link("高级资产", "new") + link("导入配置", "import") : "") +
         '<a href="/api/export" class="link">导出配置</a>',
     ) +
@@ -390,7 +425,7 @@ function projectPage() {
     (state.revision === state.ack ? "调度已读取" : "等待调度读取") +
     "</span><span>域名检查 · " +
     (state.siteChecks ? "已开启" : "已暂停") +
-    "</span></div>";
+    "</span></div>");
   $("#projectSelect").onchange = (e) => {
     currentProject = e.target.value;
     domainQuery = "";
@@ -416,9 +451,10 @@ function batchGrant() {
     "定期检查 · " + project,
     "<p>已选 " +
       ids.length +
-      " 个域名。检查仅访问首页。已停用的域名需要另行启用。</p><pre>" +
-      records.map((a) => esc(a.target)).join("\n") +
-      '</pre><label>操作<select name="permission" required><option value="">请选择</option><option value="grant">我已获授权，允许定期检查</option><option value="remove">撤销授权，仅登记</option></select></label>',
+      " 个域名。默认保留各自的健康检查路径，已停用的域名需另行启用。</p><pre>" +
+      records.map((a) => esc(healthTarget(a))).join("\n") +
+      '</pre><label>统一修改健康检查路径（选填）<input name="health_path" maxlength="512" placeholder="留空保留原路径，例如 /health"></label>' +
+      '<label>操作<select name="permission" required><option value="">请选择</option><option value="grant">我已获授权，允许定期检查</option><option value="remove">撤销授权，仅登记</option></select></label>',
     "确认",
     (v) =>
       save("domains", {
@@ -426,6 +462,7 @@ function batchGrant() {
         revision: state.revision,
         ids,
         authorize: v.permission === "grant",
+        health_path: v.permission === "grant" && v.health_path ? v.health_path : undefined,
       }),
   );
 }
