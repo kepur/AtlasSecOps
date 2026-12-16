@@ -1,23 +1,23 @@
-"""Label advisory metadata and imported inventory evidence. No endpoint discovery."""
+"""OSI-aligned 4-layer security taxonomy for vulnerability intelligence and baseline checks."""
 
 import re
 
 LAYERS = [
     (
         "network",
-        "网络与端口",
+        "L3/L4 · 网络与传输层",
         {
-            "dns": "DNS",
-            "port": "TCP / 端口",
-            "tls": "TLS / 证书",
-            "cdn": "CDN / 代理链",
+            "dns": "DNS 解析",
+            "port": "TCP / 系统端口",
+            "tls": "TLS / 证书协议",
+            "cdn": "CDN / 代理链与 IP",
         },
     ),
     (
         "platform",
-        "系统与容器",
+        "L5 · 系统、容器与环境层",
         {
-            "os": "操作系统",
+            "os": "操作系统 / 内核",
             "k8s": "Kubernetes",
             "container": "容器运行时",
             "env": "环境配置 / .env",
@@ -25,42 +25,65 @@ LAYERS = [
     ),
     (
         "runtime",
-        "中间件与框架",
+        "L6 · 中间件与服务器层",
         {
-            "nginx": "Nginx",
+            "nginx": "Nginx / OpenResty",
+            "webserver": "Web 服务器漏洞",
             "java": "Java / Spring",
-            "server": "Web 服务器",
+            "plugin": "Web 插件 / 组件",
             "data": "数据库 / 缓存",
         },
     ),
     (
         "web",
-        "Web 与 API",
-        {"xss": "XSS", "sqli": "SQL 注入", "access": "访问控制", "api": "API 安全"},
+        "L7 · Web 应用与注入层",
+        {
+            "sqli": "SQL 注入攻击",
+            "xss": "跨站攻击 (XSS)",
+            "cmdi": "命令注入 / RCE",
+            "traversal": "路径穿越攻击",
+            "rfi": "远程 / 本地文件包含",
+            "download": "非法下载 / 备份泄露",
+            "info_leak": "服务器信息泄露",
+            "http_proto": "HTTP 协议违背",
+            "access": "访问控制 / 越权",
+            "api": "API / GraphQL / JWT",
+        },
     ),
 ]
+
 PATTERNS = {
     k: re.compile(pattern, re.IGNORECASE)
     for k, pattern in {
         "dns": r"\b(dns|dnssec|bind 9)\b|域名解析",
-        "port": r"\b(tcp|udp|port|openssh)\b|端口",
+        "port": r"\b(tcp|udp|port|openssh|ssh|rdp|smb|ftp|telnet)\b|端口",
         "tls": r"\b(tls|ssl|openssl|x\.509|certificate)\b|证书",
-        "cdn": r"\b(cdn|xff|x-forwarded-for|reverse proxy|cloudflare)\b|代理链",
-        "os": r"\b(linux|kernel|windows|debian|ubuntu|red hat|macos|freebsd)\b|操作系统|内核",
-        "k8s": r"\b(k8s|kubernetes|kubelet|kube-apiserver|ingress-nginx)\b",
+        "cdn": r"\b(cdn|xff|x-forwarded-for|reverse proxy|cloudflare|real_ip)\b|代理链|IP\s*伪造",
+        "os": r"\b(linux|kernel|windows|debian|ubuntu|red hat|macos|freebsd|centos|alpine)\b|操作系统|内核",
+        "k8s": r"\b(k8s|kubernetes|kubelet|kube-apiserver|ingress-nginx|helm|etcd)\b",
         "container": r"\b(containerd|runc|docker|container|cri-o|podman)\b|容器",
-        "env": r"\.env\b|environment variable|环境变量|环境配置",
+        "env": r"\.env\b|environment variable|dotenv|环境变量|环境配置",
         "nginx": r"\b(nginx|openresty)\b",
-        "java": r"\b(java|jdk|jre|jvm|openjdk|tomcat|spring|struts|log4j|jetty|jakarta)\b",
-        "server": r"\b(httpd|apache http server|iis|caddy|tomcat|jetty)\b",
-        "data": r"\b(mysql|postgresql|mariadb|redis|mongodb|memcached|sqlite)\b",
-        "xss": r"\bxss\b|cross[- ]site scripting|跨站脚本|CWE-79\b",
+        "webserver": r"\b(httpd|apache http server|iis|caddy|tomcat|jetty|lighttpd|weblogic|websphere|web server)\b|Web\s*服务器",
+        "java": r"\b(java|jdk|jre|jvm|openjdk|tomcat|spring|struts|log4j|jetty|jakarta|shiro|fastjson|druid)\b",
+        "plugin": r"\b(wordpress|plugin|drupal|joomla|swagger|knife4j|phpmyadmin|grafana|jenkins)\b|插件|组件",
+        "data": r"\b(mysql|postgresql|mariadb|redis|mongodb|memcached|sqlite|elasticsearch|kafka)\b",
         "sqli": r"\bsqli\b|sql[- ]?injection|SQL\s*注入|CWE-89\b",
-        "access": r"access control|authorization|authentication|privilege escalation|访问控制|越权|身份验证",
-        "api": r"\b(api|graphql|restful|oauth|jwt)\b|接口安全",
+        "xss": r"\bxss\b|cross[- ]site scripting|跨站脚本|跨站攻击|CWE-79\b",
+        "cmdi": r"\b(rce|command injection|os command|remote code execution|code execution)\b|命令注入|远程代码执行|CWE-78\b",
+        "traversal": r"\b(path traversal|directory traversal|dot-dot-slash)\b|路径穿越|目录遍历|CWE-22\b",
+        "rfi": r"\b(rfi|lfi|remote file inclusion|local file inclusion|file inclusion)\b|文件包含|CWE-98\b",
+        "download": r"\b(arbitrary file download|backup exposure|source code disclosure|\.sql\b|\.bak\b)\b|非法下载|备份泄露",
+        "info_leak": r"\b(information disclosure|sensitive data exposure|server version|stack trace|directory listing|actuator)\b|信息泄露|信息暴露|CWE-200\b",
+        "http_proto": r"\b(http request smuggling|crlf|http response splitting|trace method|protocol violation)\b|HTTP\s*协议|请求走私|CWE-444\b",
+        "access": r"access control|authorization|authentication|privilege escalation|idor|ssrf|csrf|访问控制|越权|身份验证",
+        "api": r"\b(api|graphql|restful|oauth|jwt|openapi)\b|接口安全",
     }.items()
 }
+
 TAGS = {k: v for _, _, tags in LAYERS for k, v in tags.items()}
+LAYER_BY_TAG = {k: layer for layer, _, tags in LAYERS for k in tags}
+LAYER_NAMES = {layer: title for layer, title, _ in LAYERS}
 
 
 def classify(db, ref):
@@ -106,6 +129,36 @@ def labels(db, items):
         item["tags"] = [k for k, _ in data]
         item["manualTags"] = [k for k, m in data if m]
     return items
+
+
+def tag_counts(db, project=""):
+    where = ""
+    args = []
+    if project:
+        where = "JOIN exposure e USING(ref) WHERE e.project=?"
+        args.append(project)
+    by_tag = {
+        tag: n
+        for tag, n in db.execute(
+            f"SELECT t.tag, COUNT(DISTINCT t.ref) FROM intel_tags t {where} GROUP BY t.tag",
+            args,
+        )
+    }
+    by_layer = {}
+    for layer, _, tags in LAYERS:
+        placeholders = ",".join("?" for _ in tags)
+        if project:
+            cnt = db.execute(
+                f"SELECT COUNT(DISTINCT t.ref) FROM intel_tags t JOIN exposure e USING(ref) WHERE e.project=? AND t.tag IN ({placeholders})",
+                [project, *tags.keys()],
+            ).fetchone()[0]
+        else:
+            cnt = db.execute(
+                f"SELECT COUNT(DISTINCT ref) FROM intel_tags WHERE tag IN ({placeholders})",
+                list(tags.keys()),
+            ).fetchone()[0]
+        by_layer[layer] = cnt
+    return {"tags": by_tag, "layers": by_layer}
 
 
 def scope(db, project="", asset=""):

@@ -1,0 +1,46 @@
+[
+  {
+    "sandbox": true,
+    "project": "测试",
+    "domain": "stage.example.org",
+    "name": "搜索接口",
+    "method": "POST",
+    "path": "/api/search",
+    "query": {
+      "lang": "zh"
+    },
+    "json": {
+      "keyword": "shirt",
+      "filters": {
+        "page": 1
+      }
+    },
+    "headers": {
+      "Authorization": "Bearer ${ATLAS_LAB_TOKEN}"
+    },
+    "login": {
+      "method": "POST",
+      "path": "/api/login",
+      "form": {
+        "username": "test-user",
+        "password": "${ATLAS_LAB_PASSWORD}"
+      }
+    },
+    "ip": {
+      "enabled": true,
+      "uri_params": [
+        "ip",
+        "client_ip",
+        "real_ip"
+      ],
+      "cdn_hosts": [
+        "edge-stage.example.net"
+      ]
+    },
+    "params": [
+      "query.lang",
+      "json.keyword",
+      "json.filters.page"
+    ]
+  }
+]

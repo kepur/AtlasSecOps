@@ -256,6 +256,7 @@ def catalog(db, args):
         "page": page,
         "items": layers.labels(db, items),
         "layers": layers.LAYERS,
+        "layerCounts": layers.tag_counts(db, project),
         "sync": status(db),
         "projects": [
             r[0]

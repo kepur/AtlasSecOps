@@ -9,3 +9,4 @@ prom-config/*
 !prom-config/.gitkeep
 deploy/allow.txt
 deploy/test-routes.json
+deploy/lab-probes.json

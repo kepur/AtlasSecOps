@@ -132,10 +132,15 @@ function domainModal(batch = false, asset = null) {
       domainQuery = "";
       dlg.close();
       await reload();
+      if (v.authorize && state.siteChecks && result.ids?.length) {
+        api("probe-now", { ids: result.ids.slice(0, 50) }).catch(() => {});
+        if (result.ids.length === 1)
+          api("baseline-scan", { id: result.ids[0], layer: "all" }).catch(() => {});
+      }
       toast(
         (asset ? "已保存" : "已添加 " + result.count + " 个域名") +
           (result.skipped ? "，跳过 " + result.skipped + " 个重复项" : "") +
-          (v.authorize && state.siteChecks ? "，首轮扫描已交给调度器" : ""),
+          (v.authorize && state.siteChecks ? "，已触发立即扫描与四层基线核查" : ""),
       );
     },
   );
@@ -235,16 +240,13 @@ function showDomains() {
                   : "—",
               ]
             : []),
-          (write && r.managed
-            ? btn("开始扫描", "secStart", r.id, "primary quickScan") + " "
-            : "") +
-            link(
-              r.managed
-                ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
-                : r.target,
-              r.managed ? "secOpen" : "detail",
-              r.id,
-            ),
+          link(
+            r.managed
+              ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
+              : r.target,
+            r.managed ? "secOpen" : "detail",
+            r.id,
+          ),
           esc(r.name || "—"),
           esc(r.project || "未分组"),
           projectHealth(r),
@@ -260,7 +262,9 @@ function showDomains() {
           ...(write
             ? [
                 (r.managed
-                  ? link("扫描记录", "secOpen", r.id) +
+                  ? btn("开始扫描", "secStart", r.id, "primary quickScan") +
+                    "　" +
+                    link("扫描记录", "secOpen", r.id) +
                     "　" +
                     link("详情", "detail", r.id) +
                     "　"
@@ -340,7 +344,8 @@ function projectPage() {
         esc(domainQuery) +
         '">' +
         (canEdit()
-          ? (me.role === "admin" ? link("定期检查", "batchGrant") : "") +
+          ? (managed.length ? btn("开始扫描选中/已授权", "secBatchScan", "", "primary") : "") +
+            (me.role === "admin" ? link("定期检查", "batchGrant") : "") +
             link("批量启用", "enable") +
             link("停用", "disable") +
             link("删除", "delete")

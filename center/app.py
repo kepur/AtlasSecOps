@@ -18,10 +18,12 @@ import intel_feeds
 import intelligence
 import ip_audit
 import journal
+import lab_probes
 import layers
 import nginx_audit
 import projects
 import reports
+import scanner_results
 import sources
 from notifications import (
     LEGACY,
@@ -69,6 +71,7 @@ MACHINE = {
     "/ingest/findings": "FINDINGS_TOKEN",
     "/metrics": "METRICS_TOKEN",
     "/ingest/edge": "EDGE_TOKEN",
+    "/ingest/scanner": "SCANNER_TOKEN",
 }
 
 
@@ -165,6 +168,8 @@ def authorize():
                     "/api/assessment",
                     "/api/access/import",
                     "/api/ip-audit/import",
+                    "/api/scanner-import",
+                    "/api/scanner-review",
                 },
                 "approver": {"/api/review", "/api/ip-review"},
             }
@@ -394,6 +399,17 @@ def security():
             ]
         except projects.InputError as e:
             error = str(e)
+        lab_defs = []
+        lab_error = ""
+        try:
+            lab_defs = [
+                p
+                for p in lab_probes.public_profiles(db)
+                if (not project or p["project"] == project)
+                and (not key or p["asset_id"] == key)
+            ]
+        except projects.InputError as e:
+            lab_error = str(e)
         return jsonify(
             risks=journal.assessments(db, project, key),
             layers=layers.LAYERS,
@@ -409,13 +425,22 @@ def security():
             baselineScans=baseline_audit.history(db, project, key),
             nginxAudits=nginx_audit.history(db),
             nginxSample=nginx_audit.SAMPLE_CONF,
+            labProfiles=lab_defs,
+            labError=lab_error,
+            labRuns=lab_probes.history(db, start, end, project, key),
+            scannerResults=scanner_results.history(db, project, key),
         )
 
 
 @app.post("/api/baseline-scan")
 def run_baseline_scan():
+    b = body()
     with database(True) as db:
-        return jsonify(baseline_audit.enqueue_scan(db, g.actor, body().get("id", "")))
+        return jsonify(
+            baseline_audit.enqueue_scan(
+                db, g.actor, b.get("id", ""), b.get("layer", "all")
+            )
+        )
 
 
 @app.post("/api/nginx-audit")
@@ -452,6 +477,46 @@ def trial():
         if "cancel" in b:
             return jsonify(endpoint_trials.cancel(db, g.actor, int(b["cancel"])))
         return jsonify(endpoint_trials.submit(db, g.actor, b))
+
+
+@app.post("/api/lab-probes")
+def lab_probe():
+    b = body()
+    with database(True) as db:
+        if "cancel" in b:
+            return jsonify(lab_probes.cancel(db, g.actor, int(b["cancel"])))
+        return jsonify(lab_probes.submit(db, g.actor, b))
+
+
+@app.post("/api/scanner-import")
+def scanner_import():
+    b = body()
+    with database(True) as db:
+        return jsonify(
+            scanner_results.ingest(
+                db, g.actor, b.get("engine"), b.get("content")
+            )
+        )
+
+
+@app.post("/api/scanner-review")
+def scanner_review():
+    b = body()
+    with database(True) as db:
+        return jsonify(
+            scanner_results.review(db, g.actor, b.get("id"), b.get("status"))
+        )
+
+
+@app.post("/ingest/scanner")
+def ingest_scanner():
+    b = body()
+    with database(True) as db:
+        return jsonify(
+            scanner_results.ingest(
+                db, "scanner-ingest", b.get("engine"), b.get("content")
+            )
+        )
 
 
 @app.post("/ingest/findings")

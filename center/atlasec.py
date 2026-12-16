@@ -535,13 +535,20 @@ def cmd_start(prefix: Path, conf_path: Path, app_dir: Path, foreground: bool) ->
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    deadline = time.monotonic() + 10.0
+    host, port = cfg["bind"].rsplit(":", 1)
+    probe_host = "127.0.0.1" if host == "0.0.0.0" else ("[::1]" if host == "[::]" else host)
+    url = f"http://{probe_host}:{port}/"
+    deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             print(f"atlasec: failed to start (exit {proc.returncode}), check {prefix}/logs/atlasec.log", file=sys.stderr)
             return 1
         if read_pid(run_dir / "web.pid") and read_pid(run_dir / "worker.pid"):
-            break
+            try:
+                with urllib.request.urlopen(url, timeout=1):
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError):
+                pass
         time.sleep(0.2)
     print(f"atlasec: started (http://{cfg['bind']})")
     return 0
@@ -607,10 +614,10 @@ def cmd_status(prefix: Path, conf_path: Path, app_dir: Path) -> int:
             probe_host = "127.0.0.1" if host == "0.0.0.0" else ("[::1]" if host == "[::]" else host)
             url = f"http://{probe_host}:{port}/"
             try:
-                with urllib.request.urlopen(url, timeout=2) as resp:
+                with urllib.request.urlopen(url, timeout=5) as resp:
                     print(f"endpoint:   {url} (HTTP {resp.status})")
-            except urllib.error.URLError as exc:
-                print(f"endpoint:   {url} (unreachable: {exc.reason})")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                print(f"endpoint:   {url} (unreachable: {exc})")
         except Exception as exc:
             print(f"config err: {exc}")
     return 0 if (web_pid and worker_pid) else 1

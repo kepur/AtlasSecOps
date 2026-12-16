@@ -41,7 +41,7 @@ mkdir -p "$PKG_ROOT/app/deploy" "$PKG_ROOT/wheels" "$OUT_DIR"
 
 cp "$CENTER_DIR"/*.py "$CENTER_DIR/schema.sql" "$CENTER_DIR/requirements.txt" "$PKG_ROOT/app/"
 cp -R "$CENTER_DIR/static" "$PKG_ROOT/app/static"
-cp "$SCRIPT_DIR/allow.txt" "$SCRIPT_DIR/atlasec.conf.example" "$SCRIPT_DIR/atlasec.service" "$PKG_ROOT/app/deploy/"
+cp "$SCRIPT_DIR/allow.txt" "$SCRIPT_DIR/atlasec.conf.example" "$SCRIPT_DIR/atlasec.service" "$SCRIPT_DIR/lab-probes.example.json" "$SCRIPT_DIR/test-routes.example.json" "$PKG_ROOT/app/deploy/"
 cp "$SCRIPT_DIR/install.sh" "$PKG_ROOT/install.sh"
 chmod 0755 "$PKG_ROOT/install.sh"
 

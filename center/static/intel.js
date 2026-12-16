@@ -164,6 +164,46 @@ async function intelPage() {
         .join("") +
       "</div>" +
       panel(
+        "OSI 四层安全分类导航",
+        '<div class="subtabs">' +
+          btn(
+            "全部层级 (" + s.total + ")",
+            "intelLayer",
+            "",
+            !intelQuery.layer ? "chosen" : "",
+          ) +
+          d.layers
+            .map(([k, title]) =>
+              btn(
+                esc(title) + " (" + (d.layerCounts?.layers?.[k] || 0) + ")",
+                "intelLayer",
+                k,
+                intelQuery.layer === k ? "chosen" : "",
+              ),
+            )
+            .join("") +
+          '</div><div class="secTags">' +
+          Object.entries(available)
+            .map(([tk, tv]) =>
+              btn(
+                esc(tv) + " (" + (d.layerCounts?.tags?.[tk] || 0) + ")",
+                "intelTagChip",
+                tk,
+                intelQuery.tag === tk ? "riskTag" : "",
+              ),
+            )
+            .join("") +
+          "</div>",
+        canEdit()
+          ? btn(
+              "按层发起基线核查",
+              "intelScanLayer",
+              intelQuery.layer || "all",
+              "primary",
+            )
+          : "",
+      ) +
+      panel(
         "情报清单　<small>" + d.total + " 条</small>",
         '<form id="intelFilters" class="filters"><select aria-label="项目" name="project"><option value="">全部项目</option>' +
           options(projects, intelQuery.project) +
@@ -501,6 +541,21 @@ async function intelAction(action, id) {
   if (action === "intelTab") {
     intelQuery.tab = id;
     intelQuery.page = 1;
+  }
+  if (action === "intelLayer") {
+    intelQuery.layer = id;
+    intelQuery.tag = "";
+    intelQuery.page = 1;
+  }
+  if (action === "intelTagChip") {
+    intelQuery.tag = intelQuery.tag === id ? "" : id;
+    intelQuery.page = 1;
+  }
+  if (action === "intelScanLayer") {
+    secProject = intelQuery.project || "";
+    secAsset = intelQuery.asset || "";
+    page = 9;
+    return render();
   }
   if (action === "intelReset")
     intelQuery = { page: 1, project: "", q: "", tab: "all" };

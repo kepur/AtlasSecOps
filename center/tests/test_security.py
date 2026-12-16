@@ -383,6 +383,41 @@ class SecurityTests(unittest.TestCase):
         events = self.c.get("/api/state").json["events"]
         self.assertTrue(any(e["category"] == "暴露面基线" and e["status"] == "firing" for e in events))
 
+        # Per-layer scan (runtime only) runs only runtime checks
+        with database(True) as db:
+            db.execute("DELETE FROM baseline_scans")
+        res_rt = self.post("baseline-scan", {"id": self.key, "layer": "runtime"})
+        self.assertEqual(res_rt.status_code, 200, res_rt.data)
+        self.assertEqual(res_rt.json["layer"], "runtime")
+        with (
+            patch.object(baseline_audit, "_resolve_public", return_value=(2, 1, 6, "", ("93.184.216.34", 443))),
+            patch.object(baseline_audit, "_single_request", side_effect=fake_req),
+        ):
+            with database(True) as db:
+                scan_rt = baseline_audit.claim(db)
+            rep_rt = baseline_audit.run_probe(scan_rt["target"], scan_rt["layer"])
+            self.assertTrue(all(f["layer"] == "runtime" for f in rep_rt["findings"]))
+            self.assertTrue(any(f["item"] == "/actuator" for f in rep_rt["findings"]))
+            self.assertFalse(any(f["item"] == "/.env" for f in rep_rt["findings"]))
+
+        # Intel layerCounts & expanded OSI attack categories
+        b_res = self.post(
+            "intel",
+            {
+                "title": "SQL injection and command injection with path traversal in Nginx web server",
+                "url": "https://example.org/advisory-osi",
+                "cve": "CVE-2026-4455",
+            },
+        )
+        self.assertEqual(b_res.status_code, 200, b_res.data)
+        cat = self.get("intel")
+        self.assertIn("layerCounts", cat)
+        self.assertGreaterEqual(cat["layerCounts"]["layers"]["web"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["sqli"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["cmdi"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["traversal"], 1)
+        self.assertGreaterEqual(cat["layerCounts"]["tags"]["nginx"], 1)
+
     def test_nginx_and_ipmap_audit(self):
         # Empty rejected
         self.assertEqual(self.post("nginx-audit", {"text": "  "}).status_code, 400)

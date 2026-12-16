@@ -45,19 +45,23 @@ def database(write=False):
 def init():
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with database() as db:
-        if db.execute("PRAGMA user_version").fetchone()[0] > 6:
+        if db.execute("PRAGMA user_version").fetchone()[0] > 7:
             raise RuntimeError("数据库版本过高")
         db.executescript((ROOT / "schema.sql").read_text())
     with database(True) as db:
         if not get(db, "inventory_migrated"):
             migrate_inventory(db)
             put(db, "inventory_migrated", True)
-        if not get(db, "tags_indexed"):
+        if get(db, "tags_version", 0) < 2:
             from layers import classify
 
             for (ref,) in db.execute("SELECT ref FROM intel"):
                 classify(db, ref)
             put(db, "tags_indexed", True)
+            put(db, "tags_version", 2)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(baseline_scans)")}
+        if "layer" not in cols:
+            db.execute("ALTER TABLE baseline_scans ADD COLUMN layer TEXT NOT NULL DEFAULT 'all'")
 
 
 def migrate_inventory(db):

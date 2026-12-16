@@ -6,6 +6,7 @@ import baseline_audit
 import endpoint_trials
 import intel_feeds
 import journal
+import lab_probes
 from checks import evaluate
 from notifications import deliver
 from probes import LocalProvider, observation_key, observe
@@ -78,8 +79,10 @@ def run():
     services = futures.ThreadPoolExecutor(3)
     feeds = futures.ThreadPoolExecutor(1, thread_name_prefix="advisories")
     trials = futures.ThreadPoolExecutor(1, thread_name_prefix="endpoint-sample")
+    lab_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="lab-probe")
     baseline_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="baseline")
     trial_job = None
+    lab_job = None
     baseline_job = None
     baseline_active = None
     sync_job = None
@@ -108,6 +111,10 @@ def run():
                     trial = endpoint_trials.claim(db)
                     if trial:
                         trial_job = trials.submit(endpoint_trials.run, trial)
+                if not lab_job or lab_job.done():
+                    lab_task = lab_probes.claim(db)
+                    if lab_task:
+                        lab_job = lab_pool.submit(lab_probes.run, lab_task)
                 if baseline_job and baseline_job.done():
                     try:
                         res = baseline_job.result()
@@ -120,7 +127,11 @@ def run():
                     scan = baseline_audit.claim(db)
                     if scan:
                         baseline_active = scan
-                        baseline_job = baseline_pool.submit(baseline_audit.run_probe, scan["target"])
+                        baseline_job = baseline_pool.submit(
+                            baseline_audit.run_probe,
+                            scan["target"],
+                            scan.get("layer", "all"),
+                        )
                 if not sync_job or sync_job.done():
                     job = intel_feeds.claim(db, ts)
                     if job:
@@ -176,6 +187,7 @@ def run():
                     db.execute("DELETE FROM ip_seen WHERE ts<?", (ts - 604800,))
                     db.execute("DELETE FROM trials WHERE ts<?", (ts - 604800,))
                     db.execute("DELETE FROM baseline_scans WHERE ts<?", (ts - 30 * 86400,))
+                    db.execute("DELETE FROM lab_runs WHERE ts<?", (ts - 30 * 86400,))
                     db.execute("DELETE FROM nginx_audits WHERE ts<?", (ts - 90 * 86400,))
                     journal.cleanup(db, ts)
                     cleanup = ts + 600
