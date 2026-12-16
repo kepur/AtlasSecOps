@@ -98,7 +98,7 @@ const pages = [
   "主动验证",
 ];
 const desc = [
-  "查看探测状态与服务性能",
+  "查看实时可用性、异常目标和采集状态",
   "按项目管理域名、备注与定期检查",
   "检查证书有效期、安全基线和代理链异常",
   "按项目、环境与告警类别追踪事件",
@@ -485,6 +485,37 @@ function refreshRows() {
   const ok = rows.filter((r) => r.ok === 1).length,
     bad = rows.filter((r) => r.ok === 0).length;
   const exp = rows.filter((r) => r.expiry && !r.stale && days(r) <= 30).length;
+  const issues = $("#liveIssues");
+  if (issues) {
+    const attention = rows
+      .filter(
+        (r) =>
+          r.enabled !== false &&
+          (r.ok === 0 || r.up === 0 || (r.expiry && !r.stale && days(r) <= 30)),
+      )
+      .sort((a, b) => b.ts - a.ts);
+    issues.innerHTML = attention.length
+      ? table(
+          ["项目", "实例", "待处理", "最近采集"],
+          attention
+            .slice(0, 8)
+            .map((r) => [
+              esc(r.project),
+              link(r.target, "detail", r.id),
+              r.up === 0
+                ? badge("采集失败", "red")
+                : r.ok === 0
+                  ? badge(r.error || "探测异常", "red")
+                  : badge("证书剩余 " + days(r) + " 天", "amber"),
+              tm(r.ts),
+            ]),
+        )
+      : '<p class="pad">当前筛选范围内暂无已知异常，未判定目标请查看下方明细。</p>';
+    $("#liveCount").textContent =
+      attention.length > 8
+        ? "最近采集的 8 项 / " + attention.length + " 项"
+        : attention.length + " 项";
+  }
   cards.innerHTML =
     card(
       "监控实例",
@@ -634,10 +665,9 @@ function render() {
       (r) =>
         r.kind === "node" && (!reportProject || r.project === reportProject),
     );
-    html += panel(
+    if (nodes.length) html += panel(
       "主机资源",
-      nodes.length
-        ? table(
+      table(
             ["实例", "采集", "CPU 使用率", "内存使用率", "1 分钟负载"],
             nodes.map((r) => [
               esc(r.target),
@@ -646,8 +676,7 @@ function render() {
               fmt(r.memory, "%"),
               fmt(r.load),
             ]),
-          )
-        : '<p class="pad">暂未读取到 Node Exporter 数据</p>',
+          ),
     );
   }
   if (page === 2) {
@@ -861,7 +890,7 @@ function render() {
   }
   if (page === 6) html = sourcePanel(s);
   $("#content").innerHTML = html;
-  if (page === 0) loadReport();
+  if (page === 0) bindProjectFilter();
   if (page <= 3) {
     refreshRows();
     all("[data-k]").forEach(

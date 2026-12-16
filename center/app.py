@@ -23,8 +23,11 @@ import layers
 import nginx_audit
 import projects
 import reports
+import retest
+import sbom_match
 import scanner_results
 import sources
+import xff_evidence
 from notifications import (
     LEGACY,
     channel_config,
@@ -157,6 +160,7 @@ def authorize():
                     "/api/probe-now",
                     "/api/baseline-scan",
                     "/api/nginx-audit",
+                    "/api/sbom",
                     "/api/domains",
                     "/api/projects",
                 },
@@ -168,6 +172,9 @@ def authorize():
                     "/api/assessment",
                     "/api/access/import",
                     "/api/ip-audit/import",
+                    "/api/ip-audit/recompute",
+                    "/api/sbom",
+                    "/api/retest",
                     "/api/scanner-import",
                     "/api/scanner-review",
                 },
@@ -382,6 +389,18 @@ def security():
     key = request.args.get("asset", "")
     end = now()
     start = end - 604800
+    try:
+        xff_page = int(request.args.get("xff_page", 1))
+        xff_size = int(request.args.get("xff_size", 60))
+    except ValueError:
+        abort(400)
+    if not 1 <= xff_page <= 10000 or not 1 <= xff_size <= 200:
+        abort(400)
+    xff_filters = {
+        k: request.args.get("xff_" + k, "")
+        for k in ("outcome", "origin", "unlinked", "conflict", "rid")
+        if request.args.get("xff_" + k, "")
+    }
     with database() as db:
         try:
             nets = [str(n) for n in ip_audit.configured(db)]
@@ -418,7 +437,16 @@ def security():
             proxies=nets if admin else [],
             proxyError=problem,
             edge=bool(os.getenv("EDGE_TOKEN")),
-            addresses=ip_audit.report(db, start, end, project, key),
+            addresses=ip_audit.report(
+                db,
+                start,
+                end,
+                project,
+                key,
+                xff_filters=xff_filters,
+                xff_page=xff_page,
+                xff_size=xff_size,
+            ),
             routes=profiles,
             routeError=error,
             trials=endpoint_trials.history(db, start, end, project, key),
@@ -429,6 +457,8 @@ def security():
             labError=lab_error,
             labRuns=lab_probes.history(db, start, end, project, key),
             scannerResults=scanner_results.history(db, project, key),
+            sbom=sbom_match.evaluate(db, project, key),
+            retests=retest.history(db, project, key),
         )
 
 
@@ -452,6 +482,20 @@ def run_nginx_audit():
         )
 
 
+@app.get("/api/ip-audit/export")
+def xff_export():
+    hours = int(request.args.get("hours", 168))
+    if hours not in (1, 24, 168):
+        abort(400)
+    end = now()
+    return xff_evidence.export(
+        end - hours * 3600,
+        end,
+        request.args.get("project", ""),
+        request.args.get("asset", ""),
+    )
+
+
 @app.get("/api/ip-audit/self-test")
 def check_ip_rules():
     return jsonify(ip_audit.self_check())
@@ -463,10 +507,53 @@ def set_trust():
         return jsonify(ip_audit.configure(db, g.actor, body()))
 
 
+@app.post("/api/ip-audit/policies")
+def proxy_policy():
+    if g.role != "admin":
+        abort(403)
+    with database(True) as db:
+        return jsonify(ip_audit.save_policy(db, g.actor, body()))
+
+
+@app.post("/api/ip-audit/recompute")
+def recompute_xff():
+    b = body()
+    hours = int(b.get("hours", 168))
+    if hours not in (1, 24, 168):
+        abort(400)
+    with database(True) as db:
+        return jsonify(
+            xff_evidence.recompute(
+                db,
+                g.actor,
+                b.get("project", ""),
+                b.get("asset", ""),
+                b.get("env", ""),
+                b.get("entry", ""),
+                hours,
+            )
+        )
+
+
+@app.post("/api/sbom")
+def save_sbom():
+    with database(True) as db:
+        return jsonify(sbom_match.save_components(db, g.actor, body()))
+
+
+@app.post("/api/retest")
+def run_retest():
+    with database(True) as db:
+        return jsonify(retest.run_retest(db, g.actor, body()))
+
+
 @app.post("/api/ip-audit/import")
 def import_ip_records():
     with database(True) as db:
-        _, saved = ip_audit.collect(db, body().get("records"), g.actor)
+        data = body()
+        if "text" in data:
+            return jsonify(ip_audit.import_text(db, data, g.actor))
+        _, saved = ip_audit.collect(db, data.get("records"), g.actor)
         return jsonify(saved=saved)
 
 
@@ -543,7 +630,11 @@ def findings():
 @app.get("/api/intel")
 def list_intel():
     with database() as db:
-        return jsonify(intelligence.catalog(db, request.args))
+        data = intelligence.catalog(db, request.args)
+        data["sbom"] = sbom_match.evaluate(
+            db, request.args.get("project", ""), request.args.get("asset", "")
+        )
+        return jsonify(data)
 
 
 @app.get("/api/intel/detail")

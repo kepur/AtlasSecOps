@@ -2,6 +2,10 @@
 
 本期实现项目化监控后台、只读 Prometheus 面板、独立授权检查、两条通知通道及只读安全复核流程。现场差异见 [COMPATIBILITY.md](COMPATIBILITY.md)，验证范围见 [VALIDATION.md](VALIDATION.md)。原有 Prometheus、Blackbox、Alertmanager、Grafana、旧脚本和配置都保持原状。
 
+## 1.7 XFF 核验、分级可信代理与离线复算
+
+在「项目与域名 → XFF 核验」或「防伪造 IP」导入已脱敏的 CSV/JSON/NDJSON/Elastic 日志：预览字段映射与错误行，保存逐条证据。支持按项目、环境、入口配置版本化可信代理策略（冲突提示、撤销回退），逐条拆分本层响应、上游记录、应用接收、授权决策与业务结果五个独立结论；同编号冲突证据并列保留，无编号事件单列，报表按来源统计。策略变更后可执行「离线复算」，仅使用库内脱敏证据重算并保留原始判定；无法复算的旧记录要求重新导入授权原始日志。详见 [SECURITY.md](deploy/SECURITY.md)。
+
 ## 1.6 隔离环境主动验证与扫描结果导入
 
 在已获授权的隔离测试环境中，管理员可在「主动验证」提交低频串行探测：验证 IP 伪造头 / URI 参数 / CDN 节点 Host，以及查询、表单、JSON 参数中的 SQL 注入（含布尔与时间盲注）、XSS、模板注入、路径遍历和命令注入；支持登录态与运行时环境变量引用。支持导入 Nuclei JSONL 与 OWASP ZAP JSON 结果，按主机名匹配已授权资产并去重，结果默认待复核且仅保存脱敏摘要。详见 [LAB.md](deploy/LAB.md)。

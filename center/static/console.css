@@ -624,3 +624,10 @@ nav button {
 .requestEvidence .grid {
   margin-top: 12px;
 }
+
+.xffStats { padding: 0 18px; margin-bottom: 16px; }
+.xffStats .card { background: #f6f8fd; border: 0; box-shadow: none; }
+#xffPreview .info { margin: 10px 0; }
+#xffPreview .scroll { max-height: 220px; }
+#xffPreview td:last-child { white-space: normal; min-width: 170px; }
+#liveIssues p { margin: 0; color: #64748b; }

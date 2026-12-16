@@ -234,7 +234,8 @@ async function intelPage() {
             : "") +
           "</div></div>",
         me.role === "admin" && s.allowed ? link("立即同步", "intelSync") : "",
-      );
+      ) +
+      sbomPanel(d);
     const form = $("#intelFilters");
     form.onsubmit = (e) => {
       e.preventDefault();
@@ -289,6 +290,11 @@ function intelForm(a = {}) {
         )
         .join("") +
       "</div></div>" +
+      '<label class="full">受影响版本范围（可选，如 < 2.17.1）<input name="affected_range" maxlength="120" value="' +
+      esc(a.affected_range) +
+      '"></label><label class="full">修复版本（可选，如 2.17.1）<input name="fixed_version" maxlength="60" value="' +
+      esc(a.fixed_version) +
+      '"></label>' +
       '<label class="full">修复版本或缓解建议<textarea name="fix" maxlength="400">' +
       esc(a.fix) +
       "</textarea></label></div>",
@@ -559,6 +565,102 @@ async function intelAction(action, id) {
   }
   if (action === "intelReset")
     intelQuery = { page: 1, project: "", q: "", tab: "all" };
+  if (action === "intelSbomAdd") return sbomModal();
+  if (action === "intelSbomDel") {
+    await api("sbom", { delete: +id });
+    toast("已移除组件");
+  }
+  if (action === "intelSbomDetail") {
+    const m = (intelSnapshot.sbom?.matches || [])[+id];
+    if (!m) return;
+    return modal(
+      "可解释匹配详情 · " + m.ref + " / " + m.component,
+      "<p><b>目标：</b>" +
+        esc(m.project + " · " + m.target) +
+        "</p><p><b>实际版本：</b>" +
+        esc(m.actual_version) +
+        "　<b>公告条件：</b>" +
+        esc(m.advisory_condition) +
+        "</p><h3>满足项</h3><p>" +
+        esc(m.matched_reasons.join("；") || "无") +
+        "</p><h3>排除项</h3><p>" +
+        esc(m.excluded_reasons.join("；") || "无") +
+        "</p><h3>未知项 / 缺口</h3><p>" +
+        esc(m.unknown_reasons.join("；") || "无") +
+        "</p>",
+    );
+  }
+  if (action === "intelRetest") {
+    const [ref, asset_id, component] = id.split("|");
+    const r = await api("retest", { kind: "exposure", ref, asset_id, component });
+    toast(`CVE 复测结论：${r.outcome}（${r.old_verdict} → ${r.new_verdict}）`);
+    return;
+  }
   if (action === "intelPage") intelQuery.page = +id;
   await intelPage();
+}
+function sbomPanel(d) {
+  const sbom = d.sbom || { components: [], matches: [], summary: {} };
+  const sm = sbom.summary || {};
+  const body =
+    '<div class="cards">' +
+    card("全库公告 / 资产覆盖", `${sm.totalBulletins || 0} / ${sm.assetsWithSbom || 0}`, `缺 SBOM 清单资产 ${sm.missingInventoryAssets || 0} 个`, 5, "blue") +
+    card("组件 / 含精确版本", `${sm.identifiedComponents || 0} / ${sm.versionedComponents || 0}`, "无版本号不得直接定性", 1, "blue") +
+    card("可解释受影响", sm.affectedCount || 0, `已排除 ${sm.excludedCount || 0} 项`, 3, sm.affectedCount ? "red" : "green") +
+    card("版本或范围未知", sm.unknownCount || 0, "缺条件或版本号时保持待核", 2, "amber") +
+    "</div>" +
+    (sbom.matches.length
+      ? table(
+          ["资产 / 组件", "实际版本", "公告条件", "匹配结论", "满足 / 排除 / 未知依据", "操作"],
+          sbom.matches.map((m, i) => [
+            esc(m.project + " · " + m.component) + "<br>" + esc(m.ref),
+            esc(m.actual_version),
+            esc(m.advisory_condition),
+            badge(
+              { affected: "满足受影响条件", excluded: "已排除", unknown: "未知/待核" }[m.verdict] || m.verdict,
+              m.verdict === "affected" ? "red" : m.verdict === "excluded" ? "green" : "amber",
+            ),
+            '<div class="riskText">' +
+              esc([...m.matched_reasons, ...m.excluded_reasons, ...m.unknown_reasons].join(" · ")) +
+              "</div>",
+            link("解释明细", "intelSbomDetail", i),
+          ]),
+        )
+      : '<p class="muted">尚未登记组件版本或暂无可解释匹配。请登记资产 SBOM/软件版本，缺清单时不可判定为零漏洞。</p>') +
+    (sbom.components.length
+      ? "<h3>已登记软件组件 · " +
+        sbom.components.length +
+        "</h3>" +
+        table(
+          ["资产", "组件", "版本", "生态", "补丁备注", "操作"],
+          sbom.components.map((c) => [
+            esc(c.project + " · " + c.target),
+            esc(c.name),
+            esc(c.version || "未知"),
+            esc(c.ecosystem || "—"),
+            esc(c.patch_note || "—"),
+            intelEdit() ? link("移除", "intelSbomDel", c.id) : "—",
+          ]),
+        )
+      : "");
+  return panel(
+    "SBOM / 软件清单与可解释 CVE 匹配 (AT-07)",
+    body,
+    canEdit() || intelEdit() ? btn("登记 / 导入 SBOM", "intelSbomAdd", "", "primary") : "",
+  );
+}
+function sbomModal() {
+  modal(
+    "登记或导入软件清单 (SBOM)",
+    '<div class="grid"><label class="full">所属资产<select name="asset_id" required>' +
+      domainOptions(intelQuery.project, intelQuery.asset) +
+      '</select></label><label>单个组件名（或下方批量导入）<input name="name" maxlength="100" placeholder="如 spring-boot / nginx"></label><label>版本号<input name="version" maxlength="60" placeholder="如 2.6.1"></label><label class="full">发行版补丁备注（可选，有回移补丁则自动排除）<input name="patch_note" maxlength="200" placeholder="如 Backported RHEL-8.10"></label><label class="full">批量粘贴清单（CycloneDX / SPDX JSON 或每行 组件@版本）<textarea name="text" rows="4" placeholder="nginx@1.24.0&#10;spring-boot@2.6.1&#10;log4j-core@2.17.1 # patched"></textarea></label></div>',
+    "保存清单",
+    async (v) => {
+      const r = await api("sbom", v);
+      dlg.close();
+      await intelPage();
+      toast("已保存 " + r.saved + " 条组件记录");
+    },
+  );
 }

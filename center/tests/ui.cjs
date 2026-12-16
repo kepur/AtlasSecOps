@@ -26,6 +26,13 @@ sys.path.insert(0,"tests")
 from report_fixture import populate
 for row in sys.stdin:
     url,method,body,headers=json.loads(row)
+    if url=="/api/probe-now" and "ids" in json.loads(body):
+        # The UI test has no worker. Simulate asynchronous enrollment only.
+        print(json.dumps([200,{"ok":True}]))
+        continue
+    if url=="/api/baseline-scan":
+        print(json.dumps([200,{"ok":True}]))
+        continue
     res=client.open(url,method=method,data=body,headers=headers)
     if url=="/api/domains" and res.status_code==200 and res.json["count"]==2:
         populate(client)
@@ -98,7 +105,7 @@ const submit = (s) =>
   $(s).dispatchEvent(new w.Event("submit", { cancelable: true }));
 (async () => {
   w.eval(
-    ["projects", "access", "reports", "intel", "security", "app"]
+    ["projects", "access", "reports", "intel", "security", "xff", "app"]
       .map((f) => fs.readFileSync("static/" + f + ".js", "utf-8"))
       .join("\n"),
   );
@@ -190,6 +197,12 @@ const submit = (s) =>
   for (let i = 0; i < 8; i++) {
     click("section", i);
     await until(() => $("#reportBody .panel"));
+    if (i === 0) {
+      assert.ok($("#liveIssues"));
+      assert.ok(!$("#reportBody .riskChart"));
+      assert.ok(!$('[href*="format=csv"]'));
+      assert.ok(!$("[data-do=hours]"));
+    }
     if (i === 1) {
       $("#eventLevel").value = "high";
       $("#eventLevel").dispatchEvent(new w.Event("change"));
@@ -277,6 +290,23 @@ const submit = (s) =>
   await until(() => $("#intelFilters") && !$(".intelBrief"));
   click("page", 10);
   await until(() => $("[data-do=secTest]"));
+  click("secImport");
+  $("#fields [name=text]").value = JSON.stringify([
+    {
+      http_x_forwarded_for: "127.0.0.1, 192.0.2.11",
+      real_user_ip: "127.0.0.1",
+      status: "403",
+      request_method: "GET",
+      upstream_status: "-",
+    },
+  ]);
+  submit("#modal");
+  await until(() => $("#xffPreview .info"));
+  assert.match($("#xffPreview").textContent, /待复核 1/);
+  submit("#modal");
+  await until(() => $("#secBody").textContent.includes("XFF 含回环地址"));
+  assert.match($("#secBody").textContent, /403 拒绝/);
+  assert.match($("#secBody").textContent, /无上游状态记录/);
   click("secTest");
   await until(() => $("dialog h2").textContent.includes("10 / 10"));
   click("close");

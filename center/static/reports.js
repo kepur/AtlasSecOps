@@ -534,9 +534,11 @@ function reportPageBody(d) {
           "amber",
         )) +
     card(
-      "在线目标",
-      d.assets.filter((r) => r.ok === 1).length,
-      "当前可判定 " + d.assets.filter((r) => r.ok != null).length + " 个",
+      "有样本的目标",
+      d.uptime.length,
+      "可用性样本 " +
+        d.uptime.reduce((n, r) => n + r.n, 0) +
+        " 条 · 最多 24 小时",
       1,
       "green",
     ) +
@@ -587,18 +589,7 @@ function reportPageBody(d) {
           panel("站点访问量汇总", siteTable(d))
         : "") +
       server() +
-      (d.assets.some((a) => a.kind === "node")
-        ? panel("系统负载 · 最新采集", systemTable())
-        : "") +
       panel("安全日志 · 最近 300 条", reportEvents(d));
-  } else if (tabIndex === 0) {
-    out =
-      summaryCharts(d) +
-      panel(
-        "实时安全事件",
-        reportEvents(d, true),
-        link("全部事件", "section", 1),
-      );
   } else if (tabIndex === 1)
     out = panel("安全事件 · 最近 300 条", eventFilters());
   else if (tabIndex === 2)
@@ -648,6 +639,22 @@ function reportShell() {
           .join("") +
         "</div>"
       : "";
+  if (page === 0 && tabIndex === 0) {
+    return (
+      tabs +
+      '<div class="line reportControls"><div class="actions">' +
+      projectMenu(reportProject) +
+      '</div><div class="actions">' +
+      link("查看历史报表", "page", 7) +
+      '</div></div><div id="reportBody">' +
+      panel(
+        '当前待处理　<small id="liveCount"></small>',
+        '<div id="liveIssues"></div>',
+        link("告警中心", "page", 3),
+      ) +
+      "</div>"
+    );
+  }
   return (
     tabs +
     '<div class="line reportControls"><div class="actions">' +
@@ -664,23 +671,31 @@ function reportShell() {
       )
       .join("") +
     '</div></div><div class="actions">' +
-    (page === 7 ? btn("打印报表", "printReport") : "") +
+    (page === 7
+      ? btn("打印报表", "printReport")
+      : link("历史报表", "page", 7)) +
     link("数据接入", "telemetry") +
-    '<a class="button" href="/api/report?' +
-    esc(reportQuery()) +
-    '&amp;format=csv">导出 CSV</a></div></div><div id="reportBody"></div>'
+    (page === 7
+      ? '<a class="button" href="/api/report?' +
+        esc(reportQuery()) +
+        '&amp;format=csv">导出 CSV</a>'
+      : "") +
+    '</div></div><div id="reportBody"></div>'
   );
 }
-async function loadReport() {
-  const seq = ++reportSeq,
-    container = $("#reportBody");
-  if (!container) return;
+function bindProjectFilter() {
   $("#projectSelect").onchange = (e) => {
     reportProject = e.target.value;
     logRisk = logSearch = "";
     filters = {};
     render();
   };
+}
+async function loadReport() {
+  const seq = ++reportSeq,
+    container = $("#reportBody");
+  if (!container) return;
+  bindProjectFilter();
   container.innerHTML = '<div class="muted">正在读取报表…</div>';
   try {
     const d = await api("report?" + reportQuery());

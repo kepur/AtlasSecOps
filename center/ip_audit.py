@@ -1,12 +1,14 @@
 """Passive client identity consistency checks. Never send requests or retain raw addresses."""
 
 import ipaddress
+import json
 import os
 import re
 
+import xff_evidence
 from checks import event, public_ip
 from projects import InputError
-from store import audit, digest, get, merged, now, put, rows
+from store import audit, clean, digest, dump, get, merged, now, put, rows
 
 EXTRA = (
     ("real_ip", "Real-IP"),
@@ -37,6 +39,200 @@ def networks(value):
 
 def configured(db):
     return networks(get(db, "ip_proxies", os.getenv("TRUSTED_PROXIES", "")))
+
+
+def scope_label(project="", env="", entry=""):
+    if not (project or env or entry):
+        return "全局"
+    return " / ".join(
+        (
+            "项目=" + (project or "*"),
+            "环境=" + (env or "*"),
+            "入口=" + (entry or "*"),
+        )
+    )
+
+
+def _specificity(policy):
+    return (
+        int(bool(policy["project"]))
+        + int(bool(policy["env"]))
+        + int(bool(policy["entry"]))
+    )
+
+
+def _overlap(a, b):
+    return all(
+        not a[k] or not b[k] or a[k] == b[k] for k in ("project", "env", "entry")
+    )
+
+
+def resolve_policy(db, project="", env="", entry=""):
+    project, env, entry = project or "", env or "", entry or ""
+    candidates = rows(
+        db,
+        """SELECT * FROM proxy_policies
+        WHERE active=1 AND project IN ('',?) AND env IN ('',?) AND entry IN ('',?)""",
+        (project, env, entry),
+    )
+    conflicts = []
+    if candidates:
+        top = max(_specificity(r) for r in candidates)
+        best = [r for r in candidates if _specificity(r) == top]
+        best.sort(
+            key=lambda r: (
+                bool(r["project"]),
+                bool(r["env"]),
+                bool(r["entry"]),
+                r["version"],
+                r["id"],
+            ),
+            reverse=True,
+        )
+        chosen = best[0]
+        if len(best) > 1:
+            conflicts.append(
+                "同一优先级存在多个生效策略，已按最新发布生效，请复核："
+                + "、".join("#%s" % r["id"] for r in best[1:])
+            )
+        for r in candidates:
+            if (
+                r["id"] != chosen["id"]
+                and _specificity(r) < top
+                and r["networks"] != chosen["networks"]
+            ):
+                conflicts.append(
+                    "覆盖了更宽范围的策略 #%s（%s）"
+                    % (r["id"], scope_label(r["project"], r["env"], r["entry"]))
+                )
+        return networks(chosen["networks"]), {
+            "id": chosen["id"],
+            "version": chosen["version"],
+            "project": chosen["project"],
+            "env": chosen["env"],
+            "entry": chosen["entry"],
+            "scope": "policy",
+            "scopeLabel": scope_label(
+                chosen["project"], chosen["env"], chosen["entry"]
+            ),
+            "conflict": bool(conflicts),
+            "conflicts": conflicts,
+        }
+    return configured(db), {
+        "id": 0,
+        "version": 0,
+        "project": "",
+        "env": "",
+        "entry": "",
+        "scope": "global",
+        "scopeLabel": "全局设置（兼容 TRUSTED_PROXIES）",
+        "conflict": False,
+        "conflicts": [],
+    }
+
+
+def list_policies(db, project=""):
+    where = " WHERE project IN ('',?)" if project else ""
+    args = (project,) if project else ()
+    items = rows(
+        db,
+        "SELECT * FROM proxy_policies" + where + " ORDER BY active DESC,id DESC LIMIT 100",
+        args,
+    )
+    for item in items:
+        item["scopeLabel"] = scope_label(item["project"], item["env"], item["entry"])
+        item["networkList"] = [x for x in item["networks"].split(",") if x]
+    return items
+
+
+def save_policy(db, actor, b):
+    if b.get("revoke"):
+        pid = int(b["revoke"])
+        row = db.execute("SELECT * FROM proxy_policies WHERE id=?", (pid,)).fetchone()
+        if not row or not row["active"]:
+            raise InputError("策略不存在或已撤销")
+        db.execute("UPDATE proxy_policies SET active=0 WHERE id=?", (pid,))
+        _, fallback = resolve_policy(db, row["project"], row["env"], row["entry"])
+        audit(db, actor, f"撤销可信代理策略 #{pid}")
+        return {
+            "ok": True,
+            "revoked": pid,
+            "fallback": fallback,
+            "conflicts": [
+                "撤销后该范围回退到：" + fallback.get("scopeLabel", "未配置策略")
+            ],
+        }
+    project = clean(b.get("project", ""), 100)
+    env = clean(b.get("env", ""), 60)
+    entry = clean(b.get("entry", ""), 100)
+    nets = networks(b.get("networks"))
+    if not nets:
+        raise InputError("策略网段不能为空；如需撤销请点击撤销按钮")
+    scope = {"project": project, "env": env, "entry": entry}
+    spec = _specificity(scope)
+    existing = rows(db, "SELECT * FROM proxy_policies WHERE active=1")
+    same = [
+        r for r in existing if all(r[k] == scope[k] for k in ("project", "env", "entry"))
+    ]
+    hints = []
+    if same:
+        hints.append(
+            "将替换同范围生效策略 #%s v%s"
+            % (same[0]["id"], same[0]["version"])
+        )
+    for r in existing:
+        if r in same:
+            continue
+        rspec = _specificity(r)
+        if not _overlap(r, scope):
+            continue
+        if rspec > spec and all(
+            not scope[k] or r[k] == scope[k] for k in ("project", "env", "entry")
+        ):
+            hints.append(
+                "更窄范围策略 #%s（%s）仍将覆盖其子范围"
+                % (r["id"], scope_label(r["project"], r["env"], r["entry"]))
+            )
+        elif rspec == spec:
+            hints.append(
+                "与策略 #%s（%s）存在同优先级重叠范围，命中时将提示需复核"
+                % (r["id"], scope_label(r["project"], r["env"], r["entry"]))
+            )
+    if b.get("preview") is True:
+        return {
+            "ok": False,
+            "preview": True,
+            "conflicts": hints,
+            "replaced": same[0]["id"] if same else None,
+            "scopeLabel": scope_label(project, env, entry),
+        }
+    prev = db.execute(
+        "SELECT COALESCE(MAX(version),0) FROM proxy_policies WHERE project=? AND env=? AND entry=?",
+        (project, env, entry),
+    ).fetchone()[0]
+    db.execute(
+        "UPDATE proxy_policies SET active=0 WHERE project=? AND env=? AND entry=? AND active=1",
+        (project, env, entry),
+    )
+    ver = prev + 1
+    pid = db.execute(
+        """INSERT INTO proxy_policies(project,env,entry,networks,version,active,actor,ts)
+           VALUES(?,?,?,?,?,1,?,?)""",
+        (project, env, entry, ",".join(map(str, nets)), ver, actor, now()),
+    ).lastrowid
+    audit(
+        db,
+        actor,
+        f"发布可信代理策略 #{pid} v{ver} ({scope_label(project, env, entry)})",
+    )
+    return {
+        "ok": True,
+        "id": pid,
+        "version": ver,
+        "scopeLabel": scope_label(project, env, entry),
+        "conflicts": hints,
+        "replaced": same[0]["id"] if same else None,
+    }
 
 
 def configure(db, actor, b):
@@ -137,34 +333,122 @@ def self_check():
     return {"cases": result}
 
 
-def collect(db, records, actor=None):
-    if not isinstance(records, list) or not 1 <= len(records) <= 500:
-        raise InputError("每次提交 1 至 500 条记录")
-    nets = configured(db)
+def collect(db, records, actor=None, *, upload=None, stats=None):
+    if not isinstance(records, list) or not 1 <= len(records) <= (
+        5000 if upload else 500
+    ):
+        raise InputError("请提交有效的日志批次")
+    mapping = xff_evidence.validate_mapping(upload.get("mapping") if upload else None)
+    alias = xff_evidence.alias_key(db)
     assets = {a["id"]: a for a in merged(db)}
     events = []
     saved = 0
     origin = "manual" if actor else "edge"
-    for record in records:
-        if not isinstance(record, dict):
-            raise InputError("日志格式无效")
-        a = assets.get(record.get("asset_id"))
-        if not a:
-            raise InputError("请选择已登记的目标")
-        ts = record.get("ts", now())
-        if type(ts) != int or not now() - 604800 <= ts <= now():
-            raise InputError("时间应在最近 7 天内")
-        state, flags = analyze(record, nets)
-        rid = record.get("request_id")
-        if rid is not None:
-            if not isinstance(rid, str) or not 1 <= len(rid) <= 128:
-                raise InputError("日志编号格式错误")
-            key = digest("\n".join((origin, a["id"], a["project"], rid)))
+    repeats = {}
+    detected = {}
+    for index, record in enumerate(records, 1):
+        try:
+            v = xff_evidence.flatten(record, mapping)
+            if upload and not detected and isinstance(record, dict):
+                try:
+                    detected = xff_evidence.detect_mapping(record, mapping)
+                except InputError:
+                    detected = {}
+            asset_id = upload.get("asset") if upload else v("asset_id")
+            a = assets.get(asset_id)
+            if not a:
+                raise InputError("请选择已登记的目标")
+            env_val = v("env") or a.get("env", "")
+            entry_val = v("entry")
+            nets, pmeta = resolve_policy(db, a["project"], env_val, entry_val)
+            parsed = xff_evidence.inspect(
+                v,
+                a,
+                nets,
+                upload.get("offset") if upload else None,
+                pmeta,
+                alias,
+            )
+            ts, rid, state, info, _, _ = parsed
+            ident = rid
+            if not ident and v("_id"):
+                ident = "elastic/" + digest(dump([v("_index"), v("_id")]))
+            if not ident and upload:
+                fp = digest(dump(record))
+                repeats[fp] = repeats.get(fp, 0) + 1
+                ident = "file/" + fp + "/" + str(repeats[fp])
+            if ident:
+                info["rawMeta"]["ident"] = ident
+        except (InputError, ValueError, RecursionError) as exc:
+            msg = str(exc) if isinstance(exc, InputError) else "日志格式无效"
+            if not upload:
+                raise InputError(msg) from exc
+            stats["rejected"] += 1
+            if len(stats["errors"]) < 20:
+                stats["errors"].append({"line": index, "message": msg})
+            continue
+        duplicate = False
+        conflict = False
+        if ident:
+            key_seen = digest("\n".join((origin, a["id"], a["project"], ident)))
             if not db.execute(
-                "INSERT OR IGNORE INTO ip_seen VALUES(?,?)", (key, ts)
+                "INSERT OR IGNORE INTO ip_seen VALUES(?,?)", (key_seen, ts)
             ).rowcount:
-                continue
-        summary = "、".join(flags) or "已提供的地址一致"
+                fp = info["rawMeta"].get("fp", "")
+                same = db.execute(
+                    """SELECT 1 FROM xff_evidence WHERE asset_id=? AND project=? AND origin=?
+                    AND coalesce(json_extract(raw_meta,'$.ident'),rid)=?
+                    AND coalesce(json_extract(raw_meta,'$.fp'),'')=? LIMIT 1""",
+                    (a["id"], a["project"], origin, ident, fp),
+                ).fetchone()
+                if same:
+                    duplicate = True
+                else:
+                    conflict = True
+                    info["review"] = list(
+                        dict.fromkeys([*info["review"], "同编号证据冲突"])
+                    )
+                    state = "review"
+                    parsed = (ts, rid, state, info, parsed[4], parsed[5])
+                    # Existing rows for the same identifier are kept side by side
+                    # and downgraded to review as well.
+                    for old_row in db.execute(
+                        """SELECT id,detail FROM xff_evidence WHERE asset_id=? AND project=? AND origin=?
+                        AND coalesce(json_extract(raw_meta,'$.ident'),rid)=?""",
+                        (a["id"], a["project"], origin, ident),
+                    ):
+                        old_detail = json.loads(old_row["detail"])
+                        old_review = old_detail.get("review", [])
+                        if "同编号证据冲突" not in old_review:
+                            old_detail["review"] = [*old_review, "同编号证据冲突"]
+                            db.execute(
+                                "UPDATE xff_evidence SET outcome='review',detail=? WHERE id=?",
+                                (dump(old_detail), old_row["id"]),
+                            )
+        if duplicate:
+            continue
+        flags = info["review"]
+        summary = "、".join(flags or info["gaps"]) or "已提供的地址一致"
+        xff_evidence.save(db, a, origin, parsed)
+        if stats is not None:
+            stats[state] += 1
+            if conflict:
+                stats["conflicts"] = stats.get("conflicts", 0) + 1
+            if len(stats["sample"]) < 3:
+                stats["sample"].append(
+                    {
+                        "line": index,
+                        "state": state,
+                        "summary": summary,
+                        "method": info["method"],
+                        "path": info["path"],
+                        "status": info["status"],
+                        "response": info["conclusions"]["response"]["text"],
+                        "upstream": info["conclusions"]["upstream"]["text"],
+                        "auth": info["conclusions"]["auth"]["text"],
+                        "business": info["conclusions"]["business"]["text"],
+                    }
+                )
         db.execute(
             """INSERT INTO ip_checks(asset_id,project,target,origin,ts,outcome,summary,n,latest)
             VALUES(?,?,?,?,?,?,?,1,?) ON CONFLICT(asset_id,project,origin,ts,outcome,summary)
@@ -184,12 +468,23 @@ def collect(db, records, actor=None):
         if not actor and state == "review":
             for flag in flags:
                 events.append(event(a, "代理链", flag, a["id"] + flag, source="edge"))
+    if upload and stats is not None:
+        stats["mapping"] = detected
     if actor:
         audit(db, actor, f"手工导入 IP 核验日志 {saved} 条")
     return events, saved
 
 
-def report(db, start, end, project="", asset=""):
+def report(
+    db,
+    start,
+    end,
+    project="",
+    asset="",
+    xff_filters=None,
+    xff_page=1,
+    xff_size=60,
+):
     where = "ts>=? AND ts<=?"
     args = [start // 60 * 60, end]
     for field, value in (("project", project), ("asset_id", asset)):
@@ -208,4 +503,76 @@ def report(db, start, end, project="", asset=""):
         ORDER BY latest DESC LIMIT 200""",
         args,
     )
-    return {"stats": stats, "items": items}
+    xff = xff_evidence.report(
+        db,
+        start,
+        end,
+        project,
+        asset,
+        filters=xff_filters,
+        page=xff_page,
+        size=xff_size,
+    )
+    env_val = ""
+    if asset:
+        for a in merged(db):
+            if a["id"] == asset:
+                env_val = a.get("env", "")
+                project = project or a.get("project", "")
+                break
+    nets, pmeta = resolve_policy(db, project, env_val, "")
+    xff["effective"] = {
+        "id": pmeta.get("id", 0),
+        "version": pmeta.get("version", 0),
+        "scope": pmeta.get("scope", "global"),
+        "scopeLabel": pmeta.get("scopeLabel", ""),
+        "conflict": bool(pmeta.get("conflict")),
+        "conflicts": pmeta.get("conflicts", []),
+        "networkCount": len(nets),
+        "networks": [str(n) for n in nets],
+    }
+    runs = rows(
+        db,
+        """SELECT id,ts,actor,project,asset,hours,total,updated,unchanged,requires_reimport
+        FROM xff_recompute_runs WHERE (?='' OR project=?) AND (?='' OR asset=?)
+        ORDER BY id DESC LIMIT 5""",
+        (project, project, asset, asset),
+    )
+    return {
+        "stats": stats,
+        "items": items,
+        "xff": xff,
+        "policies": list_policies(db, project),
+        "recomputeRuns": runs,
+    }
+
+
+def import_text(db, b, actor):
+    if not isinstance(b.get("asset"), str) or type(b.get("preview")) != bool:
+        raise InputError("请选择域名并预览日志")
+    mapping = xff_evidence.validate_mapping(b.get("mapping"))
+    records = xff_evidence.parse(b.get("text"))
+    xff_evidence.alias_key(db)
+    result = {
+        "rejected": 0,
+        "errors": [],
+        "sample": [],
+        "consistent": 0,
+        "review": 0,
+        "unknown": 0,
+        "conflicts": 0,
+        "mapping": {},
+    }
+    if b["preview"]:
+        db.execute("SAVEPOINT xff_preview")
+    _, saved = collect(db, records, actor, upload=b, stats=result)
+    if b["preview"]:
+        db.execute("ROLLBACK TO xff_preview")
+        db.execute("RELEASE xff_preview")
+    return dict(
+        result,
+        total=len(records),
+        saved=saved,
+        duplicates=len(records) - saved - result["rejected"],
+        preview=b["preview"],
+    )

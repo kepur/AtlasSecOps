@@ -321,6 +321,133 @@ def csv_response(data):
     row("当前审计分类", "关联评估数（可多标签）", "未关闭", "最近评估 UTC")
     for r in data["coverage"]:
         row(r["label"], r["assessed"], r["active"], stamp(r["latest"]))
+    xff = data["addresses"]["xff"]
+    row(
+        "新日志总数",
+        "有 XFF",
+        "边界可判定",
+        "可对照应用地址",
+        "待复核",
+        "异常且本层为 200",
+        "应用确认接收",
+        "控制失效确认",
+        "缺原始对端",
+        "缺策略",
+        "缺应用日志",
+        "无请求编号",
+    )
+    row(
+        *(
+            xff.get(k, 0)
+            for k in (
+                "total",
+                "present",
+                "boundary",
+                "compared",
+                "flagged",
+                "review200",
+                "received",
+                "controlFailed",
+                "missingPeer",
+                "missingPolicy",
+                "missingApp",
+                "unlinked",
+            )
+        )
+    )
+    row(
+        "XFF 分来源",
+        "来源",
+        "总数",
+        "有 XFF",
+        "边界可判定",
+        "可对照应用地址",
+        "待复核",
+        "异常且本层 200",
+        "无请求编号",
+    )
+    for r in xff.get("byOrigin", []):
+        row(
+            "XFF 分来源",
+            "采集" if r["origin"] == "edge" else "手工",
+            *(r[k] for k in ("total", "present", "boundary", "compared", "flagged", "review200", "unlinked")),
+        )
+    if xff.get("unlinkedItems"):
+        row("无编号事件（单列）", "时间 UTC", "来源", "方法", "路径模板", "本层响应", "上游记录", "核验状态")
+        for item in xff["unlinkedItems"]:
+            row(
+                "无编号事件（单列）",
+                stamp(item["ts"]),
+                "采集" if item["origin"] == "edge" else "手工",
+                item["method"],
+                item["path"],
+                item.get("conclusions", {}).get("response", {}).get("text", ""),
+                item.get("conclusions", {}).get("upstream", {}).get("text", ""),
+                item["outcome"],
+            )
+    row(
+        "XFF 明细 UTC",
+        "项目",
+        "目标",
+        "来源",
+        "方法",
+        "路径模板",
+        "本层状态",
+        "上游记录",
+        "地址类型顺序",
+        "Nginx 地址类型",
+        "与首项相同",
+        "边界可判定",
+        "应用地址对照",
+        "应用日志",
+        "核验状态",
+        "依据",
+        "证据缺口",
+        "策略摘要",
+        "策略版本",
+        "离线复算",
+        "本层响应结论",
+        "上游记录结论",
+        "应用接收结论",
+        "授权决策结论",
+        "业务结果结论",
+        "同编号证据冲突",
+        "原始判定",
+    )
+    for item in xff["items"]:
+        conclusions = item.get("conclusions", {})
+        prior = item.get("prior") or {}
+        row(
+            stamp(item["ts"]),
+            item["project"],
+            item["target"],
+            item["origin"],
+            item["method"],
+            item["path"],
+            item["status"],
+            item["upstream"],
+            item["shape"],
+            item["nginx"],
+            item["first"],
+            item["boundary"],
+            item["app"],
+            "冲突" if item["conflict"] else "有记录" if item["seen"] else "未知",
+            item["outcome"],
+            "、".join(item["review"]),
+            "、".join(item["gaps"]),
+            item["policy"],
+            item.get("policyVersion", 0),
+            "是" if item.get("offlineRecomputed") else "否",
+            conclusions.get("response", {}).get("text", ""),
+            conclusions.get("upstream", {}).get("text", ""),
+            conclusions.get("app", {}).get("text", ""),
+            conclusions.get("auth", {}).get("text", ""),
+            conclusions.get("business", {}).get("text", ""),
+            "是" if item.get("evidenceConflict") else "否",
+            (prior.get("outcome", "") + " / " + prior.get("policy", ""))
+            if prior
+            else "",
+        )
     row("防伪造 IP 核验", "项目", "目标", "来源", "结论", "原因", "次数")
     for r in data["addresses"]["items"]:
         row(

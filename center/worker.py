@@ -185,6 +185,8 @@ def run():
                     )
                     db.execute("DELETE FROM ip_checks WHERE ts<?", (ts - 604800,))
                     db.execute("DELETE FROM ip_seen WHERE ts<?", (ts - 604800,))
+                    db.execute("DELETE FROM xff_evidence WHERE ts<?", (ts - 604800,))
+                    db.execute("DELETE FROM xff_recompute_runs WHERE ts<?", (ts - 90 * 86400,))
                     db.execute("DELETE FROM trials WHERE ts<?", (ts - 604800,))
                     db.execute("DELETE FROM baseline_scans WHERE ts<?", (ts - 30 * 86400,))
                     db.execute("DELETE FROM lab_runs WHERE ts<?", (ts - 30 * 86400,))

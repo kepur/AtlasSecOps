@@ -44,6 +44,8 @@ def bulletin(db, b, actor):
     ref = cve or prior or "ADV-" + secrets.token_hex(6).upper()
     title = field(b, "title", 240, True)
     fix = field(b, "fix", 400)
+    affected_range = field(b, "affected_range", 120)
+    fixed_version = field(b, "fixed_version", 60)
     link = b.get("url", "")
     if not isinstance(link, str):
         raise InputError("公告链接需为 HTTPS")
@@ -83,10 +85,11 @@ def bulletin(db, b, actor):
         else:
             db.execute("UPDATE intel SET ref=? WHERE ref=?", (ref, prior))
     db.execute(
-        """INSERT INTO intel(ref,updated,title,url,zero_day,fix) VALUES(?,?,?,?,?,?)
+        """INSERT INTO intel(ref,updated,title,url,zero_day,fix,affected_range,fixed_version) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(ref) DO UPDATE SET title=excluded.title,url=excluded.url,
-        updated=excluded.updated,zero_day=excluded.zero_day,fix=excluded.fix""",
-        (ref, now(), title, link, int(b.get("zero_day") is True), fix),
+        updated=excluded.updated,zero_day=excluded.zero_day,fix=excluded.fix,
+        affected_range=excluded.affected_range,fixed_version=excluded.fixed_version""",
+        (ref, now(), title, link, int(b.get("zero_day") is True), fix, affected_range, fixed_version),
     )
     audit(
         db,

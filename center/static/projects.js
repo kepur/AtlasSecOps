@@ -240,7 +240,7 @@ function showDomains() {
                   : "—",
               ]
             : []),
-          link(
+          (r.managed ? btn("XFF 核验", "secXffAsset", r.id, "quickScan") + " " : "") + link(
             r.managed
               ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
               : r.target,

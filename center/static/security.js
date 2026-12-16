@@ -266,6 +266,7 @@ function secReport(d) {
     '<div id="requestRows">' +
     requestRows(d.requests, { project: d.project || "", hours }) +
     "</div>" +
+    xffPanel(d.addresses.xff,true)+
     (d.addresses.items.length
       ? panel("防伪造 IP · 日志核验", addressTable(d.addresses))
       : "") +
@@ -291,7 +292,10 @@ function baselinePanel(d, a) {
           ),
           esc(r.summary),
           `${r.passed} / ${r.warn} / ${r.fail}`,
-          r.findings?.length ? link("查看明细", "secBaselineDetail", idx) : "—",
+          (r.findings?.length ? link("查看明细", "secBaselineDetail", idx) : "—") +
+            (r.findings?.length && r.state === "done" && intelEdit()
+              ? "　" + link("对比复测", "secRetestBaseline", r.id)
+              : ""),
         ]),
       )
     : '<p class="muted">尚未运行基线核查。点击右上角「基线与暴露面核查」可逐项验证 /.git、/.env、/actuator、/swagger、.sql、TRACE 方法及安全响应头。</p>';
@@ -299,6 +303,73 @@ function baselinePanel(d, a) {
     "敏感路径 / 危险方法 / 安全头基线核查",
     body,
     canEdit() && a ? btn("立即核查", "secBaselineRun", a.id, "primary") : "",
+  );
+}
+function retestPanel(d) {
+  const items = d.retests || [];
+  const body = items.length
+    ? table(
+        ["时间", "类型", "目标 / 发现", "复测前", "复测后", "复测结论", "差异说明"],
+        items.map((r) => [
+          tm(r.ts),
+          badge({ baseline: "基线", exposure: "CVE/组件", scanner: "扫描器" }[r.kind] || r.kind, "blue"),
+          esc(r.target) + "<br><small>" + esc(r.finding_key) + "</small>",
+          esc(r.old_verdict),
+          esc(r.new_verdict),
+          badge(
+            r.outcome,
+            r.outcome === "已修复" || r.outcome === "维持正常"
+              ? "green"
+              : r.outcome === "复发"
+                ? "red"
+                : "amber",
+          ),
+          '<div class="riskText">' +
+            esc(r.evidence || JSON.stringify(r.env_diff || {})) +
+            "</div>",
+        ]),
+      )
+    : '<p class="muted">暂无可比复测记录。对同一域名再次执行核查、更新 SBOM 修复版本或核验扫描器结果后可点击「对比复测」。</p>';
+  return panel("修复前后可比复测记录 (AT-08)", body);
+}
+function policyPanel(d) {
+  const list = d.addresses?.policies || [];
+  const eff = d.addresses?.xff?.effective || {};
+  const effective = eff.scopeLabel
+    ? '<div class="info">当前范围生效：' +
+      esc(eff.scopeLabel) +
+      (eff.scope === "policy"
+        ? " · v" + eff.version + "（#" + eff.id + "）"
+        : " · 兼容全局设置") +
+      " · " +
+      eff.networkCount +
+      " 个网段" +
+      (eff.conflict
+        ? " · " +
+          badge("冲突提示", "amber") +
+          " " +
+          esc((eff.conflicts || []).join("；"))
+        : "") +
+      "</div>"
+    : "";
+  const body = list.length
+    ? table(
+        ["版本", "范围", "可信网段 (CIDR)", "状态", "操作"],
+        list.map((p) => [
+          "v" + p.version + " · #" + p.id,
+          esc(p.scopeLabel || [p.project || "全部项目", p.env || "全部环境", p.entry || "全部入口"].join(" / ")),
+          '<div class="riskText">' + esc(p.networks) + "</div>",
+          badge(p.active ? "生效中" : "已撤销/历史", p.active ? "green" : ""),
+          p.active && me.role === "admin"
+            ? link("撤销", "secPolicyRevoke", p.id)
+            : tm(p.ts),
+        ]),
+      )
+    : '<p class="muted">尚未定义按项目/环境/入口的分级代理策略，当前使用全局默认设置。发布或撤销策略后可点击上方「离线复算」重新校验已保存记录。</p>';
+  return panel(
+    "版本化可信代理策略（按项目 / 环境 / 入口）",
+    effective + body,
+    me.role === "admin" ? btn("新增策略", "secPolicyAdd", "", "primary") : "",
   );
 }
 function nginxAuditPanel(d) {
@@ -341,7 +412,7 @@ function layerView(d, a) {
     "　" +
     esc(summary) +
     '</div><div class="actions">' +
-    link("防伪造 IP", "page", 10) +
+    link("XFF 核验", "secXffAsset", a.id) +
     link("接口测试", "page", 11) +
     (canEdit() ? btn("基线与暴露面核查", "secBaselineRun", a.id) : "") +
     (canEdit() ? btn("开始扫描", "secStart", a.id, "primary") : "") +
@@ -410,6 +481,7 @@ function layerView(d, a) {
       .join("") +
     "</div>" +
     baselinePanel(d, a) +
+    retestPanel(d) +
     panel("当前资产评估", riskList(d.risks), link("接入报告", "findings"))
   );
 }
@@ -422,39 +494,16 @@ function ipView(d) {
     '</span><div class="actions">' +
     (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
     (intelEdit() ? btn("Nginx / ip.map 审计", "secNginxAudit") : "") +
-    btn("规则自测", "secTest", "", "primary") +
+    btn("规则自测", "secTest") +
     "</div></div>" +
-    '<div class="cards">' +
-    card(
-      "待复核",
-      outcomeTotal(d.addresses, "review"),
-      "最近 7 天",
-      2,
-      "amber",
-    ) +
-    card(
-      "取值一致",
-      outcomeTotal(d.addresses, "consistent"),
-      "按提供的日志字段判断",
-      0,
-      "green",
-    ) +
-    card(
-      "证据不足",
-      outcomeTotal(d.addresses, "unknown"),
-      "需补充代理或应用记录",
-      5,
-      "blue",
-    ) +
-    card("核验字段", "XFF", "Real-IP、CDN、URI 与应用 IP", 1, "blue") +
-    "</div>" +
+    xffPanel(d.addresses.xff) +
+    policyPanel(d) +
     panel(
       "防伪造 IP · 日志核验",
       "<p>只分析现有请求日志。规则自测使用内置样本，不向域名发送伪造请求。</p>" +
         addressTable(d.addresses),
       link("请求链路", "accessAll") +
-        link("日志接入", "edge") +
-        (intelEdit() ? btn("导入日志", "secImport") : ""),
+        link("日志接入", "edge"),
     ) +
     nginxAuditPanel(d)
   );
@@ -634,7 +683,9 @@ function scannerTable(d) {
               : "") +
             (r.status !== "suspected"
               ? " " + link("重开", "secScannerReview", r.id + "/suspected")
-              : "")
+              : "") +
+            " " +
+            link("复测判定", "secRetestScanner", r.id)
           : ""),
     ]),
   );
@@ -676,15 +727,23 @@ async function securityPage() {
   $("#secProject").onchange = (e) => {
     secProject = e.target.value;
     secAsset = "";
+    xffQuery.page = 1;
     securityPage();
   };
   $("#secAsset").onchange = (e) => {
     secAsset = e.target.value;
+    xffQuery.page = 1;
     securityPage();
   };
   const root = $("#secBody"),
-    query = { project: secProject, asset: secAsset },
-    args = new URLSearchParams(query);
+    query = { project: secProject, asset: secAsset };
+  if (view === 10) {
+    query.xff_page = xffQuery.page;
+    query.xff_size = xffQuery.size;
+    for (const k of ["outcome", "origin", "unlinked", "conflict", "rid"])
+      if (xffQuery[k]) query["xff_" + k] = xffQuery[k];
+  }
+  const args = new URLSearchParams(query);
   try {
     const [d, log] = await Promise.all([
       api("security?" + args),
@@ -881,25 +940,14 @@ async function securityAction(action, id) {
         securityPage();
       },
     );
-  if (action === "secImport")
-    return modal(
-      "导入代理日志",
-      '<label>目标<select name="asset" required>' +
-        domainOptions(secProject, secAsset) +
-        '</select></label><label>JSON 数组<textarea name="records" required></textarea></label><p>提供 peer、xff、client_ip，按需附加 real_ip、cdn_client_ip、uri_client_ip、request_id、ts。只保留核验结果，手工导入不发告警。</p>',
-      "核验",
-      async (v) => {
-        const arr = JSON.parse(v.records);
-        if (!Array.isArray(arr)) throw Error("需要 JSON 数组");
-        const result = await api("ip-audit/import", {
-          records: arr.map((r) => ({ ...r, asset_id: v.asset })),
-        });
-        dlg.close();
-        secAsset = v.asset;
-        securityPage();
-        toast("已核验 " + result.saved + " 条");
-      },
-    );
+  if (action === "secImport") return xffImport();
+  if (action === "secXffAsset" || action === "secXffReport") {
+    const asset = state.assets.find(r => r.id === id);
+    secProject = asset ? asset.project : reportProject || "";
+    secAsset = asset?.id || "";
+    page = 10;
+    return render();
+  }
   if (action === "secExample")
     return modal(
       "登记隔离测试接口",
@@ -1003,6 +1051,100 @@ async function securityAction(action, id) {
   if (action === "secNginxDetail") {
     const item = (secData.nginxAudits || [])[+id];
     if (item) showNginxReport(item);
+    return;
+  }
+  if (action === "secPolicyAdd" && admin) {
+    const publish = async (v) => {
+      const res = await api("ip-audit/policies", v);
+      dlg.close();
+      securityPage();
+      toast(
+        "已发布策略 v" +
+          res.version +
+          (res.conflicts && res.conflicts.length
+            ? " · " + res.conflicts.join("；")
+            : "，可执行「离线复算」核对存量日志"),
+      );
+    };
+    return modal(
+      "新增可信代理策略",
+      '<div class="grid"><label>项目（留空通配）<input name="project" maxlength="100" value="' +
+        esc(secProject) +
+        '"></label><label>环境（如 prd / stg，留空通配）<input name="env" maxlength="60"></label><label class="full">入口标识（如 ingress / gateway，留空通配）<input name="entry" maxlength="100"></label><label class="full">可信代理 CIDR（逗号或换行分隔）<textarea name="networks" required placeholder="10.0.0.0/8&#10;172.16.0.0/12"></textarea></label><p class="full">匹配优先级：明确指定项目+环境+入口 > 部分通配 > 全局设置。保存后自动递增版本号；发布前会提示同范围替换、更窄范围覆盖或同优先级重叠等冲突。</p></div>',
+      "预览冲突并发布",
+      async (v) => {
+        const pre = await api("ip-audit/policies", { ...v, preview: true });
+        if (pre.conflicts && pre.conflicts.length) {
+          return modal(
+            "策略冲突提示 · " + esc(pre.scopeLabel || ""),
+            "<p>发布前请确认以下影响：</p><ul>" +
+              pre.conflicts.map((x) => "<li>" + esc(x) + "</li>").join("") +
+              "</ul>",
+            "确认发布",
+            async () => publish(v),
+          );
+        }
+        await publish(v);
+      },
+    );
+  }
+  if (action === "secPolicyRevoke" && admin) {
+    const res = await api("ip-audit/policies", { revoke: +id });
+    securityPage();
+    toast(
+      "已撤销策略 #" +
+        res.revoked +
+        (res.conflicts && res.conflicts.length
+          ? " · " + res.conflicts.join("；")
+          : "，可执行「离线复算」重新判定关联记录"),
+    );
+    return;
+  }
+  if (action === "secXffFilter") {
+    const [key, ...rest] = String(id).split(":");
+    const value = rest.join(":");
+    if (["outcome", "origin", "unlinked", "conflict", "rid"].includes(key)) {
+      xffQuery[key] = value;
+      xffQuery.page = 1;
+      securityPage();
+    }
+    return;
+  }
+  if (action === "secXffPage") {
+    xffQuery.page = Math.max(1, +id || 1);
+    securityPage();
+    return;
+  }
+  if (action === "secXffRecompute") {
+    const res = await api("ip-audit/recompute", {
+      project: secProject,
+      asset: secAsset,
+      hours: 168,
+    });
+    securityPage();
+    toast(
+      `离线复算完成（仅脱敏证据）：共 ${res.total} 条 · 重算 ${res.updated} · 判定变化 ${res.changed} · 需重导原始日志 ${res.requires_reimport} · 未变 ${res.unchanged}`,
+    );
+    return;
+  }
+  if (action === "secRetestBaseline") {
+    const res = await api("retest", {
+      kind: "baseline",
+      base_run_id: +id,
+      trigger: true,
+    });
+    securityPage();
+    toast(
+      res.queued
+        ? "已发起新一轮同层级基线核查，完成后再次点击即可对比"
+        : `基线复测结论：${res.outcome}（${res.old_verdict} → ${res.new_verdict}）`,
+    );
+    return;
+  }
+  if (action === "secRetestScanner") {
+    const res = await api("retest", { kind: "scanner", finding_id: +id });
+    securityPage();
+    toast(`扫描发现复测结论：${res.outcome}（${res.old_verdict} → ${res.new_verdict}）`);
     return;
   }
   if (action === "secLabExample")

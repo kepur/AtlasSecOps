@@ -45,7 +45,7 @@ def database(write=False):
 def init():
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with database() as db:
-        if db.execute("PRAGMA user_version").fetchone()[0] > 7:
+        if db.execute("PRAGMA user_version").fetchone()[0] > 9:
             raise RuntimeError("数据库版本过高")
         db.executescript((ROOT / "schema.sql").read_text())
     with database(True) as db:
@@ -62,6 +62,22 @@ def init():
         cols = {r[1] for r in db.execute("PRAGMA table_info(baseline_scans)")}
         if "layer" not in cols:
             db.execute("ALTER TABLE baseline_scans ADD COLUMN layer TEXT NOT NULL DEFAULT 'all'")
+        xcols = {r[1] for r in db.execute("PRAGMA table_info(xff_evidence)")}
+        for col, ddl in (
+            ("env", "TEXT NOT NULL DEFAULT ''"),
+            ("entry", "TEXT NOT NULL DEFAULT ''"),
+            ("recomputed_ts", "INTEGER NOT NULL DEFAULT 0"),
+            ("raw_meta", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col not in xcols:
+                db.execute(f"ALTER TABLE xff_evidence ADD COLUMN {col} {ddl}")
+        icols = {r[1] for r in db.execute("PRAGMA table_info(intel)")}
+        for col, ddl in (
+            ("affected_range", "TEXT NOT NULL DEFAULT ''"),
+            ("fixed_version", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in icols:
+                db.execute(f"ALTER TABLE intel ADD COLUMN {col} {ddl}")
 
 
 def migrate_inventory(db):

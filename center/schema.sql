@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS intel(
  ref TEXT PRIMARY KEY, updated INTEGER NOT NULL,
  nvd_title TEXT, nvd_at TEXT, cvss REAL, withdrawn INTEGER DEFAULT 0,
  kev_date TEXT, kev_title TEXT, kev_action TEXT, epss REAL, epss_date TEXT,
- title TEXT, url TEXT, zero_day INTEGER DEFAULT 0, fix TEXT
+ title TEXT, url TEXT, zero_day INTEGER DEFAULT 0, fix TEXT,
+ affected_range TEXT NOT NULL DEFAULT '', fixed_version TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS exposure(
  ref TEXT NOT NULL REFERENCES intel(ref) ON UPDATE CASCADE, asset_id TEXT NOT NULL,
@@ -69,5 +70,46 @@ CREATE INDEX IF NOT EXISTS lab_run_time ON lab_runs(ts,project);
 CREATE TABLE IF NOT EXISTS scanner_findings(id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,engine TEXT,asset_id TEXT,project TEXT,target TEXT,fingerprint TEXT UNIQUE,rule TEXT,name TEXT,severity TEXT,raw_severity TEXT,category TEXT,location TEXT,parameter TEXT,evidence TEXT,tags TEXT,status TEXT,first_seen INTEGER,last_seen INTEGER,actor TEXT,reviewed_by TEXT,reviewed_ts INTEGER);
 CREATE INDEX IF NOT EXISTS scanner_finding_asset ON scanner_findings(asset_id,project);
 CREATE INDEX IF NOT EXISTS scanner_finding_status ON scanner_findings(status,last_seen);
-PRAGMA user_version=7;
+CREATE TABLE IF NOT EXISTS xff_evidence(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,asset_id TEXT NOT NULL,project TEXT NOT NULL,target TEXT NOT NULL,
+ env TEXT NOT NULL DEFAULT '',entry TEXT NOT NULL DEFAULT '',
+ ts INTEGER NOT NULL,origin TEXT NOT NULL,rid TEXT NOT NULL,outcome TEXT NOT NULL,
+ present INTEGER NOT NULL,boundary INTEGER NOT NULL,compared INTEGER NOT NULL,status INTEGER,
+ recomputed_ts INTEGER NOT NULL DEFAULT 0,raw_meta TEXT NOT NULL DEFAULT '{}',detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS xff_time ON xff_evidence(ts,id);
+CREATE INDEX IF NOT EXISTS xff_asset_time ON xff_evidence(asset_id,ts,id);
+CREATE INDEX IF NOT EXISTS xff_project_time ON xff_evidence(project,ts,id);
+CREATE TABLE IF NOT EXISTS proxy_policies(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ project TEXT NOT NULL DEFAULT '',env TEXT NOT NULL DEFAULT '',entry TEXT NOT NULL DEFAULT '',
+ networks TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,active INTEGER NOT NULL DEFAULT 1,
+ actor TEXT NOT NULL,ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proxy_policy_scope ON proxy_policies(project,env,entry,active,id);
+CREATE TABLE IF NOT EXISTS components(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ asset_id TEXT NOT NULL,project TEXT NOT NULL,target TEXT NOT NULL,
+ name TEXT NOT NULL,version TEXT NOT NULL DEFAULT '',ecosystem TEXT NOT NULL DEFAULT '',
+ patch_note TEXT NOT NULL DEFAULT '',source TEXT NOT NULL DEFAULT 'manual',
+ actor TEXT NOT NULL,ts INTEGER NOT NULL,
+ UNIQUE(asset_id,name,version)
+);
+CREATE INDEX IF NOT EXISTS comp_asset ON components(asset_id,project);
+CREATE TABLE IF NOT EXISTS retests(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ ts INTEGER NOT NULL,kind TEXT NOT NULL,finding_key TEXT NOT NULL,
+ asset_id TEXT NOT NULL,project TEXT NOT NULL,target TEXT NOT NULL,
+ base_run_id INTEGER,retest_run_id INTEGER,
+ old_verdict TEXT NOT NULL,new_verdict TEXT NOT NULL,outcome TEXT NOT NULL,
+ env_diff TEXT NOT NULL DEFAULT '{}',evidence TEXT NOT NULL DEFAULT '',actor TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS retest_asset ON retests(asset_id,project,ts);
+CREATE TABLE IF NOT EXISTS xff_recompute_runs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER NOT NULL,actor TEXT NOT NULL,
+ project TEXT NOT NULL DEFAULT '',asset TEXT NOT NULL DEFAULT '',
+ env TEXT NOT NULL DEFAULT '',entry TEXT NOT NULL DEFAULT '',
+ hours INTEGER NOT NULL DEFAULT 168,total INTEGER NOT NULL,updated INTEGER NOT NULL,
+ unchanged INTEGER NOT NULL,requires_reimport INTEGER NOT NULL,detail TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS xff_recompute_ts ON xff_recompute_runs(ts,id);
+PRAGMA user_version=9;
 COMMIT;
