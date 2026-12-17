@@ -84,6 +84,8 @@ class PoolTests(Base):
             # Private, reserved and absurdly wide ranges never enter a trusted pool.
             (b"10.0.0.0/8 127.0.0.1 0.0.0.0/0 16.0.0.0/4 2000::/3 104.16.0.0/13", 1),
             (b"<html>maintenance</html>", 0),
+            # What a retired vendor list answers today: trusting it would trust everyone.
+            (b"# [DEPRECATION NOTICE] stopped serving on 2026-07-31\n0.0.0.0/0\n::/0\n", 0),
         ):
             self.assertEqual(len(pools.parse(raw)), expected, raw)
 
@@ -121,11 +123,13 @@ class PoolTests(Base):
                 break
             claimed.append(vendor)
             self.assertLess(len(claimed), 40)
-        self.assertEqual(set(claimed), set(cdn_catalog.OFFICIAL_SOURCES))
+        feeds = [p["vendor"] for p in pools.CDN_PRESETS if cdn_catalog.source_urls(p["vendor"])]
+        self.assertEqual(claimed, feeds)
+        self.assertNotIn("edgeone", claimed)
         _, row = self.sync("cloudflare", CF4, CF6)
         self.assertEqual((row["v4"], row["v6"], row["running"], row["error"]), (2, 1, 0, ""))
         with database(True) as db:
-            self.assertEqual(pools.claim(db, ts + pools.LEASE + 1), "edgeone")
+            self.assertEqual(pools.claim(db, ts + pools.LEASE + 1), feeds[1])
             put(db, "cdn_pools_auto", False)
             self.assertIsNone(pools.claim(db, ts + 10**6))
         self.assertEqual(self.post("cdn-pools", {"refresh": "fastly"}).status_code, 200)
@@ -209,9 +213,15 @@ class PoolTests(Base):
 
 
 class RequestLogTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.base = now()
+
     def check(self, origin="scheduled", at=0, **result):
         with database(True) as db:
-            journal.observe(db, self.key, config(db)[1][self.key], {"ts": now() + at, **result}, origin)
+            journal.observe(
+                db, self.key, config(db)[1][self.key], {"ts": self.base + at, **result}, origin
+            )
 
     def items(self, view="issues", extra=""):
         return self.get(f"requests?view={view}{extra}")["items"]
@@ -268,7 +278,8 @@ class RequestLogTests(Base):
 
     def test_manual_check_is_always_kept(self):
         self.check("manual", ok=1, status=200)
-        self.assertEqual(self.items()[0]["origin"], "manual")
+        self.assertFalse(self.items())
+        self.assertEqual(self.items("all")[0]["origin"], "manual")
 
     def test_settings_are_for_admins_and_validated(self):
         self.assertEqual(self.post("requests/settings", {"mode": "debug", "hours": 5}).status_code, 400)
@@ -331,6 +342,20 @@ class OverviewTests(Base):
         self.assertEqual(sum(c[2] for c in cells), 9)
         self.assertLess(max(c[0] for c in cells), d["strip"]["size"])
         self.assertFalse(self.get("report?hours=24&project=乙")["alerts"])
+        one = self.get("related/" + self.key)
+        self.assertEqual((one["posture"]["fail"], len(one["alerts"]), one["cdn"]), (1, 1, "Cloudflare"))
+        self.assertEqual(self.c.get("/api/related/a-missing").status_code, 404)
+        self.assertEqual(webapp.app.test_client().get("/api/related/" + self.key).status_code, 401)
+
+    def test_optional_inputs_report_whether_anything_arrived(self):
+        with database(True) as db:
+            db.execute("DELETE FROM traffic")
+        self.assertFalse(self.get("state")["feeds"]["traffic"])
+        with database(True) as db:
+            db.execute("INSERT INTO traffic(asset_id,project,target,ts) VALUES('x','甲','t',1)")
+        self.assertTrue(self.get("state")["feeds"]["traffic"])
+        with database(True) as db:
+            db.execute("DELETE FROM traffic")
 
 
 if __name__ == "__main__":

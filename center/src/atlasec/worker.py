@@ -13,8 +13,12 @@ import atlasec.modules.web_audit.combos as combos
 from atlasec.modules.monitors.checks import evaluate
 from atlasec.modules.campaigns import engine as campaigns_engine
 from atlasec.modules.notify import weekly as notify_weekly
+from atlasec.modules.delivery import ops as delivery_ops
 from atlasec.modules.notify.notifications import deliver
+from atlasec.scanners import cve_sweep
+from atlasec.scanners import combo_sweep
 from atlasec.scanners import dispatch as scanner_dispatch
+from atlasec.scanners import scheduler
 from atlasec.modules.monitors.probes import LocalProvider, observation_key, observe
 from atlasec.modules.exporter.prometheus import collect, query
 from atlasec.modules.assets import projects
@@ -78,6 +82,17 @@ def local_task(provider, asset, rev, opts):
     return observe(provider, asset)
 
 
+def _warm_payload_catalog():
+    """预热载荷库派生缓存（大库首算 summary()/all_payloads() 需数秒），避免首次 sweep 卡顿。"""
+    try:
+        from atlasec.cve_poc.payloads import catalog
+
+        catalog.summary()
+        catalog.all_payloads(valid_only=True)
+    except Exception:  # noqa: BLE001 - 预热失败不得影响 worker 启动
+        pass
+
+
 def run():
     init()
     with (STATE / "worker.lock").open("w") as lock:
@@ -86,6 +101,7 @@ def run():
 
 
 def _run_locked():
+    _warm_payload_catalog()
     with database(True) as db:
         baseline_audit.recover(db)
     checks = futures.ThreadPoolExecutor(16)
@@ -96,9 +112,13 @@ def _run_locked():
     lab_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="lab-probe")
     combo_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="combo-scan")
     baseline_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="baseline")
+    sweep_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="cve-sweep")
+    csweep_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="combo-sweep")
     trial_job = None
     lab_job = None
     combo_job = None
+    sweep_job = None
+    csweep_job = None
     baseline_job = None
     baseline_active = None
     sync_job = None
@@ -109,14 +129,14 @@ def _run_locked():
     pending = False
     ongoing, due, assets = {}, {}, {}
     prom = notify = None
-    next_prom = cleanup = refresh = 0
+    next_prom = cleanup = refresh = next_sched = 0
     v3_next = scan_next = 0
     rev = None
     budget_ts, budget = 0, 0
     manual = set()
     while True:
         ts = now()
-        trial = lab_task = combo_task = scan = vendor = None
+        trial = lab_task = combo_task = scan = vendor = sweep_task = csweep_task = None
         # A finished layered scan is stored at once, so the next queued one can start.
         if ts >= refresh or (baseline_job and baseline_job.done()):
             with database(True) as db:
@@ -133,6 +153,16 @@ def _run_locked():
                     lab_task = lab_probes.claim(db)
                 if not combo_job or combo_job.done():
                     combo_task = combos.claim(db)
+                if not sweep_job or sweep_job.done():
+                    sweep_task = cve_sweep.claim(db, ts)
+                if not csweep_job or csweep_job.done():
+                    csweep_task = combo_sweep.claim(db, ts)
+                if ts >= next_sched:  # 按项目三档定时调度：到期档次排进既有队列
+                    next_sched = ts + 60
+                    try:
+                        scheduler.tick(db, "scheduler", ts)
+                    except Exception:  # noqa: BLE001 - 调度异常不得中断 worker 主循环
+                        pass
                 if baseline_job and baseline_job.done():
                     try:
                         res = baseline_job.result()
@@ -189,20 +219,15 @@ def _run_locked():
                     )
                     db.execute("DELETE FROM sessions WHERE expires<?", (ts,))
                     db.execute("DELETE FROM audit WHERE ts<?", (ts - 90 * 86400,))
-                    db.execute("DELETE FROM traffic WHERE ts<?", (ts - 7 * 86400,))
-                    db.execute("DELETE FROM waf_events WHERE ts<?", (ts - 7 * 86400,))
-                    db.execute(
-                        "DELETE FROM access_traces WHERE ts<?", (ts - 7 * 86400,)
-                    )
                     db.execute("DELETE FROM ip_checks WHERE ts<?", (ts - 604800,))
                     db.execute("DELETE FROM ip_seen WHERE ts<?", (ts - 604800,))
-                    db.execute("DELETE FROM xff_evidence WHERE ts<?", (ts - 604800,))
                     db.execute("DELETE FROM xff_recompute_runs WHERE ts<?", (ts - 90 * 86400,))
                     db.execute("DELETE FROM trials WHERE ts<?", (ts - 604800,))
-                    db.execute("DELETE FROM baseline_scans WHERE ts<?", (ts - 30 * 86400,))
                     db.execute("DELETE FROM lab_runs WHERE ts<?", (ts - 30 * 86400,))
                     db.execute("DELETE FROM combo_runs WHERE ts<?", (ts - 30 * 86400,))
                     db.execute("DELETE FROM nginx_audits WHERE ts<?", (ts - 90 * 86400,))
+                    # Request/risk tables follow configurable retention (default 7/90 days).
+                    delivery_ops.run_retention_cleanup(db, "worker", ts)
                     journal.cleanup(db, ts)
                     scan_log.cleanup(db, ts)
                     cleanup = ts + 600
@@ -226,6 +251,10 @@ def _run_locked():
                         notify_weekly.run_due(db, ts)
                     except Exception:  # noqa: BLE001
                         put(db, "v3_worker_error", {"stage": "weekly", "ts": ts})
+                    try:
+                        delivery_ops.tick(db, ts)
+                    except Exception:  # noqa: BLE001
+                        put(db, "v3_worker_error", {"stage": "delivery", "ts": ts})
                 if ts >= scan_next:
                     scan_next = ts + 10
                     try:
@@ -242,6 +271,10 @@ def _run_locked():
                 lab_job = lab_pool.submit(lab_probes.run, lab_task)
             if combo_task:
                 combo_job = combo_pool.submit(combos.execute, combo_task)
+            if sweep_task:
+                sweep_job = sweep_pool.submit(cve_sweep.run, sweep_task)
+            if csweep_task:
+                csweep_job = csweep_pool.submit(combo_sweep.run, csweep_task)
             if scan:
                 baseline_active = scan
                 baseline_job = baseline_pool.submit(baseline_audit.execute, scan)

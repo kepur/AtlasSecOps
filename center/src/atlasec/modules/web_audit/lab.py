@@ -28,6 +28,7 @@ import atlasec.scanners.importer as findings_queue
 from atlasec.modules.monitors.checks import public_ip
 from atlasec.modules.monitors.exchange import Trace, describe, redact_path
 from atlasec.modules.assets.projects import InputError
+from atlasec.core import probe_identity
 from atlasec.core.db import ROOT, audit, config, database, digest, dump, now, rows
 
 METHODS = ("GET", "POST", "PUT", "PATCH")
@@ -782,12 +783,7 @@ class Prober:
                 separators=(",", ":"),
             ).encode()
             content_type = "application/json"
-        base_headers = {
-            "User-Agent": "AtlasSecOps-Lab/1.0",
-            "Accept": "*/*",
-            "Accept-Encoding": "identity",
-            "Connection": "close",
-        }
+        base_headers = probe_identity.headers(extra={"Accept": "*/*"})
         if content_type:
             base_headers["Content-Type"] = content_type
         base_headers.update(headers)
@@ -871,6 +867,10 @@ def _ip_verdict(base, response, sentinel):
             "risk",
             f"携带伪造标识后状态由 {base['status']} 变为 {response['status']}，疑似绕过访问限制",
         )
+    if response["status"] in (401, 403):
+        # 携带伪造标识后被拒绝（如 nginx 对非白名单 IP 统一返回 403）：
+        # 说明伪造 IP 未被信任、访问策略拦截生效，属正常拦截，不作为候选证据。
+        return None, ""
     if response["status"] != base["status"]:
         return (
             "review",

@@ -1,7 +1,7 @@
 "use strict";
 // v3 platform console: authorization ledger, engine registry, CVE library,
 // recon/CDN-XFF assessment, AI assist, campaigns and config releases.
-let v3State = { overview: null, assess: null, recon: null, tab: "access" };
+let v3State = { overview: null, assess: null, recon: null, probe: null, batch: null, cvePayloads: null, cveProbe: null, cveCoverage: null, cveDrafts: [], cveSweep: null, tab: "access" };
 const v3Names = {
   pending_review: ["待人工复核", "amber"],
   returned: ["退回补证", "amber"],
@@ -36,6 +36,15 @@ const v3Names = {
   observed_differential: ["观测到差异", "amber"],
   xff_spoofable: ["XFF 可被伪造", "red"],
   not_spoofable: ["XFF 不可伪造", "green"],
+  xff_reflection_candidate: ["响应反射注入值（待确认）", "amber"],
+  verified: ["已验证", "green"],
+  insufficient: ["证据不足", "amber"],
+  not_covered: ["未覆盖", ""],
+  exposed: ["SBOM 命中资产", "red"],
+  kev: ["KEV 已知利用", "amber"],
+  epss_high: ["高 EPSS", "blue"],
+  other: ["其余", ""],
+  skipped: ["跳过", ""],
   origin_isolation_candidate: ["源站疑似已隔离", "green"],
   origin_exposure_candidate: ["源站疑似暴露", "red"],
 };
@@ -196,7 +205,7 @@ function v3ReplayPanel(d) {
   ]);
   const presets = (d.chains || []).map((c) => [
     esc(c.title), '<div class="riskText">' + esc(c.steps.map((k) => d.replay_skills[k] || k).join(" → ")) + "</div>",
-    (canReplay() ? btn("选择资产回放", "v3ReplayNew", c.id) : "只读") + labButton(c.id),
+    (canReplay() ? btn("选择资产回放", "v3ReplayNew", c.id) : "只读") + reviewButtons(d, c.id),
   ]);
   return panel("技能组合复现",
     '<p class="note">按顺序回放同一资产的本地证据，不向资产发送请求。各步独立核对，缺少记录会标为未测试。</p>' +
@@ -285,13 +294,14 @@ function v3CvePanel(d) {
     esc(c.verification_level || "—"),
     badge(c.poc_available ? "PoC 可用" : "仅 L2 检测", c.poc_available ? "amber" : "blue"),
     c.complete ? badge("结构完整", "green") : badge("缺: " + (c.missing || []).join(","), "red"),
-    v3Role()==="admin" ? btn("验证证据","v3LabSingle",c.id) : "只读",
+    '<span class="mono">' + esc(c.payload_count ?? 0) + '</span> ' + btn("探测载荷", "v3CvePayloads", c.id),
+    reviewButtons(d, c.id, true) || "只读",
   ]);
   const chains = (d.chains || []).map((c) => [
     esc(c.id),
     esc(c.title),
     '<div class="riskText">' + esc((c.steps || []).join(" → ")) + "</div>",
-    (canReplay() ? btn("离线回放", "v3ReplayNew", c.id) : "只读") + labButton(c.id),
+    (canReplay() ? btn("离线回放", "v3ReplayNew", c.id) : "只读") + reviewButtons(d, c.id),
   ]);
   const integrity = cve.integrity || {};
   return panel(
@@ -300,12 +310,203 @@ function v3CvePanel(d) {
       esc(cve.count ?? items.length) +
       " 条 CVE，完整性校验 " +
       (integrity.ok ? badge("通过", "green") : badge("异常: " + (integrity.errors || []).join("; "), "red")) +
-      "。可在漏洞情报库勾选更多 CVE 进行组合核对。</p>" +
+      "。一键核验自动匹配生效授权，批量读取已有证据，未匹配的资产会列明原因。</p>" +
       (d.chain_errors || []).map(e=>'<p class="info danger">已跳过无效组合 '+esc(e)+'</p>').join("") +
-      table(["CVE", "标题/组件", "门禁", "验证级别", "PoC", "目录完整性","操作"], rows) +
+      table(["CVE", "标题/组件", "门禁", "验证级别", "PoC", "目录完整性", "探测载荷", "操作"], rows) +
+      v3CveCoveragePanel() +
+      v3CvePayloadPanel() +
       "<h3 class=\"inset\">组合链（离线证据回放）</h3>" +
       (chains.length ? table(["链", "标题", "步骤", "操作"], chains) : '<p class="note">暂无组合链。</p>'),
-  ) + labPanel(d);
+  ) + (labOptions(d).length ? labPanel(d) : "");
+}
+
+function v3CveCoveragePanel() {
+  const cov = v3State.cveCoverage;
+  const drafts = v3State.cveDrafts || [];
+  const canManage = ["admin", "security_analyst"].includes(v3Role());
+  let html = "";
+  if (cov) {
+    const intel = cov.intel || {};
+    const lib = cov.library || {};
+    const d = cov.drafts || {};
+    const gapRows = (cov.gaps || []).slice(0, 20).map((g) => [
+      esc(g.cve),
+      '<div class="riskText">' + esc(g.title || "") + "</div>",
+      v3Badge(g.priority),
+      esc(g.kev ? "是" : "否"),
+      esc(g.epss ?? 0),
+      g.in_library ? badge("已收录", "green") : badge("未收录", ""),
+      g.draft_pending ? badge("待复核草稿", "amber") : badge("无模板", ""),
+    ]);
+    const draftRows = drafts.map((item) => [
+      "#" + item.id,
+      esc(item.cve_id),
+      '<div class="riskText">' + esc(item.title || item.template_id) + "</div>",
+      '<div class="riskText mono">' + esc(item.template_path || "") + "</div>",
+      esc(item.severity || "—"),
+      item.lab_status ? badge(item.lab_status, item.lab_status === "passed" ? "green" : "amber") : "",
+      canManage
+        ? btn("批准", "v3CveReviewApprove", item.id, "primary") + " " + btn("拒绝", "v3CveReviewReject", item.id)
+        : "只读",
+    ]);
+    html +=
+      '<div class="pad"><h3>模板复用与 CVE 覆盖率（§5.2）</h3>' +
+      '<p class="note">漏洞情报 CVE ' +
+      esc(intel.total ?? 0) +
+      " 条，已批准只读探测载荷覆盖 " +
+      esc(intel.with_approved_payload ?? 0) +
+      " 条（" +
+      esc(((intel.coverage_ratio || 0) * 100).toFixed(1)) +
+      "%）；KEV " +
+      esc(intel.kev ?? 0) +
+      "，命中资产 SBOM " +
+      esc(intel.exposed ?? 0) +
+      "；复现库 " +
+      esc(lib.cves ?? 0) +
+      " 条；待复核草稿 " +
+      esc(d.draft ?? 0) +
+      " 条。</p>" +
+      (gapRows.length
+        ? "<h4>未覆盖缺口（按 SBOM 命中 → KEV → 高 EPSS 排序，共 " +
+          esc(cov.gap_total ?? 0) +
+          " 条）</h4>" +
+          table(["CVE", "标题", "优先级", "KEV", "EPSS", "复现库", "草稿"], gapRows)
+        : '<p class="note">情报库暂无未覆盖 CVE（或尚未同步情报）。</p>') +
+      (draftRows.length
+        ? "<h4>待人工复核的 Nuclei 模板草稿（" + esc(draftRows.length) + "）</h4>" +
+          table(["草稿", "CVE", "模板标题", "模板路径", "严重度", "靶场回归", "操作"], draftRows)
+        : '<p class="note">暂无待复核草稿。导入的 Nuclei 模板先作为草稿保存，经人工复核 + 靶场回归后才写入复现库并允许执行。</p>') +
+      "</div>";
+  }
+  const buttons =
+    (canManage ? btn("导入 Nuclei 模板", "v3CveImportOpen", "", "primary") + " " : "") +
+    (canManage && drafts.length ? btn("一键批量核准草稿", "v3CveApproveAll", "") + " " : "") +
+    (canManage ? btn("一键项目白帽探测", "v3CveSweep", "", "primary") + " " : "") +
+    btn("加载覆盖率与草稿", "v3CveCoverage", "");
+  return (
+    '<div class="pad"><h3>Nuclei 模板复用（人工复核 + 靶场回归）</h3>' +
+    '<p class="note">复用已核验的开源 Nuclei 模板：只接受只读 GET/HEAD/OPTIONS、无 OOB 回调、无攻击载荷列表的模板；AI 与代码不自动生成利用 payload，不为凑数造脚本。<b>一键批量核准</b>把只读检测草稿经人工确认后批量写入复现库，<b>一键项目白帽探测</b>再按项目把已核准 CVE 分布探测（基础即时 + CVE 白帽 6–72h），命中进复核队列并按严重度告警。</p>' +
+    v3SweepStatus() +
+    buttons +
+    "</div>" +
+    html
+  );
+}
+
+async function v3LoadCveCoverage() {
+  const cov = await api("cve-poc/coverage?gap_limit=20");
+  const drafts = await api("cve-poc/import/drafts?state=draft&limit=30");
+  v3State.cveCoverage = cov;
+  v3State.cveDrafts = drafts.drafts || [];
+  try {
+    v3State.cveSweep = (await api("cve-poc/sweep/status")).sweep || null;
+  } catch (e) {
+    v3State.cveSweep = null;
+  }
+}
+
+function v3SweepStatus() {
+  const s = v3State.cveSweep;
+  if (!s) return "";
+  const running = s.state === "active";
+  const pct = s.total ? Math.round((s.done / s.total) * 100) : 100;
+  const next =
+    running && s.next_due
+      ? "，下一次约 " + new Date(s.next_due * 1000).toLocaleString()
+      : "";
+  return (
+    '<p class="note">最近一次一键探测 · 项目 <b>' +
+    esc(s.project || "—") +
+    "</b>：" +
+    badge(
+      running ? "进行中" : s.state === "done" ? "已完成" : s.state,
+      running ? "blue" : s.state === "done" ? "green" : "amber",
+    ) +
+    "　CVE 探测 " +
+    esc(s.done ?? 0) +
+    " / " +
+    esc(s.total ?? 0) +
+    "（" +
+    esc(pct) +
+    "%）　观测候选 " +
+    esc(s.observed ?? 0) +
+    "　窗口 " +
+    esc(s.window_hours ?? 0) +
+    "h" +
+    esc(next) +
+    (running && ["admin", "security_analyst"].includes(v3Role())
+      ? " " + link("停止", "v3CveSweepStop", s.id)
+      : "") +
+    "</p>"
+  );
+}
+
+function v3CvePayloadPanel() {
+  const data = v3State.cvePayloads;
+  const probe = v3State.cveProbe;
+  let html = "";
+  if (data) {
+    const items = (data.payloads || []).map((p) => [
+      esc(p.id),
+      esc(p.kind),
+      esc(p.gate + " / " + p.mode),
+      p.safe ? badge("安全", "green") : badge("需 L3", "amber"),
+      '<div class="riskText">' + esc(p.description || "") + "</div>",
+      (p.validation?.ok ? badge("校验通过", "green") : badge("校验失败: " + (p.validation?.errors || []).join(","), "red")) +
+        " " + esc(p.source || ""),
+    ]);
+    html +=
+      '<div class="pad"><h3>每个 CVE 对应的探测载荷 · ' +
+      esc(data.cve || "") +
+      "</h3>" +
+      (items.length
+        ? table(["载荷编号", "类型", "门禁/模式", "安全性", "说明", "校验"], items)
+        : '<p class="note">该 CVE 暂无可用的探测载荷。</p>') +
+      '<p class="note">载荷均携带 atlasec-&lt;token&gt; 唯一安全标记；L2 仅执行只读探测（GET/HEAD/OPTIONS 或 TLS ClientHello），不执行利用、不自动确认，命中只记为 observed 候选。</p>' +
+      (["admin", "security_analyst"].includes(v3Role())
+        ? btn("生成探测计划", "v3CveProbePlan", data.cve || "", "primary")
+        : "") +
+      "</div>";
+  }
+  if (probe) {
+    const plan = probe.plan || {};
+    const result = probe.result;
+    const rows = (plan.payloads || []).map((p) => [
+      esc(p.id),
+      esc(p.kind),
+      esc(p.gate + " / " + p.mode),
+      '<div class="riskText mono">' + esc(p.marker || "") + "</div>",
+      '<div class="riskText">' + esc(JSON.stringify(p.request || {}).slice(0, 160)) + "</div>",
+    ]);
+    html +=
+      '<div class="pad"><h3>探测计划 · ' +
+      esc(plan.cve || "") +
+      " · " +
+      esc(plan.target || "") +
+      "</h3><p>门禁 " +
+      esc(plan.gate || "") +
+      "，授权 " +
+      (plan.allowed ? badge("允许", "green") : badge("拒绝: " + (plan.reasons || []).join(","), "red")) +
+      "，载荷 " +
+      esc(plan.payload_count ?? (plan.payloads || []).length) +
+      " 条。</p>" +
+      (rows.length ? table(["载荷", "类型", "门禁/模式", "安全标记", "请求模板"], rows) : "") +
+      (result
+        ? "<p>执行结果：" +
+          v3Badge(result.state) +
+          "，发送 " +
+          esc(result.sent ?? 0) +
+          " 次，观测候选 " +
+          esc(result.observed ?? 0) +
+          "，停止原因 " +
+          esc(result.stop_reason || "—") +
+          "</p>"
+        : plan.allowed
+          ? btn("执行 L2 探测（需确认）", "v3CveProbeRun", "", "primary")
+          : "") +
+      "</div>";
+  }
+  return html;
 }
 
 function v3AssessPanel(d) {
@@ -347,10 +548,99 @@ function v3AssessPanel(d) {
       "</p>" +
       rawView(assess.report || {}) +
       "</div>";
+  const probe = v3State.probe;
+  if (probe) {
+    const plan = probe.plan || {};
+    html +=
+      '<div class="pad"><h3>伪造 XFF 主动探测（' +
+      esc(plan.target || "") +
+      "）</h3><p>计划 " +
+      esc(plan.plan_id || "") +
+      "：节点 " +
+      esc((plan.edges || []).length) +
+      " 个，探测头 " +
+      esc((plan.cases || []).length) +
+      " 项，上限 " +
+      esc(plan.limits?.max_requests ?? "") +
+      " 次请求；门禁 " +
+      (plan.gate?.allowed ? badge("L2 已授权", "green") : badge("已拒绝", "red")) +
+      "。</p>" +
+      ((plan.edges || []).length
+        ? table(
+            ["CDN 厂商", "官方网段", "节点（脱敏）"],
+            plan.edges.map((e) => [esc(e.label || e.vendor), esc(e.network), esc(e.ip_masked)]),
+          )
+        : "") +
+      (probe.result
+        ? "<p>执行结果：" +
+          v3Badge(probe.result.conclusion) +
+          "，发送 " +
+          esc(probe.result.requests_sent) +
+          " 次，停止：" +
+          (probe.result.stop ? "是（" + esc(probe.result.stop_reason || "") + "）" : "否") +
+          "；" +
+          esc(probe.result.statement || "") +
+          "</p>" +
+          rawView({ results: probe.result.results || [] })
+        : "") +
+      "</div>";
+  }
+  const batch = v3State.batch || d.xff_batch;
+  if (batch) {
+    const s = batch.summary || {};
+    const rows = (batch.items || []).map((it) => [
+      esc(it.domain || ""),
+      v3Badge(it.status),
+      esc(it.reason_label || it.reason || ""),
+      esc(it.cname || "—"),
+      esc(it.cdn_vendor || "—"),
+      esc((it.edge_nodes || []).length),
+      v3Badge(it.conclusion || "not_tested"),
+      it.app_adopted === true ? "是" : it.app_adopted === false ? "否" : "未知",
+      it.access_decision?.affected === true
+        ? badge("已确认影响", "red")
+        : it.access_decision?.suspected
+        ? badge("疑似影响", "yellow")
+        : it.access_decision?.affected === false
+        ? badge("未观察到影响", "green")
+        : badge("待确认", ""),
+      esc(it.requests_sent ?? 0),
+    ]);
+    html +=
+      '<div class="pad"><h3>项目批量真实链路核验（' +
+      esc(batch.project || "") +
+      " · " +
+      esc(batch.batch_id || "") +
+      "）</h3><p>已验证 " +
+      esc(s.verified ?? 0) +
+      " / 证据不足 " +
+      esc(s.insufficient ?? 0) +
+      " / 未覆盖 " +
+      esc(s.not_covered ?? 0) +
+      " / 跳过 " +
+      esc(s.skipped ?? 0) +
+      "，发送 " +
+      esc(s.requests_sent ?? 0) +
+      " 次；应用采信 " +
+      esc(s.spoofable_confirmed ?? 0) +
+      "，访问决策确认受影响 " +
+      esc(s.access_decision_confirmed ?? 0) +
+      "。</p><p class=\"note\">解析归属、历史日志和离线回放不计入真实链路验证；仅「已验证」表示真实 CDN 节点 Host 绑定探测并具备应用证据。</p>" +
+      (rows.length
+        ? table(["域名", "状态", "原因", "CNAME", "CDN", "节点", "结论", "应用采信", "访问决策", "请求"], rows)
+        : '<p class="note">该项目暂无域名。</p>') +
+      "</div>";
+  }
   return panel(
     "多级接口发现与 CDN / XFF 边界评估",
     html,
-    btn("多级接口发现", "v3RunRecon") + btn("CDN/XFF 评估", "v3RunAssess", "", "primary"),
+    btn("多级接口发现", "v3RunRecon") +
+      btn("CDN/XFF 评估", "v3RunAssess", "", "primary") +
+      (["admin", "security_analyst"].includes(v3Role()) ? btn("伪造探测（需授权）", "v3ProbePlan") : "") +
+      (["admin", "security_analyst"].includes(v3Role()) ? btn("批量真实链路核验", "v3BatchRun", "", "primary") : "") +
+      (probe?.plan && !probe.result && ["admin", "security_analyst"].includes(v3Role())
+        ? btn("确认执行探测", "v3ProbeRun", "", "primary")
+        : ""),
   );
 }
 
@@ -418,41 +708,51 @@ function v3WeeklyPanel(d) {
   );
 }
 
-const v3Tabs = {
-  access: ["授权与审批", (d) => d.authorizations?.length, (d) => v3AuthTable(d) + v3L3Table(d)],
-  lab: ["隔离证据验证", (d) => d.lab_checks?.filter(r=>r.state==="pending_review").length, labPanel],
-  replay: ["技能组合复现", (d) => d.chains?.length, v3ReplayPanel],
-  campaign: ["Campaign", (d) => d.campaigns?.length, v3CampaignPanel],
-  release: ["配置发布", (d) => d.releases?.length, v3ReleasePanel],
-  assess: ["发现与边界评估", (d) => d.routes?.length, v3AssessPanel],
-  ai: ["AI 辅助", (d) => d.ai_annotations?.length, v3AiPanel],
-  notify: ["周报与通知", () => null, v3WeeklyPanel],
-  tools: ["引擎注册表", (d) => d.tools?.length, v3RegistryPanel],
-  cve: ["CVE 复现库", (d) => d.cve?.count, v3CvePanel],
+const v3Panels = {
+  access: (d) => v3AuthTable(d) + v3L3Table(d),
+  campaign: v3CampaignPanel,
+  cve: v3CvePanel,
+  replay: v3ReplayPanel,
+  lab: labPanel,
+  assess: v3AssessPanel,
+  release: v3ReleasePanel,
+  ai: v3AiPanel,
+  notify: v3WeeklyPanel,
+  tools: v3RegistryPanel,
 };
+// Related panels share a tab. v3State.tab may name any panel; its group opens.
+const v3Groups = [
+  ["access", "授权与任务", ["access", "campaign"], (d) => d.authorizations?.length],
+  ["cve", "复现与验证", ["cve", "replay", "lab"], (d) => d.cve?.count],
+  ["assess", "发现与边界", ["assess"], (d) => d.routes?.length],
+  ["release", "发布与配置", ["release", "ai", "notify"], (d) => d.releases?.length],
+  ["tools", "引擎注册表", ["tools"], (d) => d.tools?.length],
+];
+const v3Group = () => v3Groups.find(([, , list]) => list.includes(v3State.tab)) || v3Groups[0];
 function v3Body(d) {
-  const down = d.registry?.downgraded?.length || 0;
+  const down = d.registry?.downgraded?.length || 0,
+    [current, , list] = v3Group();
   return (
     '<div class="cards">' +
-    card("生效授权", d.authorizations?.length || 0, "主动任务必须绑定授权", 2, "green") +
-    card("扫描引擎", d.registry?.tools ?? 0, "待核验或已降级 " + down + " 款", 11, down ? "amber" : "blue") +
-    card("CVE 复现库", d.cve?.count ?? 0, "组合链 " + (d.chains || []).length + " 条", 5, "blue") +
-    card("AI 批注", (d.ai_annotations || []).length, "数据库版本 v" + esc(d.schema_version), 13, "") +
+    kpi("生效授权", d.authorizations?.length || 0, "主动任务必须绑定授权", "", "v3Tab", "access") +
+    kpi("任务编排", d.campaigns?.length || 0, "进行中 " + (d.campaigns || []).filter((c) => c.state === "running").length + " 个", "", "v3Tab", "campaign") +
+    kpi("CVE 复现库", d.cve?.count ?? 0, "组合链 " + (d.chains || []).length + " 条", "", "v3Tab", "cve") +
+    kpi("扫描引擎", d.registry?.tools ?? 0, "待核验或已降级 " + down + " 款", down ? "warn" : "", "v3Tab", "tools") +
     "</div>" +
     tabsBar(
-      Object.entries(v3Tabs).map(([k, [label, count]]) => [k, label, count(d) ?? 0 ? count(d) : null]),
-      v3State.tab,
+      v3Groups.map(([k, label, , count]) => [k, label, count(d) || null]),
+      current,
       "v3Tab",
     ) +
     '<div data-key="' +
-    v3State.tab +
+    current +
     '">' +
-    v3Tabs[v3State.tab][2](d) +
+    list.map((k) => '<div id="v3-' + k + '">' + (v3Panels[k](d) || "") + "</div>").join("") +
     "</div>"
   );
 }
 async function v3Page() {
-  titleActions("");
+  titleActions(btn("交付与探测", "deliveryOpen", "probe"));
   mount($("#content"), "13", keep("v3Body", skeleton()));
   await fillFrom($("#v3Body"), "v3", () => api("v3/overview"), (d) => {
     v3State.overview = d;
@@ -471,7 +771,9 @@ async function v3Action(action, id) {
   if (action.startsWith("v3Lab")) return labAction(action,id);
   if (action === "v3Tab") {
     v3State.tab = id;
-    return patch($("#v3Body"), v3Body(v3State.overview));
+    patch($("#v3Body"), v3Body(v3State.overview));
+    if (id !== v3Group()[0]) $("#v3-" + id).scrollIntoView({ block: "start" });
+    return;
   }
   if (action === "v3ReplayNew" && canReplay())
     return v3ReplayForm(v3State.overview.chains.find((c) => c.id === id));
@@ -706,5 +1008,238 @@ async function v3Action(action, id) {
   if (action === "v3WeeklyRun" && admin) {
     const r = await api("notify/weekly/run", {});
     return v3Refresh("周报任务：" + (r.state || "已执行") + "，入队 " + ((r.channels || []).join(", ") || "无"));
+  }
+  if (action === "v3ProbePlan" && ["admin", "security_analyst"].includes(role)) {
+    const auths = (v3State.overview?.authorizations || [])
+      .map((a) => '<option value="' + esc(a.id) + '">' + esc(a.id + " · " + (a.targets || []).join(",")) + "</option>")
+      .join("");
+    modal(
+      "伪造 XFF 主动探测计划（仅限授权范围内、官方 CDN 地址池节点）",
+      '<div class="grid"><label>授权编号<input name="authorization_id" required list="v3ProbeAuths" placeholder="AUTH-..."><datalist id="v3ProbeAuths">' +
+        auths +
+        '</datalist></label><label>目标域名<input name="target" required placeholder="shop.example.org"></label><label>CDN 节点 IP（逗号，可空）<input name="edge_ips" placeholder="留空则从资产解析或厂商地址池选择"></label><label>关联资产 ID（可空）<input name="asset_id"></label><label>CDN 厂商（逗号，可空）<input name="vendors" placeholder="cloudflare"></label><label>路径<input name="path" value="/"></label></div><p class="note">仅 GET，不跟随重定向；节点必须属于官方 CDN 地址池；发现内网地址立即停止。执行前会再次校验授权。</p>',
+      "生成计划",
+      async (v) => {
+        const payload = {
+          authorization_id: v.authorization_id.trim(),
+          target: v.target.trim(),
+          edge_ips: v3Lines(v.edge_ips),
+          vendors: v3Lines(v.vendors),
+          asset_id: v.asset_id.trim(),
+          path: v.path.trim() || "/",
+        };
+        const plan = await api("cdn-xff/probe/plan", payload);
+        v3State.probe = { plan };
+        dlg.close();
+        await v3Refresh("探测计划已生成：" + plan.plan_id + "（节点 " + (plan.edges || []).length + "）");
+      },
+    );
+    return;
+  }
+  if (action === "v3ProbeRun" && ["admin", "security_analyst"].includes(role)) {
+    const plan = v3State.probe?.plan;
+    if (!plan) return;
+    const result = await api("cdn-xff/probe/execute", { plan, confirm: true });
+    v3State.probe = { plan, result };
+    return v3Refresh("探测完成：" + result.conclusion + "（发送 " + result.requests_sent + " 次）");
+  }
+  if (action === "v3CveCoverage") {
+    await v3LoadCveCoverage();
+    return v3Refresh("已加载 CVE 覆盖率与待复核草稿");
+  }
+  if (action === "v3CveImportOpen" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "导入 Nuclei 模板（只读检测模板 → 草稿 → 人工复核）",
+      '<div class="grid"><label class="full">模板目录（默认 state/nuclei-templates/http/cves）<input name="source_dir" placeholder="例如 /opt/nuclei-templates/http/cves"></label><label>最多导入条数<input name="limit" type="number" min="1" value="200"></label><label>仅预览（不写库）<select name="dry_run"><option value="false">否</option><option value="true">是</option></select></label><label class="full">仅指定 CVE（逗号分隔，可空）<input name="cve_ids" placeholder="CVE-2021-41773,CVE-2000-0760"></label></div><p class="note">只翻译只读 GET/HEAD/OPTIONS 且无 interactsh/OOB、无攻击载荷列表的模板；非只读/含利用步骤的模板会被跳过并计数，不会自动生成替代脚本。导入后需人工复核 + 靶场回归才上线。</p>',
+      "开始导入",
+      async (v) => {
+        const payload = {
+          source_dir: v.source_dir.trim(),
+          limit: +v.limit || undefined,
+          dry_run: v.dry_run === "true",
+          cve_ids: v3Lines(v.cve_ids),
+        };
+        const res = await api("cve-poc/import/nuclei", payload);
+        dlg.close();
+        await v3LoadCveCoverage();
+        await v3Refresh(
+          (res.dry_run ? "预览" : "导入") +
+            "完成：扫描 " +
+            res.scanned +
+            "，可翻译 " +
+            res.eligible_templates +
+            "，" +
+            (res.dry_run ? "可导入 " : "新增草稿 ") +
+            res.imported +
+            "，重复 " +
+            res.duplicates,
+        );
+      },
+    );
+    return;
+  }
+  if (action === "v3CveReviewApprove" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "批准 Nuclei 模板载荷（人工复核 + 靶场回归）",
+      '<div class="grid"><label>靶场回归结果<select name="lab_status"><option value="passed">passed（已通过）</option><option value="not_applicable">not_applicable（不适用，需说明）</option></select></label><label>回归记录编号<input name="lab_ref" placeholder="LAB-..."></label><label class="full">复核说明<input name="note" placeholder="not_applicable 时必填：说明为何无需靶场回归"></label></div><p class="note">批准后载荷写入 cve_poc/&lt;CVE&gt;/payloads/ 并登记到 _index.yml，成为 L2 只读探测载荷；仍不执行 L3 PoC。</p>',
+      "批准",
+      async (v) => {
+        const res = await api("cve-poc/import/review", {
+          ids: [+id],
+          decision: "approve",
+          lab_status: v.lab_status,
+          lab_ref: v.lab_ref.trim(),
+          note: v.note.trim(),
+        });
+        dlg.close();
+        await v3LoadCveCoverage();
+        const first = (res.results || [])[0] || {};
+        await v3Refresh(first.ok ? "已批准并写入复现库" : "批准失败：" + (first.error || "unknown"));
+      },
+    );
+    return;
+  }
+  if (action === "v3CveReviewReject" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "拒绝 Nuclei 模板载荷草稿",
+      '<div class="grid"><label class="full">拒绝原因<input name="note" placeholder="例如：请求含破坏性参数 / 签名易误报"></label></div>',
+      "拒绝",
+      async (v) => {
+        const res = await api("cve-poc/import/review", {
+          ids: [+id],
+          decision: "reject",
+          note: v.note.trim(),
+        });
+        dlg.close();
+        await v3LoadCveCoverage();
+        await v3Refresh("已拒绝草稿（" + (res.rejected || 0) + " 条）");
+      },
+    );
+    return;
+  }
+  if (action === "v3CveApproveAll" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "一键批量核准草稿（人工复核）",
+      '<div class="grid"><label class="full">复核说明（必填）<input name="note" maxlength="500" value="只读检测模板（GET/HEAD/OPTIONS、无利用动作），靶场回归不适用，经人工复核批量上线"></label><label class="full">仅指定 CVE（逗号分隔，可空=全部草稿）<input name="cve_ids" placeholder="留空＝核准全部待复核草稿"></label></div><p class="note">批量核准即由你作为复核人确认：这些均为只读检测模板，无攻击动作，靶场回归不适用（lab_status=not_applicable）。核准后写入复现库，成为 L2 只读探测载荷，仍不执行 L3 PoC。</p>',
+      "确认批量核准",
+      async (v) => {
+        const res = await api("cve-poc/import/review-all", {
+          note: v.note.trim(),
+          cve_ids: v3Lines(v.cve_ids),
+        });
+        dlg.close();
+        await v3LoadCveCoverage();
+        await v3Refresh(
+          "批量核准完成：批准 " + (res.approved || 0) + " / " + (res.total || 0) + (res.failed ? "，失败 " + res.failed : ""),
+        );
+      },
+    );
+    return;
+  }
+  if (action === "v3CveSweep" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "一键项目白帽探测（基础即时 + CVE 白帽 6–72h）",
+      '<div class="grid"><label class="full">项目<input name="project" required maxlength="100" placeholder="项目名称"></label><label>分布窗口（小时，6–72）<input name="window_hours" type="number" min="6" max="72" value="24"></label></div><p class="note">按项目一键启动：立即对已授权域名跑基础暴露扫描（Tier1），并把每个 SBOM 命中、<b>已核准</b>的 CVE 作为只读 L2 检测载荷在窗口内分布探测（Tier2）。仅覆盖已核准载荷（未复核草稿不探测），命中进复核队列并按严重度告警。深度组合（Tier3）仍用组合扫描按周进行。</p>',
+      "启动一键探测",
+      async (v) => {
+        const res = await api("cve-poc/sweep", {
+          project: v.project.trim(),
+          window_hours: +v.window_hours || 24,
+        });
+        dlg.close();
+        await v3LoadCveCoverage();
+        await v3Refresh(
+          "已启动：项目 " + res.project + "，授权域名 " + res.assets + " 个，排程 CVE 探测 " + res.tasks + " 个（基础扫描 " + res.baseline_enqueued + " 个，窗口 " + res.window_hours + "h）",
+        );
+      },
+    );
+    return;
+  }
+  if (action === "v3CveSweepStop" && ["admin", "security_analyst"].includes(role)) {
+    await api("cve-poc/sweep/stop", { sweep_id: +id });
+    await v3LoadCveCoverage();
+    return v3Refresh("已停止该项目的白帽探测");
+  }
+  if (action === "v3CvePayloads") {
+    const data = await api("cve-poc/payloads?cve_id=" + encodeURIComponent(id));
+    v3State.cvePayloads = { cve: id, payloads: data.payloads || [] };
+    v3State.cveProbe = null;
+    return v3Refresh("已加载 " + (data.payloads || []).length + " 条探测载荷");
+  }
+  if (action === "v3CveProbePlan" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "生成 CVE 探测载荷计划（L2 授权探测，非破坏）",
+      '<div class="grid"><label>CVE<input name="cve_id" required value="' +
+        esc(id || v3State.cvePayloads?.cve || "") +
+        '"></label><label>授权编号<input name="authorization_id" required placeholder="AUTH-..."></label><label>目标域名<input name="target" required placeholder="shop.example.org"></label><label>项目（可空）<input name="project"></label><label>关联资产 ID（可空）<input name="asset_id"></label></div><p class="note">仅生成计划并渲染对应载荷；执行前会再次校验 L2 授权台账与目标白名单。</p>',
+      "生成计划",
+      async (v) => {
+        const plan = await api("cve-poc/probe/plan", {
+          cve_id: v.cve_id.trim(),
+          authorization_id: v.authorization_id.trim(),
+          target: v.target.trim(),
+          project: v.project.trim(),
+          asset_id: v.asset_id.trim(),
+        });
+        v3State.cveProbe = { plan };
+        dlg.close();
+        await v3Refresh("探测计划已生成：" + (plan.payload_count ?? 0) + " 条载荷");
+      },
+    );
+    return;
+  }
+  if (action === "v3CveProbeRun" && ["admin", "security_analyst"].includes(role)) {
+    const plan = v3State.cveProbe?.plan;
+    if (!plan) return;
+    modal(
+      "确认执行 CVE 探测载荷（仅 L2 只读探测）",
+      '<p>目标：' +
+        esc(plan.target || "") +
+        "，CVE：" +
+        esc(plan.cve || "") +
+        "，载荷 " +
+        esc(plan.payload_count ?? 0) +
+        ' 条。请求将携带唯一安全标记，命中只记为 observed 候选，不自动确认漏洞。</p><label class="check"><input type="checkbox" name="confirm" value="true"> 我已确认目标在授权台账白名单内，并同意发送只读探测请求</label>',
+      "执行探测",
+      async (v) => {
+        if (v.confirm !== "true") throw Error("必须勾选确认后才能执行");
+        const result = await api("cve-poc/probe/execute", {
+          cve_id: plan.cve,
+          authorization_id: plan.authorization?.authorization_id || "",
+          target: plan.target,
+          confirm: true,
+        });
+        v3State.cveProbe = { plan, result };
+        dlg.close();
+        await v3Refresh("探测完成：" + result.state + "（发送 " + result.sent + "，观测候选 " + result.observed + "）");
+      },
+    );
+    return;
+  }
+  if (action === "v3BatchRun" && ["admin", "security_analyst"].includes(role)) {
+    modal(
+      "项目批量真实链路核验（IP-10）",
+      '<div class="grid"><label>项目<input name="project" required placeholder="项目名称"></label><label>仅预览计划<select name="dry_run"><option value="false">否（发送真实探测）</option><option value="true">是（不发送请求）</option></select></label><label>每域名节点数<input name="edges_per_domain" type="number" min="1" max="8" value="1"></label><label>单批域名上限<input name="limit" type="number" min="1" max="100" value="50"></label><label>单批请求预算<input name="max_total_requests" type="number" min="1" max="1000" value="200"></label><label>路径<input name="path" value="/"></label></div><p class="note">仅对项目内已授权域名发起；节点必须属于官方 CDN 地址池；绑定目标 Host/SNI，仅 GET，不跟随重定向，遇内网地址即停。解析归属、历史日志和离线回放不计入真实链路验证。</p>',
+      "开始核验",
+      async (v) => {
+        const payload = {
+          project: v.project.trim(),
+          dry_run: v.dry_run === "true",
+          edges_per_domain: +v.edges_per_domain || 1,
+          limit: +v.limit || 50,
+          max_total_requests: +v.max_total_requests || 200,
+          path: v.path.trim() || "/",
+        };
+        if (!payload.dry_run) payload.confirm = true;
+        const res = await api("cdn-xff/batch-verify", payload);
+        v3State.batch = res;
+        dlg.close();
+        const s = res.summary || {};
+        await v3Refresh(
+          "批量核验完成：已验证 " + (s.verified ?? 0) + "，证据不足 " + (s.insufficient ?? 0) + "，未覆盖 " + (s.not_covered ?? 0) + "，跳过 " + (s.skipped ?? 0),
+        );
+      },
+    );
+    return;
   }
 }

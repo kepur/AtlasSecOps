@@ -493,4 +493,20 @@ def execute(task):
                 "UPDATE combo_runs SET state=?,summary=?,reason=?,sent=?,conclusion=?,result=?,finished=? WHERE id=?",
                 (state, summary, reason, sent, conclusion, dump(result), now(), run_id),
             )
+        if state == "done" and (risk or observed):
+            from atlasec.modules.notify import notifications
+
+            notifications.alert_candidate(
+                db,
+                source="cve-poc",
+                project=task.get("project", ""),
+                target=task.get("target", ""),
+                category="cve-combo" if task.get("kind") == "cve" else "layer-combo",
+                fingerprint=f"combo:{task['asset_id']}:{task['combo_id']}",
+                summary=(
+                    f"一键组合「{task.get('title', '')}」可达候选命中"
+                    f"（命中候选 {risk}·可达环节 {observed}）· 待人工复核"
+                ),
+                severity="high",
+            )
     return {"id": run_id, "state": state, "conclusion": conclusion, "sent": sent}

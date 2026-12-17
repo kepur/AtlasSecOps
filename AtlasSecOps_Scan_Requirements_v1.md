@@ -4,6 +4,10 @@
 
 本文细化 [平台总目标](SecOps_Platform_Development_Goals_v1.md) 第 6–9、12、14 节。下文描述目标行为和验收条件，不代表功能已上线或已对任何域名执行过测试。P0 为首轮必交，P1 为扩展，P2 为预留。
 
+## 待实现功能
+
+- [x] **IP-10 · 真实 CDN 链路的批量防伪造 IP 验证**（2026-12-16 登记，已实现：`modules/cdn_xff/batch_verify.py` 与 `/api/cdn-xff/batch-verify`，逐域名区分已验证/证据不足/未覆盖/跳过，解析归属与离线回放不计入真实链路；真实外部发包需在授权范围内显式执行，验证环境使用注入桩发送器）。
+
 ## 1. 首轮必须解决的问题
 
 运维人员选中一个项目和域名后，应能立即发起检查，回答五个问题。
@@ -216,3 +220,12 @@
 - [MDN X-Forwarded-For](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For) 用于核对可信边界和日志解释。
 - [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) · [FIRST EPSS](https://www.first.org/epss/faq) · [NVD CVE API](https://nvd.nist.gov/developers/vulnerabilities) 用于区分漏洞公告、在野利用信息和风险排序。
 
+
+
+## 11. 当前实现状态（2026-12-16）
+
+- 后端已实现 `modules/delivery/`（项目接入、XFF 专项、可解释 CVE 匹配、用例卡与复测、处置状态机、请求记录与四类导出、调度/限额/保留期/通知生命周期、真实探测、验收与容量），迁移 `migrations/0005_delivery_v1.sql`（SQLite v14），路由 `/api/delivery/*`，Worker 接入 `delivery_ops.tick` 与保留期清理。
+- 前端新增第 14 个导航「交付与探测」（`static/delivery.js`），既有页面保留并补充入口；`tests/test_delivery_v1.py` 13 项与全量 226 项 Python 测试通过（含 `tests/test_cve_probe_payloads.py` 13 项与 `tests/test_cve_nuclei_import.py` 8 项），`tests/ui.cjs` 通过。
+- 架构 §5.2 载荷复用链路已实现：`src/atlasec/cve_poc/payloads/nuclei.py` 翻译只读 Nuclei 模板，`importer.py` 以 `cve_template_drafts`（迁移 `0007_cve_template_import.sql`，SQLite v16）保存草稿并经人工复核 + 靶场回归门禁后才写入 `cve_poc`；`/api/cve-poc/coverage` 按「命中 SBOM → KEV → 高 EPSS → 其余」列出缺口；AI/代码不自动生成利用 payload，不为凑数造脚本。真实 nuclei-templates `http/cves`（4893 模板）实测可翻译 1255 CVE / 1456 条草稿，已导入本地状态库待人工复核。
+- 真实探测已贯通「授权台账 + 显式确认 + 官方 CDN 地址池/已登记业务域名 + 停止条件」门禁，默认发送器会向真实 CDN 节点或业务域名发送 GET 探测；验证环境使用注入桩发送器，未实际向外部目标发包。
+- AT-12 容量验收支持 100/300/500 分档与隔离运行，短时验证通过；最高档持续 24 小时需在目标机器运行 `PYTHONPATH=src python3 -m atlasec.modules.delivery.capacity --tiers 100,300,500 --hours 24` 或 `PYTHONPATH=.:src:tests python3 tests/benchmark.py --acceptance --tiers 100,300,500 --hours 24`，未完成前验收清单会明确标出该档未满足。真实应用日志/授权决策源对接与真实外部探测仍需在生产授权范围内单独验收。

@@ -22,6 +22,7 @@ LEASE = 180
 MAX_BYTES = 4 * 1024**2
 MAX_NETWORKS = 6000
 NO_FEED = {
+    "edgeone": "官方公开接口已于 2026-07-31 停止服务，网段需在 EdgeOne 控制台「源站防护」中查看",
     "aliyun": "阿里云只在控制台或带 AccessKey 的 API 中提供回源网段",
     "huawei": "华为云需登录控制台或使用带鉴权的 API 查询节点 IP",
     "wangsu": "网宿需登录控制台或联系客户经理获取节点网段",

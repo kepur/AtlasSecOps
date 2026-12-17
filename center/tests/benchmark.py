@@ -1,5 +1,9 @@
 """Offline synthetic capacity benchmark (100 / 300 / 500 targets, AT-12).
-Run with: PYTHONPATH=. python3 tests/benchmark.py
+
+Quick latency baseline:
+    PYTHONPATH=.:src:tests python3 tests/benchmark.py
+AT-12 capacity acceptance (tiers, 24h sustained option, artifact + unmet tiers):
+    PYTHONPATH=.:src:tests python3 tests/benchmark.py --acceptance --tiers 100,300,500 --hours 24
 """
 
 import json
@@ -25,6 +29,35 @@ with database(True) as db:
 client = app.test_client()
 client.set_cookie("atlas", "bench")
 rss_div = 2**10 if sys.platform == "linux" else 2**20
+
+if "--acceptance" in sys.argv:
+    from atlasec.modules.delivery import capacity
+
+    tiers = [100, 300, 500]
+    hours = 0.0
+    if "--tiers" in sys.argv:
+        tiers = [int(x) for x in sys.argv[sys.argv.index("--tiers") + 1].split(",") if x.strip()]
+    if "--hours" in sys.argv:
+        hours = float(sys.argv[sys.argv.index("--hours") + 1])
+    result = capacity.run_isolated(
+        "benchmark",
+        {"tiers": tiers, "hours": hours, "require_24h": hours >= 24},
+        timeout=max(180, int(hours * 3600 + 180)),
+    )
+    print(
+        "AT-12 capacity state=", result["state"],
+        "tiers=", [(t["targets"], t["result"]) for t in result["tiers"]],
+        "unmet=", result["unmet"],
+        "cpuSeconds=", result["metrics"]["cpuSeconds"],
+        "peakRssMiB=", result["metrics"]["peakRssMiB"],
+        "diskGrowthBytes=", result["metrics"]["diskGrowthBytes"],
+        "queueLatencyMs=", result["metrics"]["queueLatencyMs"],
+        "pageResponseMaxMs=", result["metrics"]["pageResponseMaxMs"],
+        "missedRecords=", result["metrics"]["missedRecords"],
+        "duplicateRecords=", result["metrics"]["duplicateRecords"],
+        "artifact=", result["artifact"],
+    )
+    sys.exit(0 if result["state"] == "pass" else 2)
 
 for size in (100, 300, 500):
     samples = []

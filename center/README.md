@@ -2,27 +2,85 @@
 
 本期实现项目化监控后台、只读 Prometheus 面板、独立授权检查、两条通知通道及只读安全复核流程。现场差异见 [COMPATIBILITY.md](COMPATIBILITY.md)，验证范围见 [VALIDATION.md](VALIDATION.md)。原有 Prometheus、Blackbox、Alertmanager、Grafana、旧脚本和配置都保持原状。
 
+## 后台页面
+
+- **监测**　「监控总览」合并了原来的总览、数据报表和证书页。点击指标、图表、目标或 CDN 名称会打开对应的列表或详情。「项目与域名」管理资产。「告警与通知」包含告警事件、投递记录和通知设置。
+- **安全**　「分层扫描」「接口与防伪造」「漏洞情报库」。接口请求记录、防伪造核验、可信代理、CDN 地址池、接口测试和隔离验证在同一页切换。
+- **平台**　「系统与采集」「企业架构」「交付与探测」。
+
+请求链路、业务流量、拦截与封禁、接口测试、隔离验证等视图只在收到数据或完成登记后显示。未接入的功能列在「系统与采集 → 可选接入」，附接入说明。旧页面的书签会自动跳到新位置。
+
+## CDN 地址池
+
+Cloudflare、Akamai、Fastly、CloudFront、Imperva、Gcore、Bunny、CDN77、KeyCDN、CacheFly 的网段取自厂商公开接口，无需令牌，每 12 小时更新，可在「接口与防伪造 → CDN 地址池」手动更新、查询 IP 归属或停止信任某个厂商。健康检查连接到的节点属于哪家厂商，就把那家的网段计入该域名的可信代理。更新失败或网段骤减时保留上次结果。
+
+腾讯云 EdgeOne 的公开接口已于 2026-07-31 停止服务，阿里云、华为云、网宿与 Azure 没有免令牌的固定接口。这些厂商的网段需在「可信代理」策略中填写。
+
+连接版 Compose 默认开启更新，隔离版默认关闭。`ATLAS_CDN_POOLS=0` 可关闭全部地址池请求。
+
+## 请求记录方式
+
+默认只记录失败的检查与安全扫描请求。同一故障连续出现时合并为一条并计次，恢复后标记恢复时间。成功的定期检查不写入记录，可用率与耗时照常统计。需要排查时，管理员在「接口与防伪造 → 请求记录 → 记录方式」开启调试，可选 1 小时、24 小时、7 天后自动恢复，或手动关闭。手动检查始终留存，成功的手动检查只在「全部记录」中显示。
+
 ## 自定义健康检查
 
 进入「项目与域名 → 编辑」，在「健康检查路径」中填写后端的 `/health`、前端的 `/version.txt` 或其他同域路径。未设置时请求 `/`。批量导入可以指定统一路径，已有资产可勾选后通过「定期检查」批量设置。编辑已授权路径需要管理员权限。
 
 定期检查和「立即检查」以指定路径发送 GET，保留原始 HTTP 状态码。2xx 与 404 计为在线，404 仅说明服务器有响应，无法证明该路径存在或业务功能正常。其他状态、超时和 TLS 失败沿用原判定。可用率与耗时按路径分别统计，历史样本保留原始判定。外部 Prometheus 指标和独立接口测试沿用原规则。保存域名不再自动启动全局扫描。
 
+## 一键核验
+
+- 在「接口与防伪造 → 防伪造核验」点击「一键核验全部域名」。选择项目或域名后也可以只核验当前范围。结果优先显示应用地址偏差、策略放行冲突等待复核项，点击「查看日志」回到该域名的近 7 天记录。
+- 本地核验读取最近一次健康检查的解析快照与已入库日志。升级后的下一轮已授权检查开始记录系统解析器返回的公网地址和规范名，最多保留 64 个去重地址。规范名仅作 CNAME 线索，不能还原完整别名链。快照、响应头和项目登记节点匹配结果不会单独改变可信代理配置。
+- 「企业架构 → 复现与验证」的「一键核验」自动匹配台账中的有效授权。未匹配的资产单独列出原因。健康检查授权不替代台账授权。核验仅读取已有证据，未执行真实链路验证，待办见[扫描需求 IP-10](../AtlasSecOps_Scan_Requirements_v1.md#待实现功能)。
+
 ## CVE 组合与人工复核
 
-管理员可以在「漏洞情报库」勾选 1 至 8 条未撤回的 CVE，点击「组合验证」。也可以从「企业架构 v3 → 隔离证据验证」选择风险类别组合。每个组合都单独列出需要核对的证据。
+管理员可以在「漏洞情报库」勾选 1 至 8 条未撤回的 CVE，点击「隔离报告」。也可以从「企业架构 → 复现与验证」选择风险类别组合。每个组合都单独列出需要核对的证据。
 
-1. 在「授权与审批」中选择或登记有效的 `lab` 授权。目标使用具体主机，端口与授权记录保持一致。
+1. 在「授权与任务」中选择或登记有效的 `lab` 授权。目标使用具体主机，端口与授权记录保持一致。
 2. 确认前可以附加脱敏 JSON 报告。点击「填入报告格式」查看当前组合的字段。报告编号和证据编号只填内部引用，不放原始请求、Cookie 或密钥。
 3. 点击「确认并开始核对」。系统离线比对报告和同项目的 lab 资产历史证据。缺少记录会标明原因，可补充报告并重新核对。系统不会启动远程任务。
 4. 管理员或审批人查看证据，填写复核依据，可退回补证、排除或完成复核。只有明确勾选、状态为已观测且有证据编号的 CVE 才记为人工确认。结论只适用于本次隔离验证，生产资产状态保持不变。
 
 ## 技能组合复现与通知渠道
 
-- 在「企业架构 v3 → 技能组合复现」选择预设链，或从基线、XFF 日志、复测、已导入的 Nuclei 和 ZAP 报告、边界评估及 CVE 影响记录中选择 2 至 8 个步骤。选择已有资产后开始回放。每步显示证据编号、时间、状态和说明。历史记录支持用最新证据重新回放，原结果保留。
+- 在「企业架构 → 复现与验证」选择预设链，或从基线、XFF 日志、复测、已导入的 Nuclei 和 ZAP 报告、边界评估及 CVE 影响记录中选择 2 至 8 个步骤。选择已有资产后开始回放。每步显示证据编号、时间、状态和说明。历史记录支持用最新证据重新回放，原结果保留。
 - 回放只读本地证据，不调用扫描引擎或发送目标请求。缺失记录显示为未测试。边界评估只有关联资产后才会保存结论供后续使用。
-- 告警和周报只支持 WhatsApp 与 Telegram。在「通知路由」设置默认渠道和规则，再到「企业架构 v3 → 周报与通知」勾选周报接收渠道。周报只向已勾选且已设为默认的渠道入队。
-- 升级前备份本地数据库。启动时自动升级到 v13，保留历史投递记录，停用不支持的待发任务。
+- 告警和周报只支持 WhatsApp 与 Telegram。在「告警与通知 → 通知设置」设置默认渠道和规则，再到「企业架构 → 发布与配置」勾选周报接收渠道。周报只向已勾选且已设为默认的渠道入队。
+- 升级前备份本地数据库。启动时自动升级到最新版本（v16），保留历史投递记录，停用不支持的待发任务。
+
+## 1.11 每个 CVE 对应的探测载荷（L2 只读探测）
+
+为 CVE 复现库中的每个 CVE 增加结构化探测载荷（`cve_poc/<CVE>/payloads/*.yml`，无 YAML 时由 `detect/probe.yml` 自动合成），由 `atlasec/cve_poc/payloads/catalog.py` 加载校验、`atlasec/scanners/cve_probe.py` 生成计划并执行；数据库自动迁移至 v15（新增 `migrations/0006_cve_probe.sql` 的 `cve_probe_runs` / `cve_probe_requests`，升级前请备份）。
+
+- 载荷类型：`http_probe`（只读 GET/HEAD/OPTIONS）与 `tls_probe`（仅 TLS ClientHello 握手枚举套件），全部携带 `atlasec-{{token}}` 唯一安全标记；L2 禁止外网 OOB、敏感头、破坏性命令与非只读方法。
+- 接口：`GET /api/cve-poc/payloads`（可按 `cve_id` 过滤）列出每个 CVE 的载荷与校验结果；`POST /api/cve-poc/probe/plan` 生成带随机标记的渲染载荷计划；`POST /api/cve-poc/probe/execute` 在 L2 `detect` 授权台账 + 显式 `confirm=true` + 每次请求前重验授权 + 限量限速下发送只读探测，命中只记 `observed` 候选，不自动确认；`GET /api/cve-poc/probe/runs[/<id>]` 查看运行与逐请求证据（不存原始响应体）。
+- 前端「企业架构 v3 → 复现与验证」新增每 CVE 的「探测载荷」查看、计划生成与确认执行入口。
+- 示例 CVE：`CVE-2016-2183`（TLS 弱套件枚举）与 `CVE-2021-41773`（Apache 2.4.49 只读路径遍历检测），均仅 L2 非破坏检测，`poc_available: false`。
+
+### 1.11.1 Nuclei 模板复用、人工复核与覆盖率（架构 §5.2）
+
+按架构 §5.2「以复用已核验的开源规则（Nuclei 模板等）+ 人工复核 + 靶场回归为主，AI 与代码不自动生成利用 payload，不为凑数造无意义脚本」，新增模板导入与复核链路（数据库自动迁移至 v16，`migrations/0007_cve_template_import.sql` 新增 `cve_template_drafts`）：
+
+- **模板翻译**（`src/atlasec/cve_poc/payloads/nuclei.py`）：读取本地 `projectdiscovery/nuclei-templates`（MIT）目录，从 `info.classification.cve-id` 提取 CVE；只接受只读 `GET/HEAD/OPTIONS`、无请求体、无 `payloads/attack` 攻击列表、无 `interactsh` OOB 回调、无 `flow` 编排的模板；把 `status/word/regex/简单 dsl` 匹配器翻译为探测匹配语言（支持 `all/any` 复合条件、header/content_type 匹配、大小写忽略）；强制注入 `atlasec-<token>` 安全标记。无法安全翻译的模板按原因计数跳过（如 `flow_unsupported`、`method_POST`、`interactsh_oob`、`attack_payloads`），不会生成替代脚本。
+- **草稿与人工复核**：`POST /api/cve-poc/import/nuclei`（`source_dir` 可空，默认 `state/nuclei-templates/http/cves` 或 `ATLAS_NUCLEI_TEMPLATES`；`dry_run` 仅统计）把可翻译模板写入 `cve_template_drafts` 草稿表，草稿不进入复现库、不可执行。`GET /api/cve-poc/import/drafts` 查看草稿；`POST /api/cve-poc/import/review` 由管理员/安全分析员/审批人批准或拒绝：批准必须记录靶场回归结果（`lab_status=passed`，或 `not_applicable` 且填写复核说明），批准后载荷写入 `cve_poc/<CVE>/payloads/*.yml`、补齐该 CVE 标准目录并登记 `_index.yml`，成为 L2 只读探测载荷；拒绝的草稿不会进入复现库。
+- **覆盖率**：`GET /api/cve-poc/coverage` 对比情报库 CVE 总数（KEV、命中资产 SBOM、高 EPSS）与已批准载荷/草稿，缺口按「命中 SBOM → KEV → 高 EPSS → 其余」排序，并标出是否已收录/待复核草稿/无模板。
+- **前端**：「企业架构 v3 → 复现与验证」新增「Nuclei 模板复用（人工复核 + 靶场回归）」面板，可查看覆盖率与缺口、加载待复核草稿、批准/拒绝以及打开导入表单。
+- **命令行**：`PYTHONPATH=src python3 -m atlasec.cve_poc.payloads.importer --source state/nuclei-templates/http/cves --dry-run` 预览；去掉 `--dry-run` 导入草稿；`--coverage` 输出覆盖率 JSON。本机使用 nuclei-templates `http/cves`（4893 个模板，commit `4b0b1b19`）实测：可安全翻译 1255 个 CVE / 1456 条草稿，其余按原因跳过（未自动生成利用载荷）；草稿已写入本地 `state/atlas.sqlite` 等待人工复核。
+
+## 1.10 漏洞检测、复现与复测（交付 v1）
+
+按《AtlasSecOps 漏洞检测、复现与复测实现需求 v1.0》补齐后端模块与「交付与探测」第 14 个导航页（`static/delivery.js`，数据库自动迁移至 v14，新增 `migrations/0005_delivery_v1.sql`，升级前请备份）。原「项目与域名」「接口与防伪造 → 防伪造核验」「漏洞情报库」「分层扫描」「企业架构 v3」页面保留并新增对应入口。
+
+- **项目接入（AT-01/02/11）**：`/api/delivery/import-preview` 逐行标注新增/无效/重复/已存在，合计等于输入行数；`/api/domains` 带 `preview_token` + `start_scan:true` 保存并仅对已授权的新域名排队首轮扫描；`/api/delivery/jobs` 与 `jobs/action` 支持暂停、恢复、取消、按失败项重试；`/api/delivery/scan-selection` 仅执行所选层/项并列出未覆盖原因，未选检测项不执行。
+- **XFF 专项（AT-03/04/05）**：`/api/delivery/xff` 输出去重后指标（边界可判定率、应用可对照率、无样本提示、缺失字段、数据来源与下一步）、IP-01～IP-09 检查、六类证据组合与禁止结论、无编号事件单列与逐条证据；无样本时不显示「已通过」，重复导入不增加有效事件。
+- **可解释 CVE 匹配（AT-07）**：`/api/delivery/intel/explain|recompute|custom|history` 保留 CVSS 分值/版本/向量/来源，缺评分显示「未评分」；按 CVSS、KEV、EPSS、业务关键性、可达性、证据强度与缓解计算 P0–P3 并给出原因；展示满足项/排除项/未知项、与上次快照的增删变化、独立登记的无 CVE 自定义策略缺陷与公告变更历史。
+- **复测闭环与处置（AT-08）**：`/api/delivery/retest/from-finding` 复用发现上下文生成 V-01～V-08 版本化用例卡并记录上下文差异；`/api/delivery/dispositions` 提供处置状态机（待复核/处理中/已缓解/待复测/已修复/误报/已接受风险/复发），例外必须填写责任人与到期时间，仅 WAF 拦截记为「已缓解」；`/api/delivery/cases`、`/api/delivery/coverage` 提供用例卡与覆盖率（无样本显示「不适用」）。
+- **请求记录与导出（AT-06/10）**：`/api/delivery/requests` 支持运行时快照与最新评估两视图，`POST` 登记脱敏请求记录（Authorization/Cookie 等自动掩码、URI 账号/订单号模板化），`/api/delivery/findings/link` 关联发现（直接支持需同资产、禁止跨项目）；`/api/delivery/reports/export` 支持项目/域名/单次运行/修复前后四类报告的 json/html/csv/jsonl，记录导出审计与 SHA-256，JSONL 与详细证据仅管理员/安全分析员可导出。
+- **调度、限额与保留期（AT-11）**：`/api/delivery/schedules` 支持首检/手工/周期/配置变更调度与暂停恢复取消；授权撤销后自动停止 queued 任务；`/api/delivery/limits` 按采集/情报/审计/导出分设并发、分钟预算与超时；`/api/delivery/retention` 默认请求摘要 7 天、风险与复测 90 天，可配置并执行清理与查看磁盘/过期时间/清理记录；`/api/delivery/notify/lifecycle` 对首次/持续/升级/恢复/复发分类并去重合并。
+- **真实探测**：`/api/delivery/real-probe/plan|execute|runs` 在既有授权台账（L2 `xff_probe`）+ 显式 `confirm=true` + 官方 CDN 地址池节点或已登记业务域名（拒私网/回环/云元数据）门禁下，向真实 CDN 节点或业务域名发送 GET 探测；每次请求前重验授权，遇内网地址立即停止整批，响应反射仅记待确认，应用日志匹配才确认；运行记录与逐请求证据可查。测试通过注入桩发送器验证，未在验证环境发起真实外部请求。
+- **验收与容量（AT-12）**：`/api/delivery/acceptance` 汇总 AT-01～AT-12 每项预期、实际、结果、未覆盖原因与样本编号；`/api/delivery/capacity` 支持 100/300/500 分档、隔离运行与指标落盘（CPU、内存、磁盘增长、队列延迟、页面响应、漏报/重复），最高档 24 小时未满足时明确标出。命令行长跑：`PYTHONPATH=src python3 -m atlasec.modules.delivery.capacity --tiers 100,300,500 --hours 24`，或 `PYTHONPATH=.:src:tests python3 tests/benchmark.py --acceptance --tiers 100,300,500 --hours 24`。
 
 ## 1.9 实时扫描进度与完整请求明细
 
@@ -33,11 +91,11 @@
 
 ## 1.8 企业架构 v3（模块化内核与主动能力）
 
-按 `AtlasSecOps_Enterprise_Architecture_v3.md` 完成目录重构与能力扩展：代码迁入 `src/atlasec/`（`core/`、`modules/`、`scanners/`），根目录旧模块保留兼容转发；数据库升级至 v11（`migrations/0001_v3_platform.sql`，启动自动迁移，升级前请备份）。新增 L1/L2/L3 分级门禁与授权台账（L3 逐次审批 + 双人确认，fail-closed）、22 款引擎注册表与能力矩阵（摘要未核验自动降级）、CVE 复现库 `cve_poc/` 与组合链、多级接口发现、CDN 源站暴露与 XFF 边界评估、API 差异对比、只读脱敏 AI 辅助（默认关闭、人工审核）、Campaign 编排与不可变报告、配置草稿/审批/发布/回滚、WhatsApp/Telegram 模板与周报、双栈/ICMP/DNS/TLS 探测、Cloud Armor CRS 回归矩阵与独立 `/api/exporter/metrics` 导出器。后台新增「企业架构 v3」面板（含周报配置与手动生成）。Worker 已接入 v3 调度：巡检 `scanner_tasks`（默认无隔离执行器时主动任务停在 `awaiting_executor`）、Campaign 授权/超时守卫、按设定时间生成周报入队 outbox。`GET /metrics` 已合并导出器 `atlas_*` 指标。详见 [V3.md](deploy/V3.md)，验证记录见 [VALIDATION.md](VALIDATION.md)。
+按 `AtlasSecOps_Enterprise_Architecture_v3.md` 完成目录重构与能力扩展：代码迁入 `src/atlasec/`（`core/`、`modules/`、`scanners/`），根目录旧模块保留兼容转发；数据库升级至 v11（`migrations/0001_v3_platform.sql`，启动自动迁移，升级前请备份）。新增 L1/L2/L3 分级门禁与授权台账（L3 逐次审批 + 双人确认，fail-closed）、22 款引擎注册表与能力矩阵（摘要未核验自动降级）、CVE 复现库 `cve_poc/` 与组合链、多级接口发现、CDN 源站暴露与 XFF 边界评估、API 差异对比、只读脱敏 AI 辅助（默认关闭、人工审核）、Campaign 编排与不可变报告、配置草稿/审批/发布/回滚、WhatsApp/Telegram 模板与周报、双栈/ICMP/DNS/TLS 探测、Cloud Armor CRS 回归矩阵与独立 `/api/exporter/metrics` 导出器。后台新增「企业架构 v3」面板（含周报配置与手动生成）。Worker 已接入 v3 调度：巡检 `scanner_tasks`（默认无隔离执行器时主动任务停在 `awaiting_executor`）、Campaign 授权/超时守卫、按设定时间生成周报入队 outbox。`GET /metrics` 已合并导出器 `atlas_*` 指标。CDN/XFF 边界在离线评估之外新增受授权门禁约束的伪造头主动探测（仅官方 CDN 地址池节点、绑定 Host/SNI、GET、限速、遇内网地址即停，需显式确认），并支持项目级批量真实链路核验（逐域名输出已验证/证据不足/未覆盖/跳过，解析归属、历史日志与离线回放不计入真实链路验证）。详见 [V3.md](deploy/V3.md)，验证记录见 [VALIDATION.md](VALIDATION.md)。
 
 ## 1.7 XFF 核验、分级可信代理与离线复算
 
-在「项目与域名 → XFF 核验」或「防伪造 IP」导入已脱敏的 CSV/JSON/NDJSON/Elastic 日志：预览字段映射与错误行，保存逐条证据。支持按项目、环境、入口配置版本化可信代理策略（冲突提示、撤销回退），逐条拆分本层响应、上游记录、应用接收、授权决策与业务结果五个独立结论；同编号冲突证据并列保留，无编号事件单列，报表按来源统计。策略变更后可执行「离线复算」，仅使用库内脱敏证据重算并保留原始判定；无法复算的旧记录要求重新导入授权原始日志。详见 [SECURITY.md](deploy/SECURITY.md)。
+在「项目与域名 → XFF 核验」或「接口与防伪造 → 防伪造核验」导入已脱敏的 CSV/JSON/NDJSON/Elastic 日志：预览字段映射与错误行，保存逐条证据。支持按项目、环境、入口配置版本化可信代理策略（冲突提示、撤销回退），逐条拆分本层响应、上游记录、应用接收、授权决策与业务结果五个独立结论；同编号冲突证据并列保留，无编号事件单列，报表按来源统计。策略变更后可执行「离线复算」，仅使用库内脱敏证据重算并保留原始判定；无法复算的旧记录要求重新导入授权原始日志。详见 [SECURITY.md](deploy/SECURITY.md)。
 
 ## 1.6 隔离环境主动验证与扫描结果导入
 
@@ -45,7 +103,7 @@
 
 ## 1.5 分层扫描与请求记录
 
-从「项目与域名」直接开始授权健康检查。通过「分层扫描」核对四层情报与资产评估，在「防伪造 IP」查看代理日志或自测规则，按需在「接口测试」采样预先登记的隔离接口。公告库首次同步默认回填近一年。数据报表新增请求响应摘要、关联依据、风险快照和 JSONL 导出。详见 [SECURITY.md](deploy/SECURITY.md)。
+从「项目与域名」直接开始授权健康检查。通过「分层扫描」核对四层情报与资产评估，在「接口与防伪造 → 防伪造核验」查看代理日志或自测规则，按需在「接口与防伪造 → 接口测试」采样预先登记的隔离接口。公告库首次同步默认回填近一年。监控总览提供请求响应摘要、关联依据、风险快照和 JSONL 导出。详见 [SECURITY.md](deploy/SECURITY.md)。
 
 ## 1.4 请求链路审计
 
@@ -57,11 +115,11 @@
 
 ## 1.2 项目与报表
 
-在现有 center 目录运行 `./docker-start.command` 重建 Web 和 Worker，复用原数据卷。登录后选择「项目与域名 → 新建项目 → 添加域名」，或选项目后粘贴多行域名和备注。默认每 5 分钟检查一次，管理员需勾选授权。总览提供风险、事件、业务和系统负载、接口流量、IP 复核、访问量、存活状态八个视图。数据报表支持按项目和时间筛选、打印和导出 CSV。使用说明和上报字段见 [REPORTS.md](deploy/REPORTS.md)。
+在现有 center 目录运行 `./docker-start.command` 重建 Web 和 Worker，复用原数据卷。登录后选择「项目与域名 → 新建项目 → 添加域名」，或选项目后粘贴多行域名和备注。默认每 5 分钟检查一次，管理员需勾选授权。总览按项目和时间筛选，支持打印和导出 CSV。使用说明和上报字段见 [REPORTS.md](deploy/REPORTS.md)。
 
 ## 1.1 更新
 
-在 Mac 上可直接运行 [docker-start.command](docker-start.command)，然后进入「数据源与采集 → 配置数据源」。支持独立运行、Prometheus 联动和混合运行。只读发现可使用静态配置、file_sd 引用、在线 Targets 或文件与 API 的组合。新目标先审核，已登记资产不会因来源变化而被自动删除。
+在 Mac 上可直接运行 [docker-start.command](docker-start.command)，然后进入「系统与采集 → 数据源」。支持独立运行、Prometheus 联动和混合运行。只读发现可使用静态配置、file_sd 引用、在线 Targets 或文件与 API 的组合。新目标先审核，已登记资产不会因来源变化而被自动删除。
 
 参见 [数据源与采集](deploy/SOURCES.md)，包含 Docker 联动、授权清单和未来 CDN 节点接口。下方手动 Compose 命令用于隔离测试。新启动脚本使用带 Worker 网络的 Compose 组合。
 
@@ -129,7 +187,7 @@ docker compose ps
 - 例如项目「收银台」、类别「tcp-port」、环境「prd」可只发 Telegram，类别「证书」可双发。静默规则仅存事件，不补发。通知默认按 UTC+8 展示，800 字符分片，重复抑制 3600 秒，可用 MESSAGE_LIMIT、REPEAT_SECONDS 调整。相同状态不同起止时间或不同摘要会分组投递。
 - POST /webhook 兼容 Alertmanager 分组 JSON，逐条检查标签与状态，事务提交后返回 done。只读面板不重发原 Prometheus 告警，必须有 Webhook 输入才会接收原告警。接入需要 WEBHOOK_TOKEN。旧发送方不支持机器鉴权时需通过现有内网受限代理注入，未完成前保留旧链路。
 - GET /set-channel 仅 ENABLE_LEGACY=1、私网直连且 CONTROL_TOKEN 正确时提供。映射 0 全停、1 默认 Telegram、2 默认 WhatsApp、4 只保留 WhatsApp，3 拒绝。旧 Bot 的 startall 不能复用 3。受限代理不得把此路径公开转发。双发请在后台勾选。默认路由变化不覆盖既有明确匹配规则。
-- 现有版本在后台「通知路由」配置 Telegram 和 WhatsApp，并保存在 SQLite。WhatsApp 支持 HTTPS 完整路径或网关根地址，根地址自动追加 /api/v1/message/send/whatsapp，令牌按配置使用 Cookie 或 Bearer。Telegram 使用 Bot Token 和 Chat ID。请保护数据库及备份，不要将其随源码分发。
+- 现有版本在后台「告警与通知 → 通知设置」配置 Telegram 和 WhatsApp，并保存在 SQLite。WhatsApp 支持 HTTPS 完整路径或网关根地址，根地址自动追加 /api/v1/message/send/whatsapp，令牌按配置使用 Cookie 或 Bearer。Telegram 使用 Bot Token 和 Chat ID。请保护数据库及备份，不要将其随源码分发。
 - outbox 独立领取、60 秒租约，失败指数退避，最多 5 次。各渠道每天 UTC+8 零点按新日期计数，示例上限各 100 条，需按合同调节。失败退回额度，超额记录 quota，最终失败记 failed。外部超时后存在重复投递风险。mock 不会转为真实发送，held 不自动补发。开启投递需 Web 和 Worker 同时设置 ATLAS_LIVE=1，切换前核对待处理项与额度。当前未实现跨渠道自动降级或失败队列批量重放。
 
 ## 独立检查与安全结果

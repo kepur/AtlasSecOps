@@ -9,11 +9,13 @@ from urllib.parse import urlsplit
 
 from flask import Response, abort
 
+import atlasec.modules.cdn_xff.pools as cdn_pools
 import atlasec.modules.monitors.access_audit as access_audit
 import atlasec.modules.monitors.endpoint_trials as endpoint_trials
 import atlasec.modules.exposure.ip_audit as ip_audit
 import atlasec.modules.monitors.journal as journal
 import atlasec.core.taxonomy as layers
+from atlasec.modules.cdn_xff.catalog import CDN_PRESETS
 from atlasec.modules.intel_sbom.intelligence import totals
 from atlasec.modules.assets.projects import InputError, project_names
 from atlasec.core.db import audit, clean, digest, dump, merged, now, rows, sample_id
@@ -220,14 +222,66 @@ def related(db, sample_assets, start, end, project):
     }
 
 
+def asset_related(db, asset):
+    """Everything known about one target, for its detail view."""
+    end = now()
+    data = related(
+        db, {sample_id(asset["id"], asset): asset["id"]}, end - 604800, end, asset["project"]
+    )
+    return {
+        "strip": data["strip"],
+        "posture": data["posture"].get(asset["id"]),
+        "alerts": [a for a in data["alerts"] if a["target"] == asset["target"]][:5],
+        "failures": data["failures"][:5],
+        "risks": [
+            r
+            for r in journal.assessments(db, asset["project"], asset["id"])
+            if not r["withdrawn"] and r["status"] in ("suspected", "confirmed", "mitigated")
+        ][:5],
+        "cdn": cdn_pools.label(asset.get("cdn")),
+    }
+
+
+def feeds(db):
+    """Which optional inputs have ever delivered something or are registered."""
+    try:
+        routes = bool(endpoint_trials.profiles(db))
+    except InputError:
+        routes = False
+    return {
+        **{
+            name: bool(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone())
+            for name, table in (
+                ("access", "access_traces"),
+                ("edge", "ip_checks"),
+                ("findings", "exposure"),
+                ("traffic", "traffic"),
+                ("waf", "waf_events"),
+            )
+        },
+        "routes": routes,
+    }
+
+
 def report(db, args):
     project = args.get("project", "")
-    hours = int(args.get("hours", 1))
-    if hours not in (1, 24, 168):
-        abort(400)
-    end = now()
-    start = end - hours * 3600
-    step = {1: 60, 24: 1800, 168: 10800}[hours]
+    if args.get("from") and args.get("to"):
+        try:
+            start, end = int(args["from"]), int(args["to"])
+        except (TypeError, ValueError):
+            abort(400)
+        if end <= start or end - start > 90 * 86400:
+            abort(400)
+        span = end - start
+        hours = max(1, round(span / 3600))
+        step = 60 if span <= 2 * 3600 else 1800 if span <= 48 * 3600 else 10800
+    else:
+        hours = int(args.get("hours", 1))
+        if hours not in (1, 24, 168):
+            abort(400)
+        end = now()
+        start = end - hours * 3600
+        step = {1: 60, 24: 1800, 168: 10800}[hours]
     where = "ts>=? AND ts<=?" + (" AND project=?" if project else "")
     params = (start, end, project) if project else (start, end)
     # Current snapshots are separate from the selected historical window.
@@ -295,6 +349,7 @@ def report(db, args):
         item["id"] = active[item["id"]]
     return {
         **related(db, active, start, end, project),
+        "cdnNames": {p["vendor"]: p["label"] for p in CDN_PRESETS},
         "project": project,
         "start": start,
         "end": end,

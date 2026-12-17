@@ -124,7 +124,11 @@ class ScanProgressTests(unittest.TestCase):
 
         full = self.get(f"scan-requests?kind=baseline&id={scan['id']}&seq={leak['seq']}")["detail"]
         self.assertEqual(full["peer"]["ip"], "127.0.0.1")
-        self.assertEqual(dict(full["request"]["headers"])["User-Agent"], "AtlasSecOps-Baseline/1.0")
+        req_headers = dict(full["request"]["headers"])
+        # 白帽探测：浏览器样式 UA，但始终带可溯源的白帽指纹 + 专用标识头
+        self.assertIn("AtlasSecOps-WhiteHat", req_headers["User-Agent"])
+        self.assertIn("Mozilla/5.0", req_headers["User-Agent"])
+        self.assertIn("X-AtlasSecOps-Probe", req_headers)
         headers = dict(full["response"]["headers"])
         self.assertEqual(headers["Set-Cookie"], "sid=***; Path=/; HttpOnly")
         self.assertEqual(headers["X-Powered-By"], "PHP/8.1.2")

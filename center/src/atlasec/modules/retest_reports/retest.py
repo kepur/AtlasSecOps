@@ -154,9 +154,16 @@ def run_retest(db, actor: str, b: dict) -> dict:
         asset_id, project, target = row["asset_id"], row["project"], row["target"]
         base_run_id = retest_run_id = fid
 
+    if isinstance(b.get("context"), dict) and b["context"]:
+        env_diff = {**env_diff, "context": b["context"]}
+    if b.get("evidence_missing") or b.get("missingEvidence"):
+        outcome = "复测不完整"
+        env_diff = {**env_diff, "evidenceMissing": True}
+    reviewer = clean(b.get("reviewer", ""), 80) or actor
+    reviewed_ts = int(b.get("reviewed_ts") or now())
     rid = db.execute(
-        """INSERT INTO retests(ts,kind,finding_key,asset_id,project,target,base_run_id,retest_run_id,old_verdict,new_verdict,outcome,env_diff,evidence,actor)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO retests(ts,kind,finding_key,asset_id,project,target,base_run_id,retest_run_id,old_verdict,new_verdict,outcome,env_diff,evidence,actor,reviewer,reviewed_ts)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             now(),
             kind,
@@ -172,6 +179,8 @@ def run_retest(db, actor: str, b: dict) -> dict:
             dump(env_diff),
             evidence_note,
             actor,
+            reviewer,
+            reviewed_ts,
         ),
     ).lastrowid
 
@@ -198,6 +207,8 @@ def run_retest(db, actor: str, b: dict) -> dict:
         "new_verdict": new_verdict,
         "outcome": outcome,
         "env_diff": env_diff,
+        "reviewer": reviewer,
+        "reviewed_ts": reviewed_ts,
     }
 
 

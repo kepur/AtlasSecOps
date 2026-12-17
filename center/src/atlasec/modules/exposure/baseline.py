@@ -10,6 +10,7 @@ import ssl
 import time
 from urllib.parse import urlsplit
 
+from atlasec.core import probe_identity
 import atlasec.modules.cdn_xff.catalog as cdn_nodes
 import atlasec.modules.cdn_xff.pools as cdn_pools
 import atlasec.modules.exposure.ip_audit as ip_audit
@@ -136,7 +137,7 @@ def _send(trace, addr_info, hostname, netloc, scheme, port, method, path):
         else:
             conn.sock = sock
         try:
-            headers = {"Host": netloc, "Connection": "close", "User-Agent": "AtlasSecOps-Baseline/1.0"}
+            headers = probe_identity.headers(netloc)
             conn.request(method, path, headers=headers)
             trace.request(headers)
             with conn.getresponse() as resp:
@@ -462,6 +463,12 @@ def _totals(findings) -> dict:
     }
 
 
+# 可解析为 SBOM 组件清单的敏感路径（命中即就地解析版本，不保留响应体）
+_SBOM_MANIFEST_PATHS = frozenset(
+    {"/composer.json", "/package.json", "/requirements.txt", "/vendor/composer/installed.json"}
+)
+
+
 def run_probe(target: str, layer: str = "all", observer: Observer | None = None) -> dict:
     observer = observer or Observer()
     label = LAYER_LABELS.get(layer, LAYER_LABELS["all"])
@@ -529,6 +536,9 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
 
     findings = Findings()
     seen_traces = set()
+    # SBOM 自动发现：扫描中就地捕获组件清单正文与版本头，done 时解析为组件（不落原始 body）
+    sbom_manifests = []
+    sbom_headers = {"server": hdrs.get("server", ""), "powered": hdrs.get("x-powered-by", "")}
     if "network" in wanted:
         findings.append({
             "layer": "network",
@@ -664,6 +674,8 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
             ctype = p_hdrs.get("content-type", "").split(";")[0].lower()
             if p_status == 200:
                 is_html = "html" in ctype or p_body.lstrip().lower().startswith(("<!doctype", "<html"))
+                if path in _SBOM_MANIFEST_PATHS and not is_html and p_body.strip():
+                    sbom_manifests.append({"path": path, "body": p_body[:200000]})
                 matched_sig = bool(signature.search(p_body))
                 if matched_sig and (not is_html or path.endswith((".html", "/druid/index.html")) or path == "/console"):
                     findings.append({
@@ -717,9 +729,17 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
                 })
 
     totals = _totals(list(findings))
+    components = []
+    try:
+        from atlasec.modules.intel_sbom import sbom
+
+        components = sbom.components_from_scan(sbom_manifests, sbom_headers)
+    except Exception:  # noqa: BLE001 - 组件解析不得影响基线结果
+        components = []
     return {
         "state": "done",
         "summary": f"[{LAYER_LABELS[layer]}] 首页 HTTP {status} · 通过 {totals['passed']} / 警告 {totals['warn']} / 风险 {totals['fail']}",
+        "components": components,
         **totals,
     }
 
@@ -972,6 +992,14 @@ def finish(db, scan: dict, result: dict):
     )
     if result["state"] == "stopped":
         return
+    if result.get("state") == "done" and result.get("components"):
+        # SBOM 自动发现：把扫描指纹出的组件入库、匹配情报、写 suspected 候选 + 告警（§6 人工复核）
+        try:
+            from atlasec.modules.intel_sbom import sbom
+
+            sbom.discover(db, scan.get("project", ""), scan["asset_id"], result["components"])
+        except sqlite3.Error:
+            pass
     if result["fail"] > 0:
         bad_items = [f"{f['item']}({f['actual']})" for f in result["findings"] if f["level"] == "fail"]
         _, assets = config(db)

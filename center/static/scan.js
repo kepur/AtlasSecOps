@@ -77,7 +77,7 @@ function watched() {
     const run = currentRun();
     return isActive(run) ? { kind: "baseline", id: run.id } : null;
   }
-  const kind = { 11: "trial", 12: "lab" }[page];
+  const kind = page === 10 && { trials: "trial", lab: "lab" }[secTabs[10]];
   const item = kind && live.active.find((r) => r.kind === kind);
   return item ? { kind, id: item.id } : null;
 }
@@ -494,6 +494,53 @@ function comboHistory(history) {
     ]),
   );
 }
+function comboSweepLine(s) {
+  if (!s) return "";
+  const running = s.state === "active";
+  const pct = s.total ? Math.round((s.done / s.total) * 100) : 100;
+  const next =
+    running && s.next_due
+      ? "，下一次约 " + new Date(s.next_due * 1000).toLocaleString()
+      : "";
+  return (
+    '<p class="note">最近深度跨层探测 · 项目 <b>' +
+    esc(s.project || "—") +
+    "</b>：" +
+    badge(
+      running ? "进行中" : s.state === "done" ? "已完成" : s.state,
+      running ? "blue" : s.state === "done" ? "green" : "amber",
+    ) +
+    "　组合 " +
+    esc(s.done ?? 0) +
+    " / " +
+    esc(s.total ?? 0) +
+    "（" +
+    esc(pct) +
+    "%）　可达候选 " +
+    esc(s.candidates ?? 0) +
+    "　跨 " +
+    esc(s.depth ?? 2) +
+    " 层　窗口 " +
+    esc(s.window_hours ?? 0) +
+    "h" +
+    esc(next) +
+    (running && intelEdit() ? " " + link("停止", "secComboSweepStop", s.id) : "") +
+    "</p>"
+  );
+}
+function deepComboBlock(d) {
+  const can = intelEdit() && !!secAsset;
+  return (
+    '<div class="info line"><span><b>深度跨层组合（Tier3 · 每周）</b>：系统自动把不同层（L3/L4 × L5 × L6 × L7）的<b>已核准</b> CVE 按高危搭配，在窗口内分布探测；一个组合有 ≥2 个成员命中即作为「跨层可达候选」进复核队列并告警（真实串联复现仍需人工靶场确认）。</span>' +
+    (can
+      ? '<span class="actions">' +
+        btn("一键深度跨层探测", "secComboSweep", "", "primary") +
+        "</span>"
+      : "") +
+    "</div>" +
+    comboSweepLine(d.comboSweep)
+  );
+}
 function comboPanel(d) {
   const combos = d.combos || {},
     cat = combos.catalog || { cve: [], layers: [] },
@@ -501,6 +548,7 @@ function comboPanel(d) {
     busy = history.some((r) => ["queued", "running"].includes(r.state)),
     can = intelEdit() && !!secAsset;
   const body =
+    deepComboBlock(d) +
     '<p class="note">一键组合扫描在 L2 授权范围内发送只读检测载荷（SQL/XSS/SSTI/LFI/命令注入、XFF/CDN 伪造等），把每一跳命中写入「报告与复核」队列作为<b>候选证据</b>。结论最高为“可达候选”，<b>必须人工复核后方可确认漏洞</b>；真实串联复现仅限 L3 隔离靶场。</p>' +
     (can
       ? '<div class="chips layerChips"><span>分层组合</span>' +
@@ -612,7 +660,7 @@ function drawLive() {
     loadRunLog();
   }
   const tasks = $("#taskLive");
-  if (tasks) patch(tasks, taskLive(page === 12 ? "lab" : "trial"));
+  if (tasks) patch(tasks, taskLive(secTabs[10] === "lab" ? "lab" : "trial"));
 }
 async function readLog(kind, id) {
   const log = scanLog(kind, id);
@@ -815,7 +863,8 @@ async function scanAction(action, id) {
     secAsset = key;
     secProject = asset?.project || "";
     Object.assign(scanView, { run: 0, tab: "", level: "" });
-    page = { trial: 11, lab: 12 }[kind] || 9;
+    page = kind === "baseline" ? 9 : 10;
+    secTabs[page] = { trial: "trials", lab: "lab" }[kind] || "layers";
     return render();
   }
 }
@@ -827,5 +876,5 @@ function scanStarted(assetId, message) {
   page = 9;
   render();
   followScans();
-  toast(message);
+  if (message) toast(message);
 }

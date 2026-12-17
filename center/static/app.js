@@ -89,45 +89,52 @@ for (let i of [0.45, 1.9, 3.6, 5.5]) {
     '" r="4" fill="#b6efff"/>';
 }
 $("#globe").innerHTML = orb + "</g>";
-const pages = [
-  "监控总览",
-  "项目与域名",
-  "安全与证书",
-  "告警中心",
-  "通知路由",
-  "系统记录",
-  "数据源与采集",
-  "数据报表",
-  "漏洞情报库",
-  "分层扫描",
-  "防伪造 IP",
-  "接口测试",
-  "隔离验证",
-  "企业架构 v3",
-];
-const desc = [
-  "查看实时可用性、异常目标和采集状态",
-  "按项目管理域名、备注与定期检查",
-  "检查证书有效期、安全基线和代理链异常",
-  "按项目、环境与告警类别追踪事件",
-  "管理 WhatsApp 和 Telegram 的投递规则",
-  "检查采集服务、配置版本与操作审计",
-  "配置采集模式、只读联动与目标发现",
-  "按项目与时间查看业务流量、可用性和风险分布",
-  "跟踪公开漏洞、厂商零日预警和项目处置进度",
-  "对授权域名执行分层安全扫描，实时查看进度、结论与每一个请求",
-  "核对可信代理、转发链与应用记录的客户端地址",
-  "对已授权的隔离测试接口进行低频采样，查看响应与耗时",
-  "核对授权隔离环境的测试报告、证据与人工复核结果",
-  "授权台账、引擎注册、CVE 复现库、Campaign、AI 辅助与配置发布",
-];
+// Page numbers are kept for old links. Merged pages point at the view that took over.
+const pages = {
+  0: "监控总览",
+  1: "项目与域名",
+  3: "告警与通知",
+  6: "系统与采集",
+  8: "漏洞情报库",
+  9: "分层扫描",
+  10: "接口与防伪造",
+  13: "企业架构",
+  14: "交付与探测",
+};
+const desc = {
+  0: "可用性、证书、告警、风险与扫描结论集中在一处，点击任意数字或目标查看关联信息",
+  1: "按项目管理域名、备注与定期检查",
+  3: "告警事件、处理建议、投递记录与通知设置",
+  6: "采集方式、服务状态、配置版本与操作审计",
+  8: "跟踪公开漏洞、厂商零日预警和项目处置进度",
+  9: "对授权域名执行分层安全扫描，实时查看进度、结论与每一个请求",
+  10: "接口请求记录、客户端地址核验、可信代理与 CDN 地址池",
+  13: "授权台账、任务编排、复现验证、边界评估与发布配置",
+  14: "项目批量接入、XFF 专项指标、可解释 CVE 匹配、复测处置、请求记录与导出、调度限额、真实探测与容量验收",
+};
+const pageMoved = {
+  2: [0, "overview"],
+  4: [3, "rules"],
+  5: [6, "status"],
+  7: [0, "overview"],
+  11: [10, "trials"],
+  12: [10, "lab"],
+};
+// The first view of each page is the one it opens with.
+const pageViews = {
+  0: ["overview", "events", "access", "traffic", "blocks"],
+  3: ["events", "plans", "deliveries", "rules"],
+  6: ["sources", "status", "audit", "extras"],
+  9: ["layers", "reports"],
+  10: ["requests", "xff", "policy", "cdn", "trials", "lab"],
+  14: ["onboard", "xff", "intel", "cases", "requests", "ops", "probe", "acceptance"],
+};
 const navGroups = [
-  ["监测", [0, 1, 2]],
-  ["扫描与验证", [9, 10, 11]],
-  ["风险与告警", [3, 8, 7, 4]],
-  ["平台", [6, 5, 13]],
+  ["监测", [0, 1, 3]],
+  ["安全", [9, 10, 8]],
+  ["平台", [6, 13, 14]],
 ];
-const navIcons = [0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 13, 1];
+const navIcons = [0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 13, 1, 3];
 const slugs = [
   "overview",
   "projects",
@@ -143,6 +150,7 @@ const slugs = [
   "api-tests",
   "lab",
   "platform",
+  "delivery",
 ];
 let state,
   me,
@@ -254,8 +262,8 @@ async function enter() {
     btn("退出登录", "logout");
   state = await api("state");
   readAt = Date.now();
-  const asked = slugs.indexOf(location.hash.slice(1));
-  page = asked >= 0 ? asked : state.assets.length ? 0 : 1;
+  const [asked, view] = fromHash();
+  openPage(asked >= 0 ? asked : state.assets.length ? 0 : 1, view);
   render();
   followScans();
 }
@@ -357,15 +365,19 @@ const names = {
   idc: "机房",
   severity: "级别",
   status: "状态",
+  source: "来源",
   target: "目标",
   interval: "周期（秒）",
 };
 function filterBox(rows, keys) {
   return (
     '<div class="filters">' +
+    // A select with a single choice narrows nothing.
     keys
+      .map((k) => [k, [...new Set(rows.map((r) => r[k]).filter(Boolean))].sort()])
+      .filter(([k, found]) => found.length > 1 || filters[k])
       .map(
-        (k) =>
+        ([k, found]) =>
           '<select aria-label="' +
           names[k] +
           '" data-k="' +
@@ -373,17 +385,17 @@ function filterBox(rows, keys) {
           '"><option value="">全部' +
           names[k] +
           "</option>" +
-          options(
-            [...new Set(rows.map((r) => r[k]).filter(Boolean))].sort(),
+          selectItems(
+            found.map((v) => [v, choiceNames[k]?.[v] || v]),
             filters[k],
           ) +
           "</select>",
       )
       .join("") +
-    '<input id="search" placeholder="搜索目标、项目、机房…" value="' +
+    '<input id="search" placeholder="搜索目标、项目、摘要…" value="' +
     esc(filters.q) +
     '">' +
-    btn("清空", "clear") +
+    (Object.values(filters).some(Boolean) ? btn("清空", "clear") : "") +
     "</div>"
   );
 }
@@ -428,86 +440,6 @@ const canProbe = (r) =>
   r.enabled !== false &&
   ((r.managed && r.approved && state.siteChecks) ||
     (!r.managed && r.kind !== "observe" && state.checks));
-const adds = () =>
-  canEdit()
-    ? btn("导入配置", "import") +
-      btn(icon(7) + " 添加资产", "new", "", "primary")
-    : "";
-function assetRows(rows) {
-  if (!rows.length)
-    return empty(
-      state.assets.length ? "没有匹配的资产" : "尚未接入监控目标",
-      state.assets.length
-        ? "调整筛选条件后重试"
-        : "可导入 Prometheus 静态目标，或配置只读数据源。",
-      state.assets.length
-        ? btn("清空筛选", "clear")
-        : btn("查看接入方式", "guide"),
-    );
-  const main = (r) => [
-    link(healthTarget(r), "detail", r.id),
-    esc(r.project || "未分组"),
-    esc(r.category || "—"),
-    projectHealth(r),
-  ];
-  if (page === 2)
-    return table(
-      [
-        "实例",
-        "项目",
-        "分类",
-        "状态",
-        "证书剩余",
-        "TLS",
-        "基线观察 / 检查结果",
-        ...(canEdit() ? ["操作"] : []),
-      ],
-      rows.map((r) => [
-        ...main(r),
-        cert(r),
-        esc(r.tls || "—"),
-        esc(
-          r.error || r.notes?.join("、") || (r.notes ? "本次无提示" : "未检查"),
-        ),
-        ...(canEdit()
-          ? [canProbe(r) ? link("立即探测", "probeOne", r.id) : "—"]
-          : []),
-      ]),
-      rows.map((r) => r.id),
-    );
-  return table(
-    [
-      "实例",
-      "项目",
-      "分类",
-      "连通性",
-      "HTTP 状态",
-      "耗时",
-      "1h 可用率",
-      "DNS",
-      "证书剩余",
-      "TLS",
-      "HTTP",
-      "重定向",
-      "机房",
-      "环境",
-    ],
-    rows.map((r) => [
-      ...main(r),
-      r.status,
-      fmt(r.ms, " ms"),
-      fmt(r.availability, "%"),
-      fmt(r.dns, " ms"),
-      cert(r),
-      esc(r.tls || "—"),
-      esc(r.http || "—"),
-      r.redirects,
-      esc(r.idc || "—"),
-      esc(r.env || "—"),
-    ]),
-    rows.map((r) => r.id),
-  );
-}
 const severityNames = {
   critical: ["严重", "red"],
   warning: ["警告", "amber"],
@@ -525,31 +457,32 @@ const routeName = (v) =>
         .join(" + ")
     : "未投递";
 function eventRows(rows) {
+  const envs = rows.some((r) => r.env);
   return rows.length
     ? table(
         [
           "时间",
           "项目",
           "分类",
-          "环境",
+          ...(envs ? ["环境"] : []),
           "状态",
           "级别",
-          "实例",
+          "目标",
           "摘要",
-          "计划渠道",
+          "投递渠道",
           "操作",
         ],
         rows.map((r) => [
           tm(r.ts),
           esc(r.project),
           esc(r.category),
-          esc(r.env),
+          ...(envs ? [esc(r.env)] : []),
           badge(
             r.status === "firing" ? "告警" : "恢复",
             r.status === "firing" ? "red" : "green",
           ),
           badge(...(severityNames[r.severity] || [r.severity, ""])),
-          esc(r.target),
+          assetLink(r),
           link(r.summary, "event", r.id),
           routeName(r.route),
           r.status === "firing" &&
@@ -559,78 +492,39 @@ function eventRows(rows) {
         ]),
         rows.map((r) => r.id),
       )
-    : empty("暂无告警事件", "只展示本地接收或生成的事件");
+    : '<p class="note">没有符合条件的告警事件。</p>';
 }
-function refreshRows() {
-  const data = page === 3 ? state.events : state.assets;
-  const rows = data.filter(matched);
-  $("#count").textContent = rows.length + " / " + data.length;
-  patch($("#list"), page === 3 ? eventRows(rows) : assetRows(rows));
-  const cards = $("#stats");
-  if (!cards) return;
-  const ok = rows.filter((r) => r.ok === 1).length,
-    bad = rows.filter((r) => r.ok === 0).length;
-  const exp = rows.filter((r) => r.expiry && !r.stale && days(r) <= 30).length;
-  const issues = $("#liveIssues");
-  if (issues) {
-    const attention = rows
-      .filter(
-        (r) =>
-          r.enabled !== false &&
-          (r.ok === 0 || r.up === 0 || (r.expiry && !r.stale && days(r) <= 30)),
-      )
-      .sort((a, b) => b.ts - a.ts);
-    patch(
-      issues,
-      attention.length
-        ? table(
-            ["项目", "实例", "待处理", "最近采集"],
-            attention
-              .slice(0, 8)
-              .map((r) => [
-                esc(r.project || "未分组"),
-                link(healthTarget(r), "detail", r.id),
-                r.up === 0
-                  ? badge("采集失败", "red")
-                  : r.ok === 0
-                    ? badge(r.error || "探测异常", "red")
-                    : badge("证书剩余 " + days(r) + " 天", "amber"),
-                tm(r.ts),
-              ]),
-            attention.slice(0, 8).map((r) => r.id),
-          )
-        : '<p class="note">当前筛选范围内暂无已知异常，未判定目标请查看下方明细。</p>',
-    );
-    $("#liveCount").textContent =
-      attention.length > 8
-        ? "最近采集的 8 项 / " + attention.length + " 项"
-        : attention.length + " 项";
-  }
-  patch(
-    cards,
-    card(
-      "监控实例",
-      rows.length,
-      "含 " + rows.filter((r) => r.kind === "node").length + " 个主机实例",
-      1,
-      "blue",
-    ) +
-      card(
-        "在线目标",
-        ok,
-        "未判定 " + (rows.length - ok - bad) + " 个",
-        0,
-        "green",
-      ) +
-      card(
-        "探测异常",
-        bad,
-        "采集失败 " + rows.filter((r) => r.up === 0).length + " 个",
-        3,
-        bad ? "red" : "",
-      ) +
-      card("证书提醒", exp, "剩余不超过 30 天", 2, exp ? "amber" : ""),
+const choiceNames = {
+  severity: { critical: "严重", warning: "警告", info: "信息" },
+  status: { firing: "告警", resolved: "恢复" },
+  get source() {
+    return eventSources;
+  },
+};
+const assetOf = (r) =>
+  state.assets.find(
+    (a) => a.id === r.asset_id || (a.target === r.target && (a.project || "") === (r.project || "")),
   );
+const assetLink = (r) => {
+  const a = assetOf(r);
+  return a ? link(r.target, "detail", a.id) : esc(r.target);
+};
+// The latest state per alert: what is still open right now.
+const openAlerts = () => {
+  const seen = new Set();
+  return state.events.filter(
+    (e) =>
+      e.source !== "inventory" &&
+      !seen.has(e.fingerprint) &&
+      seen.add(e.fingerprint) &&
+      e.status === "firing",
+  );
+};
+function refreshRows() {
+  const data = eventView === "open" ? openAlerts() : state.events,
+    rows = data.filter(matched);
+  $("#count").textContent = rows.length + " / " + data.length;
+  patch($("#list"), eventRows(rows));
 }
 const deliveryNames = {
   pending: ["待发送", "blue"],
@@ -645,9 +539,10 @@ const deliveryNames = {
 const deliveryState = (v) => badge(...(deliveryNames[v] || [v, ""]));
 function drawNav() {
   const count = {
-    0: [state.assets.filter((r) => r.enabled !== false && r.ok === 0).length, "red"],
+    0: [state.assets.filter(isDown).length, "red"],
+    3: [openAlerts().length, "amber"],
     9: [live.active.filter((r) => r.kind === "baseline").length, "blue"],
-    11: [live.active.filter((r) => r.kind !== "baseline").length, "blue"],
+    10: [live.active.filter((r) => r.kind !== "baseline").length, "blue"],
   };
   patch(
     $("nav"),
@@ -667,7 +562,7 @@ function drawNav() {
                   (count[i]?.[0] ? badge(count[i][0], count[i][1]) : ""),
                 "page",
                 i,
-                i === page || (i === 11 && page === 12) ? "active" : "",
+                i === page ? "active" : "",
               ),
             )
             .join("") +
@@ -682,17 +577,12 @@ function render() {
   const s = state,
     admin = me.role === "admin",
     running = workerLive();
-  if (location.hash.slice(1) !== slugs[page])
-    history[location.hash ? "pushState" : "replaceState"](
-      null,
-      "",
-      "#" + slugs[page],
-    );
+  syncHash();
   document.title = pages[page] + " · AtlasSecOps";
   drawNav();
   patch(
     $("#crumb"),
-    (navGroups.find(([, list]) => list.includes(page))?.[0] || "扫描与验证") +
+    navGroups.find(([, list]) => list.includes(page))[0] +
       "<i>/</i><b>" +
       pages[page] +
       "</b>",
@@ -718,120 +608,75 @@ function render() {
       page +
       '"></div>',
   );
+  if (page === 0) return overviewPage();
   if (page === 1) return projectPage();
-  if (page === 13) return v3Page();
-  if (page >= 9) return securityPage();
   if (page === 8) return intelPage();
-  if (page === 7) {
-    titleActions("");
-    mount($("#content"), "7", reportShell());
-    return loadReport();
-  }
-  titleActions(
-    page === 0 && canEdit()
-      ? btn("新建项目", "newProject") +
-          btn(icon(7, 16) + " 添加域名", "addDomain", "", "primary")
-      : page === 2 && canEdit()
-        ? btn("Nginx 配置审计", "openAudit") +
-          btn("分层安全扫描", "page", 9) +
-          btn("指定域名立即探测", "probePicker", "", "primary")
-        : page === 4 && admin
-          ? btn(icon(7, 16) + " 新增路由", "route", "", "primary")
-          : "",
+  if (page === 13) return v3Page();
+  if (page === 14) return deliveryPage();
+  if (page === 9 || page === 10) return securityPage();
+  const view = secTabs[page],
+    tabs = page === 3 ? alertTabs(s) : systemTabs(s, admin);
+  titleActions("");
+  mount(
+    $("#content"),
+    page + view,
+    tabsBar(
+      tabs.filter(([k, , count]) => count !== 0 || k === view),
+      view,
+      "secTab",
+    ) + (page === 3 ? alertBody(s, view, admin) : systemBody(s, view, admin, running)),
   );
-  let html = "";
-  if (page === 0) {
-    filters.project = reportProject;
-    if (tabIndex !== 0) {
-      mount($("#content"), "0", reportShell());
-      return loadReport();
-    }
-    html += reportShell();
-  }
-  if (page === 3) {
-    const sup = s.suppression || {
-      enabled: true,
-      repeat_minutes: 60,
-      max_repeats: 3,
-      backoff_hours: 12,
-      active_backoff: 0,
+  if (page === 3 && view === "events") {
+    refreshRows();
+    all("[data-k]").forEach(
+      (el) =>
+        (el.onchange = () => {
+          filters[el.dataset.k] = el.value;
+          render();
+        }),
+    );
+    $("#search").oninput = (e) => {
+      filters.q = e.target.value;
+      refreshRows();
     };
-    html += panel(
-      "告警抑制策略",
-      '<div class="pad line"><p>' +
-        (sup.enabled
-          ? "常规重复间隔：每 <b>" +
-            sup.repeat_minutes +
-            "</b> 分钟 1 次　·　连续告警达到 <b>" +
-            sup.max_repeats +
-            "</b> 次后，自动退避为每 <b>" +
-            sup.backoff_hours +
-            "</b> 小时 1 次（恢复后立即通知并重置计数）。"
-          : "分级退避已关闭，当前仅按每 <b>" +
-            sup.repeat_minutes +
-            "</b> 分钟去重。") +
-        '</p><div class="actions">' +
-        badge(
-          sup.enabled ? "分级抑制已启用" : "仅基础去重",
-          sup.enabled ? "green" : "amber",
-        ) +
-        (sup.enabled
-          ? badge(
-              "当前长周期抑制中：" + (sup.active_backoff || 0) + " 项",
-              sup.active_backoff ? "amber" : "blue",
-            )
-          : "") +
-        "</div></div>",
-      admin ? btn("配置抑制策略", "cfgSuppression") : "",
+  }
+}
+let eventView = "open";
+// A count of 0 hides the tab: there is nothing to show in it yet.
+const alertTabs = (s) => [
+  ["events", "告警事件"],
+  ["plans", "修复建议", s.plans.length],
+  ["deliveries", "投递记录", s.deliveries.length],
+  ["rules", "通知设置"],
+];
+const systemTabs = (s, admin) => [
+  ["sources", "数据源"],
+  ["status", "服务状态"],
+  ["audit", "操作审计", admin ? undefined : 0],
+  ["extras", "可选接入"],
+];
+function alertBody(s, view, admin) {
+  if (view === "events") {
+    const open = openAlerts().length;
+    return panel(
+      '告警事件　<small id="count"></small>',
+      '<div class="chips">' +
+        [
+          ["open", "未恢复", open],
+          ["all", "全部记录", s.events.length],
+        ]
+          .map(([k, label, n]) =>
+            btn(label + " <i>" + n + "</i>", "eventView", k, eventView === k ? "chosen" : ""),
+          )
+          .join("") +
+        "</div>" +
+        filterBox(s.events, ["project", "category", "env", "severity", "source"]) +
+        keep("list"),
+      link("漏洞情报库", "page", 8),
     );
   }
-  if (page <= 3) {
-    const ops = page === 0 ? link("查看采集服务", "page", 6) : "";
-    html += panel(
-      ["探测明细", "资产清单", "证书与基线", "最近 200 条事件"][page] +
-        '　<small id="count"></small>',
-      filterBox(
-        page === 3 ? s.events : s.assets,
-        page === 3
-          ? ["project", "category", "env", "severity", "status"]
-          : page === 0
-            ? ["company", "category", "env", "job", "name", "idc"]
-            : ["company", "project", "category", "env", "job", "name", "idc"],
-      ) + keep("list"),
-      ops,
-    );
-  }
-  if (page === 0) {
-    const nodes = s.assets.filter(
-      (r) =>
-        r.kind === "node" && (!reportProject || r.project === reportProject),
-    );
-    if (nodes.length) html += panel(
-      "主机资源",
-      table(
-            ["实例", "采集", "CPU 使用率", "内存使用率", "1 分钟负载"],
-            nodes.map((r) => [
-              esc(r.target),
-              health(r),
-              fmt(r.cpu, "%"),
-              fmt(r.memory, "%"),
-              fmt(r.load),
-            ]),
-          ),
-    );
-  }
-  if (page === 2) {
-    html += panel(
-      "漏洞报告",
-      eventRows(s.events.filter((e) => e.source === "inventory")),
-      link("漏洞情报库", "page", 8) + link("报告接入", "findings"),
-    );
-    html += panel(
-      "代理链异常",
-      eventRows(s.events.filter((e) => e.source === "edge")),
-      link("请求链路", "accessAll") + link("日志接入", "edge"),
-    );
-    html += panel(
+  if (view === "plans")
+    return panel(
       "修复建议 · 仅供复核",
       s.plans.length
         ? table(
@@ -848,11 +693,10 @@ function render() {
                 : "—",
             ]),
           )
-        : empty("暂无修复建议", "可从告警事件生成建议。复核不会执行线上变更。"),
+        : '<p class="note">可从告警事件生成建议。复核不会执行线上变更。</p>',
     );
-  }
-  if (page === 3)
-    html += panel(
+  if (view === "deliveries")
+    return panel(
       "投递记录",
       s.deliveries.length
         ? table(
@@ -865,9 +709,75 @@ function render() {
               x.tries,
             ]),
           )
-        : empty("暂无投递记录"),
+        : '<p class="note">暂无投递记录。</p>',
     );
-  if (page === 4) {
+  let html = "";
+  {
+    const sup = s.suppression || {
+      enabled: true,
+      repeat_minutes: 60,
+      max_repeats: 3,
+      backoff_hours: 12,
+      active_backoff: 0,
+      push_min_severity: "",
+      active_start: 0,
+      active_end: 0,
+      max_per_day: 0,
+      urgent_bypass: true,
+    };
+    const sevText = {
+      "": "全部严重度",
+      low: "低及以上",
+      medium: "中及以上",
+      high: "高及以上（命中/高危）",
+      critical: "仅紧急",
+    };
+    const windowText =
+      (sup.active_start || 0) === (sup.active_end || 0)
+        ? "全天"
+        : sup.active_start + ":00–" + sup.active_end + ":00";
+    const capText = sup.max_per_day ? "每天最多 " + sup.max_per_day + " 次/问题" : "不限次数";
+    const pushLine =
+      "<p>推送策略：<b>" +
+      (sevText[sup.push_min_severity || ""] || "全部严重度") +
+      "</b> 才推送渠道（低于阈值只记后台提示）　·　开启时段 <b>" +
+      windowText +
+      "</b>　·　" +
+      capText +
+      (sup.urgent_bypass !== false ? "　·　紧急命中立即推送不受限" : "") +
+      "。</p>";
+    html += panel(
+      "告警与推送策略",
+      '<div class="pad line"><p>' +
+        (sup.enabled
+          ? "常规重复间隔：每 <b>" +
+            sup.repeat_minutes +
+            "</b> 分钟 1 次　·　连续告警达到 <b>" +
+            sup.max_repeats +
+            "</b> 次后，自动退避为每 <b>" +
+            sup.backoff_hours +
+            "</b> 小时 1 次（恢复后立即通知并重置计数）。"
+          : "分级退避已关闭，当前仅按每 <b>" +
+            sup.repeat_minutes +
+            "</b> 分钟去重。") +
+        "</p>" +
+        pushLine +
+        '<div class="actions">' +
+        badge(
+          sup.enabled ? "分级抑制已启用" : "仅基础去重",
+          sup.enabled ? "green" : "amber",
+        ) +
+        (sup.enabled
+          ? badge(
+              "当前长周期抑制中：" + (sup.active_backoff || 0) + " 项",
+              sup.active_backoff ? "amber" : "blue",
+            )
+          : "") +
+        "</div></div>",
+      admin ? btn("配置告警与推送", "cfgSuppression") : "",
+    );
+  }
+  {
     const cc = s.channelConfig || { telegram: {}, whatsapp: {} };
     const tg = cc.telegram || {},
       wa = cc.whatsapp || {};
@@ -986,87 +896,117 @@ function render() {
           ),
     );
   }
-  if (page === 5) {
-    html += panel(
-      "服务状态",
-      factsView([
-        [
-          "调度服务",
-          badge(running ? "运行中" : "未连接", running ? "green" : "amber") +
-            "<br><small>心跳 " +
-            tm(s.worker) +
-            "</small>",
-        ],
-        [
-          "配置版本",
-          "v" +
-            s.revision +
-            "<br><small>" +
-            (s.revision === s.ack ? "调度已读取" : "调度当前使用 v" + s.ack) +
-            "</small>",
-        ],
-        [
-          "Prometheus",
-          !s.configured
-            ? "未接入"
-            : s.prom.error
-              ? badge(s.prom.error, "red")
-              : "更新于 " + tm(s.prom.ts),
-        ],
-        ["缺失查询", esc(s.prom.warnings?.join("、") || "无")],
-        [
-          "通知队列",
-          s.queue
-            .map(
-              (q) =>
-                routeName(q.channel) + " " + deliveryState(q.state) + " " + q.n,
-            )
-            .join("<br>") || "空",
-        ],
-        ["投递方式", s.live ? "真实投递" : "模拟投递，不会发出消息"],
-      ]),
-      btn("接入说明", "guide"),
-    );
-    html += panel(
-      "配置版本",
+  return html;
+}
+function systemBody(s, view, admin, running) {
+  let html = "";
+  if (view === "sources") return sourcePanel(s);
+  if (view === "extras") return extrasPanel(s);
+  if (view === "audit")
+    return panel(
+      "操作审计",
       table(
-        ["版本", "发布时间", "操作者", "操作"],
-        s.revisions.map((r) => [
-          "v" + r.id,
-          tm(r.ts),
-          esc(r.actor),
-          r.id !== s.revision && canEdit()
-            ? link("回滚预览", "rollback", r.id)
-            : "—",
-        ]),
+        ["时间", "操作者", "记录"],
+        s.audit.map((r) => [tm(r.ts), esc(r.actor), esc(r.action)]),
       ),
     );
-    if (admin)
-      html += panel(
-        "操作审计",
-        table(
-          ["时间", "操作者", "记录"],
-          s.audit.map((r) => [tm(r.ts), esc(r.actor), esc(r.action)]),
-        ),
-      );
-  }
-  if (page === 6) html = sourcePanel(s);
-  mount($("#content"), String(page), html);
-  if (page === 0) bindProjectFilter();
-  if (page <= 3) {
-    refreshRows();
-    all("[data-k]").forEach(
-      (el) =>
-        (el.onchange = () => {
-          filters[el.dataset.k] = el.value;
-          refreshRows();
-        }),
+  html += panel(
+    "服务状态",
+    factsView([
+      [
+        "调度服务",
+        badge(running ? "运行中" : "未连接", running ? "green" : "amber") +
+          "<br><small>心跳 " +
+          tm(s.worker) +
+          "</small>",
+      ],
+      [
+        "配置版本",
+        "v" +
+          s.revision +
+          "<br><small>" +
+          (s.revision === s.ack ? "调度已读取" : "调度当前使用 v" + s.ack) +
+          "</small>",
+      ],
+      [
+        "Prometheus",
+        !s.configured
+          ? "未接入"
+          : s.prom.error
+            ? badge(s.prom.error, "red")
+            : "更新于 " + tm(s.prom.ts),
+      ],
+      ["缺失查询", esc(s.prom.warnings?.join("、") || "无")],
+      [
+        "通知队列",
+        s.queue
+          .map(
+            (q) =>
+              routeName(q.channel) + " " + deliveryState(q.state) + " " + q.n,
+          )
+          .join("<br>") || "空",
+      ],
+      ["投递方式", s.live ? "真实投递" : "模拟投递，不会发出消息"],
+    ]),
+    btn("接入说明", "guide"),
+  );
+  const log = s.requestLog || {};
+  html += panel(
+      "请求记录方式",
+      factsView([
+        [
+          "当前方式",
+          log.mode === "debug"
+            ? badge("调试：记录全部检查", "amber")
+            : badge("仅记录异常与安全扫描", "green"),
+        ],
+        ["结束时间", log.until ? tm(log.until) : log.mode === "debug" ? "手动关闭" : "—"],
+        ["保留时间", "7 天"],
+      ]),
+      admin ? btn("修改", "secLogMode") : "",
     );
-    $("#search").oninput = (e) => {
-      filters.q = e.target.value;
-      refreshRows();
-    };
-  }
+  html += panel(
+    "配置版本",
+    table(
+      ["版本", "发布时间", "操作者", "操作"],
+      s.revisions.map((r) => [
+        "v" + r.id,
+        tm(r.ts),
+        esc(r.actor),
+        r.id !== s.revision && canEdit()
+          ? link("回滚预览", "rollback", r.id)
+          : "—",
+      ]),
+    ),
+  );
+  return html;
+}
+// Everything that needs outside data is listed here, so pages only show what works.
+function extrasPanel(s) {
+  const admin = me.role === "admin",
+    row = (name, on, note, use, ops) => [
+      "<b>" + name + "</b>",
+      badge(on ? "已接入" : "未接入", on ? "green" : "") + (note ? "<br><small>" + note + "</small>" : ""),
+      '<div class="wrap">' + use + "</div>",
+      ops,
+    ];
+  return (
+    panel(
+      "可选接入",
+      '<p class="note">没有数据的功能不显示在菜单和标签中，接入后自动出现。</p>' +
+        table(
+          ["功能", "状态", "用途", "操作"],
+          [
+            row("Prometheus 指标", s.configured, "", "读取已有的主机、端口与证书指标，显示主机资源", admin ? link("配置", "configure") : "—"),
+            row("业务流量", s.feeds?.traffic, s.telemetry && !s.feeds?.traffic ? "令牌已配置，尚未收到数据" : "", "网关上报每分钟请求数、错误数与吞吐量，显示「业务流量」", link("接入说明", "telemetry")),
+            row("请求链路日志", s.feeds?.access, "", "按请求编号关联客户端、CDN、网关与应用日志", link("说明", "accessHelp") + (intelEdit() ? "　" + link("导入日志", "accessImport") : "")),
+            row("代理日志（XFF）", s.feeds?.edge, "", "逐条核对转发链与应用取得的客户端地址", link("接入说明", "edge")),
+            row("漏洞与组件报告", s.feeds?.findings, "", "接收资产清单或审计系统的漏洞结果", link("接入说明", "findings")),
+            row("接口测试", s.feeds?.routes, "", "对登记的隔离测试接口低频采样，显示「接口测试」", link("登记方法", "secExample")),
+          ],
+        ),
+    )
+  );
 }
 
 const field = (k, v = "", attr = "") =>
@@ -1296,9 +1236,33 @@ function configSuppression() {
     repeat_minutes: 60,
     max_repeats: 3,
     backoff_hours: 12,
+    push_min_severity: "",
+    active_start: 0,
+    active_end: 0,
+    max_per_day: 0,
+    urgent_bypass: true,
   };
+  const sevLabel = {
+    "": "全部推送",
+    low: "低及以上",
+    medium: "中及以上",
+    high: "高及以上（命中/高危才推送）",
+    critical: "仅紧急",
+  };
+  const sevOptions = ["", "low", "medium", "high", "critical"]
+    .map(
+      (x) =>
+        '<option value="' +
+        x +
+        '"' +
+        ((sup.push_min_severity || "") === x ? " selected" : "") +
+        ">" +
+        sevLabel[x] +
+        "</option>",
+    )
+    .join("");
   modal(
-    "告警抑制策略",
+    "告警与推送策略",
     '<div class="grid"><label class="full check"><input type="checkbox" name="enabled" ' +
       (sup.enabled ? "checked" : "") +
       '>启用分级抑制（达到连续告警次数后自动拉长提醒间隔）</label><label class="full">常规重复告警间隔（分钟）<input type="number" name="repeat_minutes" min="1" max="1440" required value="' +
@@ -1307,7 +1271,17 @@ function configSuppression() {
       sup.max_repeats +
       '"></label><label>抑制后长周期告警间隔（小时）<input type="number" name="backoff_hours" min="1" max="168" required value="' +
       sup.backoff_hours +
-      '"></label><p class="full">例如：每 60 分钟告警 1 次，连续告警 3–6 次仍未恢复时，自动改为每 12 小时告警 1 次。告警恢复后会立即发送恢复通知并重置连续计数。</p></div>',
+      '"></label><label class="full">推送严重度阈值<select name="push_min_severity">' +
+      sevOptions +
+      "</select></label><label>告警开启时段·起（时）<input type=\"number\" name=\"active_start\" min=\"0\" max=\"24\" value=\"" +
+      (sup.active_start || 0) +
+      '"></label><label>告警开启时段·止（时）<input type="number" name="active_end" min="0" max="24" value="' +
+      (sup.active_end || 0) +
+      '"></label><label>每天最多推送（次/问题，0=不限）<input type="number" name="max_per_day" min="0" max="1000" value="' +
+      (sup.max_per_day || 0) +
+      '"></label><label class="full check"><input type="checkbox" name="urgent_bypass" ' +
+      (sup.urgent_bypass !== false ? "checked" : "") +
+      '>紧急（critical）命中立即推送，不受开启时段与每日上限限制</label><p class="full">低于阈值的发现只在后台记录、不推送渠道（后台提示）；命中/高危才推送。开启时段相同（如都填 0）表示全天；时段外的非紧急推送会顺延到下一个开启时刻。</p></div>',
     "保存策略",
     (v) =>
       save("suppression", {
@@ -1315,6 +1289,11 @@ function configSuppression() {
         repeat_minutes: Number(v.repeat_minutes),
         max_repeats: Number(v.max_repeats),
         backoff_hours: Number(v.backoff_hours),
+        push_min_severity: v.push_min_severity || "",
+        active_start: Number(v.active_start),
+        active_end: Number(v.active_end),
+        max_per_day: Number(v.max_per_day),
+        urgent_bypass: !!v.urgent_bypass,
       }),
   );
 }
@@ -1389,43 +1368,60 @@ const rawView = (value) =>
   "</pre></details>";
 async function detail(a) {
   if (!a) throw Error("该目标已不在清单中，请刷新后重试");
-  const samples = await api("history/" + a.id);
+  const [samples, rel] = await Promise.all([
+    api("history/" + a.id),
+    api("related/" + a.id),
+  ]);
+  const node = a.kind === "node",
+    p = rel.posture;
   let chart =
     '<p class="muted">暂无历史样本。只有 Atlas 自身的定期检查会写入耗时曲线。</p>';
   if (samples.length) {
-    const peak = Math.max(1, ...samples.map((s) => s.ms || 0));
-    const bars = samples
-      .map(
-        (s, i) =>
-          '<rect x="' +
-          (i * 500) / samples.length +
-          '" y="' +
-          (115 - (100 * (s.ms || 0)) / peak) +
-          '" width="' +
-          Math.max(0.5, 500 / samples.length - 0.3) +
-          '" height="' +
-          ((100 * (s.ms || 0)) / peak + 3) +
-          '" fill="' +
-          (s.ok ? "#4676ea" : "#e05252") +
-          '"><title>' +
-          tm(s.ts) +
-          " · " +
-          fmt(s.ms, " ms") +
-          "</title></rect>",
-      )
-      .join("");
+    const peak = Math.max(1, ...samples.map((s) => s.ms || 0)),
+      width = 500 / Math.max(60, samples.length);
     chart =
-      '<svg class="chart" viewBox="0 0 500 125" preserveAspectRatio="none">' +
-      bars +
-      "</svg><p>" +
-      tm(samples[0].ts) +
-      " 至 " +
-      tm(samples.at(-1).ts) +
-      " · 峰值 " +
-      fmt(peak, " ms") +
-      " · 红色为失败</p>";
+      '<p class="line"><span>近 7 天可用率</span>' +
+      uptimeStrip(rel, a.id) +
+      '</p><svg class="chart" viewBox="0 0 500 125" preserveAspectRatio="none" role="img" aria-label="最近 24 小时检查耗时">' +
+      samples
+        .map((s, i) => {
+          const h = (100 * (s.ms || 0)) / peak + 3;
+          return (
+            '<rect x="' + i * width + '" y="' + (118 - h) + '" width="' + Math.max(0.5, width - 0.3) +
+            '" height="' + h + '" class="' + (s.ok ? "good" : "bad") + '"><title>' +
+            tm(s.ts) + " · " + (s.ok ? "" : "失败 · ") + fmt(s.ms, " ms") + "</title></rect>"
+          );
+        })
+        .join("") +
+      "</svg><p>近 24 小时耗时：" +
+      tm(samples[0].ts) + " 至 " + tm(samples.at(-1).ts) +
+      " · 峰值 " + fmt(peak, " ms") + " · 红色为失败</p>";
   }
-  const node = a.kind === "node";
+  const lines = [
+    ...rel.failures.map((f) => [
+      badge("异常请求", "amber"),
+      (f.status ? "HTTP " + f.status : esc(f.error || "无响应")) +
+        "，" + f.n + " 次，最近 " + tm(f.last) + (f.ongoing ? " " + badge("持续中", "red") : ""),
+      link("请求记录", "secRequests", a.id),
+    ]),
+    ...rel.alerts.map((e) => [
+      badge("告警", e.severity === "critical" ? "red" : "amber"),
+      esc(e.summary) + "，" + tm(e.ts),
+      link("事件", "event", e.id),
+    ]),
+    ...(p
+      ? [[
+          badge("扫描", p.fail ? "red" : p.warn ? "amber" : "green"),
+          "风险 " + p.fail + "、警告 " + p.warn + "、通过 " + p.passed + "，" + tm(p.ts),
+          link("扫描结论", "secOpen", a.id),
+        ]]
+      : []),
+    ...rel.risks.map((r) => [
+      badge("漏洞", r.status === "confirmed" ? "red" : "amber"),
+      esc(r.ref + " · " + r.component + " · " + (intelStates[r.status] || r.status)),
+      link("公告", "intelDetail", r.ref),
+    ]),
+  ];
   modal(
     "目标详情",
     '<p class="requestLine"><code>' +
@@ -1452,8 +1448,8 @@ async function detail(a) {
               ["1 分钟负载", fmt(a.load)],
             ]
           : [
-              ...(a.managed ? [["健康检查路径", esc(a.health_path || "/") +
-                (canEdit() ? " " + link("修改路径", "edit", a.id) : "")]] : []),
+              ...(a.managed ? [["健康检查路径", "<code>" + esc(a.health_path || "/") + "</code>" +
+                (canEdit() ? "　" + link("修改路径", "edit", a.id) : "")]] : []),
               ["HTTP 状态", a.status ? statusBadge(a) +
                 (a.status === 404 && a.ok === 1 ? " 已连通，路径未找到" : "") : "—"],
               ["响应耗时", fmt(a.ms, " ms")],
@@ -1461,20 +1457,30 @@ async function detail(a) {
               ["协议", esc([a.http && "HTTP/" + String(a.http).replace(/^HTTP\//, ""), a.tls].filter(Boolean).join(" · ") || "—")],
               ["证书", a.expiry ? cert(a) + "<br><small>至 " + tm(a.expiry) + "</small>" : "—"],
               ["1 小时可用率", fmt(a.availability, "%")],
+              ...(rel.cdn ? [["CDN", link(rel.cdn, "secPoolOpen", a.cdn)]] : []),
             ]),
         ["检查周期", a.interval ? intervals[a.interval] || a.interval + " 秒" : a.id.startsWith("p-") ? "由 Prometheus 采集" : "—"],
-        ["环境 / 机房", esc([a.env, a.idc].filter(Boolean).join(" / ") || "—")],
+        ...(a.env || a.idc ? [["环境 / 机房", esc([a.env, a.idc].filter(Boolean).join(" / "))]] : []),
         ["最近采集", tm(a.ts)],
       ]) +
-      "<h3>最近 24 小时 · 本地采样耗时</h3>" +
+      "<h3>可用率与耗时</h3>" +
       chart +
+      "<h3>关联信息 · 最近 7 天</h3>" +
+      (lines.length
+        ? table(["类型", "说明", "操作"], lines.map(([k, text, op]) => [k, '<div class="wrap">' + text + "</div>", op]))
+        : '<p class="muted">没有异常请求、未恢复告警、扫描结论或漏洞评估。</p>') +
       rawView(a),
     "",
     null,
     "wide",
   );
   if (a.managed)
-    footerTools(btn("分层扫描与请求记录", "secOpen", a.id));
+    footerTools(
+      (canEdit() && a.approved && a.enabled !== false ? btn("立即扫描", "secStart", a.id) : "") +
+        btn("分层扫描", "secOpen", a.id) +
+        btn("请求记录", "secRequests", a.id) +
+        btn("XFF 核验", "secXffAsset", a.id),
+    );
 }
 function eventDetail(r) {
   if (!r) throw Error("该事件已过期，请刷新后重试");
@@ -1490,7 +1496,7 @@ function eventDetail(r) {
       factsView([
         ["发生时间", tm(r.ts)],
         ["级别", badge(...(severityNames[r.severity] || [r.severity, ""]))],
-        ["目标", esc(r.target || "—")],
+        ["目标", r.target ? assetLink(r) : "—"],
         ["项目 / 环境", esc([r.project || "未分组", r.env].filter(Boolean).join(" / "))],
         ["分类", esc(r.category || "—")],
         ["来源", esc(eventSources[r.source] || r.source)],
@@ -1521,8 +1527,8 @@ document.addEventListener("click", async (e) => {
       location.reload();
     }
     if (action === "page" || action === "clear") {
-      if (action === "page") openPage(+id);
       filters = {};
+      if (action === "page") openPage(+id);
       render();
     }
     if (action === "menu") $("#shell").classList.toggle("menuOpen");
@@ -1555,7 +1561,7 @@ document.addEventListener("click", async (e) => {
     if (action === "guide")
       modal(
         "接入监控数据",
-        "<p>前往「数据源与采集」配置运行模式。API 使用部署时授权的地址。本地配置放入 prom-config 目录，支持只读自动发现，选择需要登记的目标后预览并发布。</p><h3>离线导入</h3><p>项目与域名 → 导入配置，粘贴脱敏的 static_configs 或 file_sd 目标列表。只导入资产标签，无历史数据。</p><h3>启用独立检查</h3><p>选择「项目与域名 → 添加域名」并勾选授权。高级资产检查另需 ATLAS_ALLOW_FILE 和 ATLAS_CHECKS。操作说明见 README。</p>",
+        "<p>前往「系统与采集 → 数据源」配置运行模式。API 使用部署时授权的地址。本地配置放入 prom-config 目录，支持只读自动发现，选择需要登记的目标后预览并发布。</p><h3>离线导入</h3><p>项目与域名 → 导入配置，粘贴脱敏的 static_configs 或 file_sd 目标列表。只导入资产标签，无历史数据。</p><h3>启用独立检查</h3><p>选择「项目与域名 → 添加域名」并勾选授权。高级资产检查另需 ATLAS_ALLOW_FILE 和 ATLAS_CHECKS。操作说明见 README。</p>",
       );
     if (action.startsWith("scan") && action !== "scan") await scanAction(action, id);
     if (action.startsWith("intel")) await intelAction(action, id);
@@ -1566,18 +1572,26 @@ document.addEventListener("click", async (e) => {
       );
     if (/^sec[A-Z]/.test(action)) await securityAction(action, id);
     if (action.startsWith("v3")) await v3Action(action, id);
+    if (action.startsWith("delivery")) await deliveryAction(action, id);
     if (action === "accessImport") importAccess();
     if (action === "accessHelp") accessHelp();
     if (action === "accessAll") {
-      page = 0;
-      tabIndex = 8;
+      openPage(0, "access");
       render();
     }
-    if (action === "openAudit") {
-      page = 10;
-      secTabs[10] = "nginx";
+    if (action === "openAlerts") {
+      eventView = "open";
+      filters = {};
+      if (reportProject) filters.project = reportProject;
+      openPage(3, "events");
       render();
     }
+    if (action === "eventView") {
+      eventView = id;
+      render();
+    }
+    if (["assetView", "todoAll", "eventRisk", "eventType", "pickProject"].includes(action))
+      overviewAction(action, id);
     if (action === "edge")
       modal(
         "代理日志接入",
@@ -1589,13 +1603,8 @@ document.addEventListener("click", async (e) => {
     if (action === "addDomain" || action === "bulkDomain")
       domainModal(action === "bulkDomain");
     if (action === "projectReport") {
-      reportProject = currentProject;
-      page = 7;
-      render();
-    }
-    if (action === "section") {
-      tabIndex = +id;
-      render();
+      openPage(0);
+      pickProject(currentProject);
     }
     if (action === "hours") {
       hours = +id;
@@ -1628,7 +1637,12 @@ document.addEventListener("click", async (e) => {
     }
     if (action === "detail")
       await detail(state.assets.find((a) => a.id === id));
-    if (action === "event") eventDetail(state.events.find((r) => r.id === +id));
+    if (action === "event") {
+      const open = reportData?.alerts.find((r) => r.id === +id);
+      eventDetail(
+        state.events.find((r) => r.id === +id) || (open && { ...open, status: "firing" }),
+      );
+    }
     if (action === "import")
       modal(
         "导入静态目标",
@@ -1677,18 +1691,40 @@ document.addEventListener("click", async (e) => {
 enter().catch((e) => {
   if (!e.message.includes("会话")) toast(e.message);
 });
-function openPage(next) {
-  page = next;
-  if (page === 0) tabIndex = 0;
+// `view` names a tab of the page. Unknown ones fall back to the page's first view.
+function openPage(next, view) {
+  const [target, moved] = pageMoved[next] || [next];
+  page = target;
+  if (pageViews[page]) {
+    const wanted = moved || view;
+    secTabs[page] = pageViews[page].includes(wanted) ? wanted : pageViews[page][0];
+  }
+  if (page === 0) assetView = next === 2 ? "cert" : "";
+  if (page === 10) {
+    secAsset = secProject = "";
+    Object.assign(xffQuery, { outcome: "", origin: "", unlinked: "", conflict: "", rid: "", page: 1 });
+  }
   if (page === 1) domainQuery = "";
   $("#shell").classList.remove("menuOpen");
 }
+const pageHash = () =>
+  "#" +
+  slugs[page] +
+  (pageViews[page] && secTabs[page] !== pageViews[page][0] ? "/" + secTabs[page] : "");
+function syncHash() {
+  if (location.hash === pageHash()) return;
+  history[location.hash ? "pushState" : "replaceState"](null, "", pageHash());
+}
+function fromHash() {
+  const [slug, view] = location.hash.slice(1).split("/");
+  return [slugs.indexOf(slug), view];
+}
 addEventListener("popstate", () => {
-  const next = slugs.indexOf(location.hash.slice(1));
-  if (!me || me.rotate || next < 0 || next === page) return;
+  const [next, view] = fromHash();
+  if (!me || me.rotate || next < 0 || location.hash === pageHash()) return;
   dlg.close();
-  openPage(next);
   filters = {};
+  openPage(next, view);
   render();
 });
 // A dialog holds the version it was opened with, so nothing is reloaded behind it.

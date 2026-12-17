@@ -254,6 +254,21 @@ class LabTests(unittest.TestCase):
         )
         self.assertEqual(quiet["findings"], [])
 
+    def test_ip_verdict_block_is_not_a_finding(self):
+        s = "SENTINEL-1"
+        # 伪造请求被 403/401 拒绝 = nginx 对非白名单 IP 拦截生效 = 非候选证据
+        self.assertEqual(lab._ip_verdict(response(404), response(403), s), (None, ""))
+        self.assertEqual(lab._ip_verdict(response(200), response(403), s), (None, ""))
+        self.assertEqual(lab._ip_verdict(response(200), response(401), s), (None, ""))
+        # 基线被拦但携带伪造标识后放行 = 绕过访问限制 = risk
+        self.assertEqual(lab._ip_verdict(response(403), response(200), s)[0], "risk")
+        # 响应回显伪造地址 = risk
+        self.assertEqual(
+            lab._ip_verdict(response(200), response(200, body="x" + s + "y"), s)[0], "risk"
+        )
+        # 良性状态变化（非拦截）仍需人工确认 = review
+        self.assertEqual(lab._ip_verdict(response(200), response(302), s)[0], "review")
+
     def test_form_and_json_injection_probes(self):
         form_def = {
             "sandbox": True,

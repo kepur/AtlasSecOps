@@ -386,7 +386,7 @@ class ApiV3Tests(unittest.TestCase):
         r = self.call("viewer", "GET", "v3/overview")
         self.assertEqual(r.status_code, 200)
         data = r.json
-        self.assertEqual(data["schema_version"], 13)
+        self.assertEqual(data["schema_version"], 19)
         self.assertEqual(len(data["tools"]), 22)
         self.assertEqual(data["registry"]["tools"], 22)
         self.assertGreaterEqual(data["cve"]["count"], 1)

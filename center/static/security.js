@@ -2,7 +2,8 @@
 let secProject = "",
   secAsset = "",
   secData,
-  secTabs = { 9: "layers", 10: "xff" },
+  // The open view of every page that has tabs.
+  secTabs = { 0: "overview", 3: "events", 6: "sources", 9: "layers", 10: "requests" },
   secLogView = "issues",
   secLog,
   secLogQuery,
@@ -104,36 +105,38 @@ function requestRows(data, query, reset = true) {
   secLog = data;
   secLogQuery = query;
   if (reset) secBack = [];
-  const scan = data.view === "scan";
+  const scan = data.view === "scan",
+    debug = data.log?.mode === "debug",
+    risky = !scan && data.items.some((r) => r.risks?.length);
+  const origins = {
+    manual_audit: "手工证据",
+    audit: "审计证据",
+    scheduled: "定期检查",
+    manual: "手动检查",
+  };
   const rows = data.items.map((r, i) => {
     if (scan)
       return [
         link("#" + r.id, "scanReq", r.kind + "/" + r.scan_id + "/" + r.seq),
         tm(r.ts),
-        esc(r.target),
-        esc(r.kind),
-        esc(r.method + " " + r.path),
+        assetLink(r),
+        badge({ baseline: "安全扫描", trial: "接口测试", lab: "隔离验证" }[r.kind] || r.kind, "blue"),
+        '<span class="method">' + esc(r.method) + "</span>" + esc(r.path),
         statusBadge(r),
         fmt(r.ms, " ms"),
-        levelBadge(r.level),
-        esc(r.note),
+        r.level ? levelBadge(r.level) : "—",
+        '<div class="wrap">' + esc(r.note || "—") + "</div>",
       ];
     const v = r.result;
     return [
       link("#" + r.id, "secLog", i),
-      tm(r.ts),
-      esc(r.target),
-      badge(
-        {
-          manual_audit: "手工证据",
-          audit: "审计证据",
-          scheduled: "定期",
-          manual: "立即",
-          trial: "接口 #" + v.trial,
-        }[r.origin],
-        "blue",
-      ),
-      esc(r.method + " " + r.uri),
+      tm(r.ts) +
+        (r.n > 1
+          ? "<br><small>连续 " + r.n + " 次，最近 " + tm(r.last) + "</small>"
+          : ""),
+      assetLink(r),
+      badge(origins[r.origin] || "接口 #" + v.trial, "blue"),
+      '<span class="method">' + esc(r.method) + "</span>" + esc(r.uri),
       v.status
         ? badge(
             v.status,
@@ -142,63 +145,82 @@ function requestRows(data, query, reset = true) {
               ? "green"
               : "amber",
           )
-        : esc(v.error || "未收到响应"),
+        : '<div class="wrap">' + esc(v.error || "未收到响应") + "</div>",
+      r.closed === 0
+        ? badge("持续中", "red")
+        : r.closed > 0
+          ? badge("已恢复", "green") + "<br><small>" + tm(r.closed) + "</small>"
+          : "—",
       fmt(v.ms, " ms"),
       esc(v.tls || "—"),
-      r.risks?.length
-        ? link(
-            r.risks[0].ref +
-              (r.risks.length > 1 ? " 等 " + r.risks.length + " 条" : ""),
-            "secLog",
-            i,
-          ) +
-          " " +
-          cvssLabel(r.risks[0].cvss)
-        : "未关联",
+      ...(risky
+        ? [
+            r.risks?.length
+              ? link(
+                  r.risks[0].ref +
+                    (r.risks.length > 1 ? " 等 " + r.risks.length + " 条" : ""),
+                  "secLog",
+                  i,
+                ) +
+                " " +
+                cvssLabel(r.risks[0].cvss)
+              : "—",
+          ]
+        : []),
     ];
   });
+  const blank = {
+    issues: "最近 7 天没有失败的检查。成功的定期检查不写入记录，可用率与耗时照常统计。",
+    scan: "最近 7 天没有扫描或测试请求。",
+    all: "最近 7 天没有请求记录。",
+  };
   return panel(
-    "请求记录 · " + (query.hours || 168) + " 小时",
-    tabsBar(
+    "请求记录 · 最近 7 天",
+    '<div class="line pad"><div class="chips">' +
       [
-        ["issues", "异常记录"],
-        ["scan", "扫描请求"],
+        ["issues", "异常检查"],
+        ["scan", "安全扫描"],
         ["all", "全部记录"],
-      ],
-      data.view || "issues",
-      "secLogView",
-    ) +
-      '<div class="line pad">' +
-      (data.log?.mode === "debug"
-        ? badge("调试记录中", "amber")
-        : "仅保留异常与扫描记录") +
-      (me.role === "admin" ? link("记录设置", "secLogMode") : "") +
-      "</div>" +
+      ]
+        .map(([k, label]) =>
+          btn(label, "secLogView", k, (data.view || "issues") === k ? "chosen" : ""),
+        )
+        .join("") +
+      "</div><span>" +
+      (debug
+        ? badge("调试中：记录全部检查" + (data.log.until ? "，" + tm(data.log.until) + " 结束" : ""), "amber")
+        : '<span class="muted">仅记录异常与安全扫描</span>') +
+      "</span></div>" +
       (rows.length
         ? table(
-            [
-              "详情",
-              "时间",
-              "域名",
-              "触发",
-              "请求 URI",
-              "响应",
-              "总耗时",
-              scan ? "判定" : "TLS",
-              scan ? "说明" : "关联公告 / 记录时风险",
-            ],
+            scan
+              ? ["详情", "时间", "目标", "来源", "请求", "响应", "耗时", "判定", "检查内容"]
+              : [
+                  "详情",
+                  "时间",
+                  "目标",
+                  "触发",
+                  "请求",
+                  "响应",
+                  "状态",
+                  "耗时",
+                  "TLS",
+                  ...(risky ? ["关联公告 / 记录时风险"] : []),
+                ],
             rows,
+            data.items.map((r) => r.id),
           )
-        : '<p class="muted">此范围还没有检查记录。首轮结果将由调度器写入。</p>') +
-      '<div class="line pad"><p>点击编号查看响应摘要和当时的关联依据。HTTP 200 无法证明应用已接收请求或存在漏洞。</p><div class="actions">' +
+        : '<p class="note">' + blank[data.view || "issues"] + "</p>") +
+      '<div class="line pad"><p>点击编号查看请求头、响应头、连接与分段耗时。同一故障连续出现时合并为一条并计次。</p><div class="actions">' +
       (secBack.length ? btn("上一页", "secPrev") : "") +
       (data.before ? btn("下一页", "secNext") : "") +
       "</div></div>",
-    scan
-      ? ""
-      : '<a href="/api/requests?format=jsonl&amp;' +
-          esc(new URLSearchParams(query).toString()) +
-          '" download>导出全量 JSONL</a>',
+    (me.role === "admin" ? btn("记录方式", "secLogMode") : "") +
+      (scan
+        ? ""
+        : '<a class="button" href="/api/requests?format=jsonl&amp;' +
+          esc(new URLSearchParams({ ...query, view: data.view || "issues" }).toString()) +
+          '" download>导出 JSONL</a>'),
   );
 }
 function requestDetail(i) {
@@ -235,38 +257,6 @@ function requestDetail(i) {
       "</h3><p>按项目和资产关联，依据来自评估记录。响应头布尔值表示是否观察到该字段。</p>" +
       riskList(r.risks) +
       (v.exchange ? exchangeView(r, v.exchange) : ""),
-  );
-}
-function secReport(d) {
-  return (
-    panel(
-      "资产风险 · 当前评估",
-      riskList(d.assessments),
-      link("分层扫描", "secReportScan"),
-    ) +
-    (d.coverage.length
-      ? panel(
-          "按类别统计 · 同一公告可跨类",
-          table(
-            ["分类", "评估数", "待判断", "未关闭", "最近评估"],
-            d.coverage.map((c) => [
-              esc(c.label),
-              c.assessed,
-              c.unknown,
-              c.active,
-              tm(c.latest),
-            ]),
-          ),
-        )
-      : "") +
-    '<div id="requestRows">' +
-    requestRows(d.requests, { project: d.project || "", hours }) +
-    "</div>" +
-    xffPanel(d.addresses.xff, true) +
-    (d.addresses.items.length
-      ? panel("防伪造 IP · 日志核验", addressTable(d.addresses))
-      : "") +
-    (d.trials.length ? panel("接口测试", trialTable(d.trials)) : "")
   );
 }
 const levelBadge = (lvl) =>
@@ -312,7 +302,11 @@ function retestPanel(d) {
         ]),
       )
     : '<p class="muted">暂无可比复测记录。对同一域名再次执行核查、更新 SBOM 修复版本或核验扫描器结果后可点击「对比复测」。</p>';
-  return panel("修复前后可比复测记录 (AT-08)", body);
+  return panel(
+    "修复前后可比复测记录 (AT-08)",
+    body,
+    link("从发现点复测与处置", "deliveryOpen", "cases"),
+  );
 }
 function policyPanel(d) {
   const list = d.addresses?.policies || [];
@@ -382,6 +376,110 @@ function nginxAuditPanel(d) {
     intelEdit() ? btn("粘贴配置审计", "secNginxAudit", "", "primary") : "",
   );
 }
+function cveSweepLine(s) {
+  if (!s) return "";
+  const running = s.state === "active";
+  const pct = s.total ? Math.round((s.done / s.total) * 100) : 100;
+  const next =
+    running && s.next_due
+      ? "，下一次约 " + new Date(s.next_due * 1000).toLocaleString()
+      : "";
+  return (
+    '<p class="note">最近一键探测 · 项目 <b>' +
+    esc(s.project || "—") +
+    "</b>：" +
+    badge(
+      running ? "进行中" : s.state === "done" ? "已完成" : s.state,
+      running ? "blue" : s.state === "done" ? "green" : "amber",
+    ) +
+    "　CVE 探测 " +
+    esc(s.done ?? 0) +
+    " / " +
+    esc(s.total ?? 0) +
+    "（" +
+    esc(pct) +
+    "%）　观测候选 " +
+    esc(s.observed ?? 0) +
+    "　基础扫描 " +
+    esc(s.baseline ?? 0) +
+    "　窗口 " +
+    esc(s.window_hours ?? 0) +
+    "h" +
+    esc(next) +
+    (running && intelEdit() ? " " + link("停止", "secCveSweepStop", s.id) : "") +
+    "</p>"
+  );
+}
+function cveEntryPanel(d) {
+  const lc = d.layerCoverage || [],
+    sum = (key) => lc.reduce((n, c) => n + (c[key] || 0), 0),
+    drafts = sum("drafts"),
+    can = intelEdit();
+  const tools = can
+    ? (drafts ? btn("一键批量核准草稿 " + drafts, "secCveApproveAll", "") + " " : "") +
+      btn("一键项目白帽探测", "secCveSweep", "", "primary")
+    : "";
+  const library = sum("library"),
+    matched = sum("matched"),
+    payloads = sum("payloads");
+  const gap =
+    library && !matched
+      ? '<p class="note amberNote">本项目暂无 SBOM 组件匹配（exposure），CVE 白帽探测（Tier2）当前无目标；请先接入该项目的 SBOM / 组件清单。基础暴露扫描（Tier1）不受影响。</p>'
+      : library && !payloads
+        ? '<p class="note amberNote">情报库已分类 ' +
+          library +
+          ' 个该范围 CVE，但尚无已核准探测载荷。请在「漏洞情报库」导入 Nuclei 模板并批量核准后，探测才有可用载荷（§5.2 门禁）。</p>'
+        : "";
+  const body =
+    '<p class="note">按项目一键发起白帽探测：基础暴露即时扫描（Tier1）＋ 已核准 CVE 只读检测载荷在 6–72h 内分布探测（Tier2），命中进「报告与复核」队列并按严重度告警。<b>未复核草稿不探测</b>；深度跨层组合（Tier3）用下方「一键组合扫描」。</p>' +
+    gap +
+    '<div class="info line"><span>情报库 <b>' +
+    library +
+    "</b> CVE　已核准 CVE <b>" +
+    sum("approved_cves") +
+    "</b>　已核准 payload <b>" +
+    payloads +
+    "</b>　本项目命中(SBOM) <b>" +
+    matched +
+    "</b>　预计请求 <b>" +
+    sum("requests") +
+    "</b></span>" +
+    (drafts ? '<span class="actions">' + badge("待核准草稿 " + drafts, "amber") + "</span>" : "") +
+    "</div>" +
+    cveSweepLine(d.cveSweep);
+  return panel("一键白帽探测　<small>基础即时 · CVE 白帽 6–72h</small>", body, tools);
+}
+function scheduleTierLine(label, desc, t) {
+  t = t || {};
+  return (
+    '<div class="info line"><span><b>' +
+    label +
+    "</b> " +
+    badge(t.enabled ? "已开启" : "未开启", t.enabled ? "green" : "amber") +
+    "　每 " +
+    esc(t.interval_hours ?? "—") +
+    " 小时" +
+    (t.enabled && t.next_due ? "　下次约 " + new Date(t.next_due * 1000).toLocaleString() : "") +
+    '<br><span class="muted">' +
+    desc +
+    "</span></span></div>"
+  );
+}
+function schedulePanel(d) {
+  const sc = d.scanSchedule;
+  if (!sc) return "";
+  const t = sc.tiers || {};
+  const body =
+    '<p class="note">按项目设置定时白帽扫描，到点自动排队、命中按严重度告警。<b>默认全部关闭</b>，开启后由系统周期执行；授权由各引擎强制，仅扫已授权域名。</p>' +
+    scheduleTierLine("每小时 · 基础暴露", "一批高危接口 / 敏感路径基线核查（Tier1）", t.hourly) +
+    scheduleTierLine("每日 · CVE 全量白帽", "已核准 CVE 只读检测载荷全过一遍（Tier2）", t.daily) +
+    scheduleTierLine("深度 · 跨层组合验证", "CVE 分层组合 payload 白帽验证（Tier3）", t.deep);
+  return panel(
+    "定时调度　<small>每小时 · 每日 · 深度</small>",
+    body,
+    intelEdit() ? btn("配置定时调度", "secSchedule", "", "primary") : "",
+  );
+}
 function layerView(d, a) {
   if (!a)
     return empty(
@@ -391,18 +489,24 @@ function layerView(d, a) {
     );
   return (
     keep("scanConsole", scanConsole()) +
+    cveEntryPanel(d) +
     comboPanel(d) +
+    schedulePanel(d) +
     '<div class="info line"><span>健康接口 ' +
     esc(a.health_path || "/") +
     "　" +
     projectHealth(a) +
     "</span>" +
-    link("XFF 日志", "secXffAsset", a.id) +
-    "</div>" +
+    '<span class="actions">' +
+    link("请求记录", "secRequests", a.id) +
+    link("XFF 核验", "secXffAsset", a.id) +
+    link("域名详情", "detail", a.id) +
+    "</span></div>" +
     '<div class="layerBox">' +
     d.layers
-      .map(([k, title, tags], i) =>
-        panel(
+      .map(([k, title, tags], i) => {
+        const lc = (d.layerCoverage || []).find((c) => c.layer === k) || {};
+        return panel(
           "<small>0" + (i + 1) + "</small>　" + title,
           "<p>" +
             [
@@ -411,6 +515,16 @@ function layerView(d, a) {
               "Nginx / Java / Vue 前端 / PHP / Python 等框架暴露面与组件匹配",
               "备份下载 / XSS / SSTI / 反序列化 / 原型链 / 响应头 + 扫描核对",
             ][i] +
+            '</p><p class="muted layerStat">情报库 <b>' +
+            (lc.library || 0) +
+            "</b> CVE · 已核准 payload <b>" +
+            (lc.payloads || 0) +
+            "</b> · 本项目命中 <b>" +
+            (lc.matched || 0) +
+            "</b> · 预计请求 <b>" +
+            (lc.requests || 0) +
+            "</b>" +
+            (lc.drafts ? " · " + badge(lc.drafts + " 草稿待核准", "amber") : "") +
             '</p><div class="secTags">' +
             Object.entries(tags)
               .map(([tag, label]) => {
@@ -432,8 +546,8 @@ function layerView(d, a) {
             link("核对本层关联", "secScope", k) +
             link("查看全库", "secCatalog", k) +
             "</div>",
-        ),
-      )
+        );
+      })
       .join("") +
     "</div>" +
     retestPanel(d) +
@@ -475,7 +589,7 @@ function trialView(d) {
                 "当前范围无可用接口。部署时在 deploy/test-routes.json 登记隔离测试路由，并对同项目域名授权。",
             ) +
             "</div>"),
-      btn("隔离测试与报告", "page", 12) + link("配置示例", "secExample"),
+      link("配置示例", "secExample"),
     ) +
     (d.trials.length
       ? panel("最近 7 天 · 接口测试", trialTable(d.trials, me.role === "admin"))
@@ -629,98 +743,132 @@ const scannerEngineLabel = (engine) =>
   })[engine] || engine;
 function poolPanel(d) {
   const p = d.cdnPools,
-    admin = me.role === "admin";
+    admin = me.role === "admin",
+    byId = new Map(state.assets.map((a) => [a.id, a])),
+    feeds = p.items
+      .filter((r) => r.sources.length)
+      .sort((a, b) => b.assets.length - a.assets.length),
+    manual = p.items.filter((r) => !r.sources.length),
+    refresh = p.allowed && (canEdit() || intelEdit());
   return panel(
     "CDN 地址池",
-    table(
-      ["服务商", "IPv4 / IPv6", "关联资产", "来源", "可信代理", "更新"],
-      p.items.map((r) => [
-        link(r.label, "secPoolDetail", r.vendor),
-        r.v4 + " / " + r.v6,
-        r.assets.length,
-        esc(r.error || (r.fetched ? tm(r.fetched) : r.note || "内置记录")),
-        (r.trust ? "已启用" : "已停用") +
-          (admin
-            ? link(r.trust ? "停用" : "启用", "secPoolTrust", r.vendor)
-            : ""),
-        r.pending
-          ? "等待同步"
-          : p.allowed && r.sources.length && (canEdit() || intelEdit())
-            ? link("同步", "secPoolRefresh", r.vendor)
+    '<p class="note">' +
+      (!p.allowed
+        ? "部署已关闭联网更新（ATLAS_CDN_POOLS=0），使用内置或上次获取的网段。"
+        : p.auto
+          ? "网段取自厂商公开接口，每 12 小时自动更新，无需令牌。识别到域名使用的 CDN 后，其网段自动作为该域名的可信代理。"
+          : "自动更新已关闭，可手动更新。") +
+      "</p>" +
+      table(
+        ["厂商", "网段", "真实 IP 头", "使用该 CDN 的域名", "最近更新", "可信代理", "操作"],
+        feeds.map((r) => [
+          "<b>" + esc(r.label) + "</b>",
+          r.v4 + r.v6
+            ? link("IPv4 " + r.v4 + " · IPv6 " + r.v6, "secPoolDetail", r.vendor)
             : "—",
-      ]),
-    ),
-    btn("查询 IP 归属", "secPoolLookup") +
-      (admin && p.allowed
-        ? btn(p.auto ? "关闭自动同步" : "开启自动同步", "secPoolAuto")
+          '<div class="wrap"><code>' + esc(r.headers.join("、")) + "</code></div>",
+          r.assets.length
+            ? r.assets
+                .slice(0, 4)
+                .map((id) => (byId.has(id) ? link(byId.get(id).target, "detail", id) : ""))
+                .filter(Boolean)
+                .join("<br>") + (r.assets.length > 4 ? "<br>等 " + r.assets.length + " 个" : "")
+            : "—",
+          (r.pending ? badge("更新中", "blue") + "<br>" : "") +
+            (r.error
+              ? badge("更新失败", "amber") + "<br><small>" + esc(r.error) + "</small><br>"
+              : "") +
+            (r.fetched ? tm(r.fetched) : r.shipped ? "<small>使用内置网段</small>" : "<small>等待首次获取</small>"),
+          r.trust ? badge("自动信任", "green") : badge("不信任"),
+          (refresh && !r.pending ? link("更新", "secPoolRefresh", r.vendor) + "　" : "") +
+            (admin ? link(r.trust ? "停止信任" : "恢复信任", "secPoolTrust", r.vendor) : "") || "—",
+        ]),
+        feeds.map((r) => r.vendor),
+      ) +
+      (manual.length
+        ? '<details class="pad"><summary>' +
+          manual.length +
+          " 家厂商没有免令牌的公开接口</summary>" +
+          table(
+            ["厂商", "真实 IP 头", "说明"],
+            manual.map((r) => [
+              esc(r.label),
+              "<code>" + esc(r.headers.join("、")) + "</code>",
+              '<div class="wrap">' + esc(r.note) + "</div>",
+            ]),
+          ) +
+          "</details>"
         : ""),
+    btn("查询 IP 归属", "secPoolLookup") +
+      (admin && p.allowed ? btn(p.auto ? "关闭自动更新" : "开启自动更新", "secPoolAuto") : "") +
+      (refresh ? btn("全部更新", "secPoolRefresh", "all", "primary") : ""),
   );
 }
+// Interface checks and client-address checks look at the same requests, so they
+// share one page. The test views appear once something has been registered.
+const guardViews = {
+  requests: ["请求记录", null, () => '<div id="requestRows">' + requestRows(secLog, secLogQuery) + "</div>"],
+  xff: ["防伪造核验", null, (d) =>
+    panel(
+      "一键核验",
+      '<p class="note">自动匹配监控解析与 CDN 地址池，核对近 7 天的 XFF、应用取值和放行记录。仅读取已有证据。</p>',
+      btn("规则自测", "secTest") +
+        (secAsset || secProject ? btn("核验当前范围", "secReviewScope") : "") +
+        btn("一键核验全部域名", "secReviewAll", "", "primary"),
+    ) +
+    xffPanel(d.addresses.xff) +
+    (d.addresses.items.length
+      ? panel("代理链日志汇总", addressTable(d.addresses), link("请求链路", "accessAll"))
+      : "")],
+  policy: ["可信代理", null, (d) =>
+    '<div class="info line"><span>' +
+    esc(d.proxyError || "全局可信代理 " + d.proxyCount + " 个网段，各域名另计生效策略与所用 CDN 的地址池") +
+    '</span><div class="actions">' +
+    (me.role === "admin" ? btn("修改全局网段", "secTrust") : "") +
+    "</div></div>" +
+    policyPanel(d) +
+    nginxAuditPanel(d)],
+  cdn: ["CDN 地址池", null, poolPanel],
+  trials: ["接口测试", (d) => d.routes.length || d.trials.length, (d) =>
+    keep("taskLive", taskLive("trial")) + trialView(d)],
+  lab: ["隔离验证", (d) => d.labProfiles.length || d.labRuns.length, (d) =>
+    keep("taskLive", taskLive("lab")) +
+    panel("隔离验证 · 最近 7 天", labRunTable(d), btn("CVE 组合验证", "v3LabOpen", "", "primary"))],
+};
 function securityBody() {
   const d = secData,
-    a = state.assets.find((r) => r.id === secAsset);
-  const journal = () =>
-    '<div id="requestRows">' + requestRows(secLog, secLogQuery) + "</div>";
+    view = secTabs[page];
   if (page === 9)
     return (
       tabsBar(
         [
           ["layers", "分层扫描"],
-          ["journal", "请求记录"],
-          ["reports", "报告与复核"],
+          [
+            "reports",
+            "报告与复核",
+            (d.scannerResults || []).filter((r) => r.status === "suspected").length || undefined,
+          ],
         ],
-        secTabs[9],
+        view,
         "secTab",
       ) +
-      (secTabs[9] === "journal"
-        ? journal()
-        : secTabs[9] === "reports"
-          ? reportsPanel(d)
-          : layerView(d, a))
+      (view === "reports"
+        ? reportsPanel(d)
+        : layerView(d, state.assets.find((r) => r.id === secAsset)))
     );
-  if (page === 10)
-    return (
-      '<div class="line pad"><span>' +
-      esc(d.proxyError || "可信代理网段 " + d.proxyCount + " 个") +
-      '</span><div class="actions">' +
-      (me.role === "admin" ? btn("可信代理", "secTrust") : "") +
-      btn("规则自测", "secTest") +
-      "</div></div>" +
-      tabsBar(
-        [
-          ["xff", "XFF 核验"],
-          ["logs", "日志"],
-          ["policy", "信任策略"],
-          ["cdn", "CDN 地址池"],
-          ["nginx", "Nginx 审计"],
-        ],
-        secTabs[10],
-        "secTab",
-      ) +
-      {
-        xff: () => xffPanel(d.addresses.xff),
-        logs: () =>
-          panel(
-            "日志核验",
-            addressTable(d.addresses),
-            link("请求链路", "accessAll") + link("日志接入", "edge"),
-          ),
-        policy: () => policyPanel(d),
-        cdn: () => poolPanel(d),
-        nginx: () => nginxAuditPanel(d),
-      }[secTabs[10]]()
-    );
-  if (page === 11)
-    return keep("taskLive", taskLive("trial")) + trialView(d) + journal();
   return (
-    keep("taskLive", taskLive("lab")) +
-    panel(
-      "隔离测试证据",
-      "<p>查看 lab-probes.json 对应的历史记录，或导入隔离测试报告进行人工复核。</p>",
-      btn("CVE 组合验证", "v3LabOpen", "", "primary"),
+    tabsBar(
+      Object.entries(guardViews)
+        .filter(([k, [, has]]) => !has || has(d) || k === view)
+        .map(([k, [label]]) => [k, label]),
+      view,
+      "secTab",
     ) +
-    panel("最近 7 天的记录", labRunTable(d)) +
-    reportsPanel(d)
+    '<div data-key="' +
+    view +
+    '">' +
+    guardViews[view][2](d) +
+    "</div>"
   );
 }
 function reportsPanel(d) {
@@ -748,7 +896,7 @@ async function securityPage() {
   mount(
     $("#content"),
     String(view),
-    '<div class="filters"><select aria-label="选择项目" id="secProject"><option value="">全部项目</option>' +
+    '<div class="filters scope"><select aria-label="选择项目" id="secProject"><option value="">全部项目</option>' +
       options(projectChoices(), secProject) +
       '</select><select aria-label="选择域名" id="secAsset">' +
       (view !== 9 ? '<option value="">全部目标</option>' : "") +
@@ -768,7 +916,13 @@ async function securityPage() {
     securityPage();
   };
   const root = $("#secBody"),
-    query = { project: secProject, asset: secAsset };
+    query = { project: secProject, asset: secAsset },
+    // Paging back in the log is the reader's place; a refresh keeps it.
+    paged =
+      secBack.length &&
+      secLogQuery?.project === secProject &&
+      secLogQuery?.asset === secAsset &&
+      $("#requestRows");
   if (view === 10) {
     query.xff_page = xffQuery.page;
     query.xff_size = xffQuery.size;
@@ -783,8 +937,11 @@ async function securityPage() {
     async () => {
       const [data, log, combos] = await Promise.all([
         api("security?" + args),
-        view === 9 || view === 11
-          ? api("requests?" + args + "&view=" + secLogView)
+        view === 10 && !paged
+          ? api(
+              "requests?" +
+                new URLSearchParams({ project: secProject, asset: secAsset, view: secLogView }),
+            )
           : null,
         view === 9 ? api("cve-poc/combos?" + args).catch(() => null) : null,
       ]);
@@ -795,13 +952,13 @@ async function securityPage() {
       if (combos) secData.combos = combos;
       if (log) {
         secLog = log;
-        secLogQuery = { ...query, view: secLogView };
+        secLogQuery = { project: secProject, asset: secAsset, view: secLogView };
         secBack = [];
       }
       return securityBody();
     },
   );
-  if (done) drawLive();
+  if (done && page === view) drawLive();
 }
 async function startScan(assetId, layer) {
   secTabs[9] = "layers";
@@ -809,11 +966,198 @@ async function startScan(assetId, layer) {
 }
 async function securityAction(action, id) {
   const admin = me.role === "admin";
+  if (action === "secCveApproveAll" && intelEdit()) {
+    modal(
+      "一键批量核准草稿（人工复核）",
+      '<div class="grid"><label class="full">复核说明（必填）<input name="note" maxlength="500" value="只读检测模板（GET/HEAD/OPTIONS、无利用动作），靶场回归不适用，经人工复核批量上线"></label><label class="full">仅指定 CVE（逗号分隔，可空=全部草稿）<input name="cve_ids" placeholder="留空＝核准全部待复核草稿"></label></div><p class="note">批量核准即由你作为复核人确认：均为只读检测模板，无攻击动作，靶场回归不适用（lab_status=not_applicable）。核准后写入复现库，成为 L2 只读探测载荷，仍不执行 L3 PoC。</p>',
+      "确认批量核准",
+      async (v) => {
+        const res = await api("cve-poc/import/review-all", {
+          note: v.note.trim(),
+          cve_ids: v.cve_ids.trim(),
+        });
+        dlg.close();
+        toast(
+          "批量核准完成：批准 " +
+            (res.approved || 0) +
+            " / " +
+            (res.total || 0) +
+            (res.failed ? "，失败 " + res.failed : ""),
+        );
+        securityPage();
+      },
+    );
+    return;
+  }
+  if (action === "secCveSweep" && intelEdit()) {
+    modal(
+      "一键项目白帽探测（基础即时 + CVE 白帽 6–72h）",
+      '<div class="grid"><label class="full">项目<input name="project" required maxlength="100" value="' +
+        esc(secProject || "") +
+        '" placeholder="项目名称"></label><label>分布窗口（小时，6–72）<input name="window_hours" type="number" min="6" max="72" value="24"></label></div><p class="note">立即对已授权域名跑基础暴露扫描（Tier1），并把每个 SBOM 命中、<b>已核准</b>的 CVE 作为只读 L2 检测载荷在窗口内分布探测（Tier2）。仅覆盖已核准载荷（未复核草稿不探测），命中进复核队列并按严重度告警。深度组合（Tier3）用「一键组合扫描」。</p>',
+      "启动一键探测",
+      async (v) => {
+        const res = await api("cve-poc/sweep", {
+          project: v.project.trim(),
+          window_hours: +v.window_hours || 24,
+        });
+        dlg.close();
+        toast(
+          "已启动：项目 " +
+            res.project +
+            "，授权域名 " +
+            res.assets +
+            " 个，排程 CVE 探测 " +
+            res.tasks +
+            " 个（基础扫描 " +
+            res.baseline_enqueued +
+            " 个，窗口 " +
+            res.window_hours +
+            "h）",
+        );
+        securityPage();
+      },
+    );
+    return;
+  }
+  if (action === "secCveSweepStop" && intelEdit()) {
+    await api("cve-poc/sweep/stop", { sweep_id: +id });
+    toast("已停止该项目的白帽探测");
+    return securityPage();
+  }
+  if (action === "secComboSweep" && intelEdit()) {
+    const pv = await api(
+      "cve-poc/combo-sweep/plan?project=" +
+        encodeURIComponent(secProject || "") +
+        "&depth=2",
+    ).catch(() => null);
+    const preview =
+      pv && pv.project && pv.total
+        ? '<p class="note">按当前数据，跨 2 层约生成 <b>' +
+          pv.total +
+          "</b> 个组合" +
+          (pv.capped ? "（将取高危前 " + pv.scheduled + " 个）" : "") +
+          (pv.pairs && pv.pairs.length
+            ? "：" +
+              pv.pairs
+                .slice(0, 5)
+                .map((p) => esc(p.pair) + " " + p.count)
+                .join("、")
+            : "") +
+          "。调高跨层数组合更多。</p>"
+        : '<p class="note amberNote">当前项目暂无可组合的已核准 CVE（需 SBOM 命中 + 已核准载荷，且跨至少两层）。引擎已就绪，补齐数据后即可大规模搭配。</p>';
+    modal(
+      "一键深度跨层组合探测（Tier3 · 每周）",
+      '<div class="grid"><label class="full">项目<input name="project" required maxlength="100" value="' +
+        esc(secProject || "") +
+        '"></label><label>跨层数（2–4）<input name="depth" type="number" min="2" max="4" value="2"></label><label>分布窗口（小时，24–168）<input name="window_hours" type="number" min="24" max="168" value="168"></label></div>' +
+        preview +
+        '<p class="note">系统自动把<b>不同层</b>的已核准 CVE（只读检测载荷）按高危搭配，在窗口内分布探测。单成员命中由 CVE 探测记录；一个组合有 ≥2 个成员命中即作为「跨层可达候选」进复核队列并告警。真实串联复现仍需人工在隔离靶场确认（§6）。排序预留 AI 关联钩子。</p>',
+      "启动深度探测",
+      async (v) => {
+        const res = await api("cve-poc/combo-sweep", {
+          project: v.project.trim(),
+          depth: +v.depth || 2,
+          window_hours: +v.window_hours || 168,
+        });
+        dlg.close();
+        toast(
+          "已启动深度跨层探测：项目 " +
+            res.project +
+            "，组合 " +
+            res.tasks +
+            " 个，跨 " +
+            res.depth +
+            " 层，窗口 " +
+            res.window_hours +
+            "h",
+        );
+        securityPage();
+      },
+    );
+    return;
+  }
+  if (action === "secComboSweepStop" && intelEdit()) {
+    await api("cve-poc/combo-sweep/stop", { sweep_id: +id });
+    toast("已停止深度跨层探测");
+    return securityPage();
+  }
+  if (action === "secSchedule" && intelEdit()) {
+    if (!secProject) {
+      toast("请先在上方选择一个项目");
+      return;
+    }
+    const cur = (await api("scan-schedule?project=" + encodeURIComponent(secProject))).schedule || { tiers: {} };
+    const t = cur.tiers || {};
+    const row = (key, label, desc, def) => {
+      const c = t[key] || {};
+      return (
+        '<div class="line"><label><input type="checkbox" name="' +
+        key +
+        '_on"' +
+        (c.enabled ? " checked" : "") +
+        "> <b>" +
+        label +
+        "</b></label>　每 <input type=\"number\" name=\"" +
+        key +
+        '_iv" min="1" max="720" value="' +
+        (c.interval_hours || def) +
+        '" style="width:5em"> 小时<br><span class="muted">' +
+        desc +
+        "</span></div>"
+      );
+    };
+    modal(
+      "配置定时调度 · " + esc(secProject),
+      row("hourly", "每小时 · 基础暴露扫描", "一批高危接口 / 敏感路径基线核查（Tier1）", 1) +
+        row("daily", "每日 · CVE 全量白帽", "已核准 CVE 只读检测载荷全过一遍（Tier2）", 24) +
+        row("deep", "深度 · 跨层组合验证", "CVE 分层组合 payload 白帽验证（Tier3）", 168) +
+        '<p class="note">区间：每小时档 1–24h，每日档 6–168h，深度档 24–720h（超出自动收敛）。到点自动排队，命中按严重度告警。</p>',
+      "保存调度",
+      async (v) => {
+        await api("scan-schedule", {
+          project: secProject,
+          tiers: {
+            hourly: { enabled: !!v.hourly_on, interval_hours: +v.hourly_iv || 1 },
+            daily: { enabled: !!v.daily_on, interval_hours: +v.daily_iv || 24 },
+            deep: { enabled: !!v.deep_on, interval_hours: +v.deep_iv || 168 },
+          },
+        });
+        dlg.close();
+        toast("已保存项目「" + secProject + "」定时调度");
+        securityPage();
+      },
+    );
+    return;
+  }
+  if (action === "secReviewLogs") {
+    dlg.close();
+    Object.assign(xffQuery, { outcome: "", origin: "", unlinked: "", conflict: "", rid: "", page: 1 });
+    return securityAction("secXffAsset", id);
+  }
+  if (action.startsWith("secReview")) return reviewInventory(action, id);
   if (action === "secTab") {
     secTabs[page] = id;
+    syncHash();
+    if (page === 0) return redrawOverview();
+    if (page < 9) return render();
     patch($("#secBody"), securityBody());
     drawLive();
     return;
+  }
+  if (action === "secRequests") {
+    dlg.close();
+    const asset = state.assets.find((r) => r.id === id);
+    openPage(10, "requests");
+    secProject = asset?.project || "";
+    secAsset = asset?.id || "";
+    secLogView = "issues";
+    return render();
+  }
+  if (action === "secPoolOpen") {
+    dlg.close();
+    openPage(10, "cdn");
+    return render();
   }
   async function loadJournal(view) {
     const node = $("#requestRows"),
@@ -822,37 +1166,38 @@ async function securityAction(action, id) {
     if (node?.isConnected) {
       secLogView = view;
       patch(node, requestRows(data, query));
-    }
+    } else await reload();
   }
   if (action === "secLogView") return loadJournal(id);
   if (action === "secLogMode" && admin)
     return modal(
-      "请求记录设置",
+      "请求记录方式",
       '<label>记录方式<select name="mode">' +
         selectItems(
           [
-            ["issues", "异常与扫描"],
-            ["debug", "全部记录"],
+            ["issues", "仅异常与安全扫描（默认）"],
+            ["debug", "调试：记录每一次检查"],
           ],
-          secLog.log?.mode,
+          (secLog?.log || state.requestLog).mode,
         ) +
         "</select></label>" +
         '<label>调试时长<select name="hours">' +
         selectItems(
           [
-            ["1", "1 小时"],
-            ["24", "24 小时"],
-            ["168", "7 天"],
-            ["0", "手动关闭"],
+            ["1", "1 小时后自动恢复"],
+            ["24", "24 小时后自动恢复"],
+            ["168", "7 天后自动恢复"],
+            ["0", "直到手动关闭"],
           ],
           "24",
         ) +
-        "</select></label>",
+        "</select></label><p>手动检查、接口测试与审计证据始终记录。任何方式都不保存正文、Cookie 和凭据，明细保留 7 天。</p>",
       "保存",
       async (v) => {
-        await api("requests/settings", { mode: v.mode, hours: +v.hours });
+        state.requestLog = await api("requests/settings", { mode: v.mode, hours: +v.hours });
         dlg.close();
-        await loadJournal(secLog.view || "issues");
+        await loadJournal(secLog?.view || "issues");
+        toast(v.mode === "debug" ? "已开启调试记录" : "已改为仅记录异常与安全扫描");
       },
     );
   if (action === "secPoolLookup")
@@ -862,9 +1207,9 @@ async function securityAction(action, id) {
       "查询",
       async (v) => {
         const r = await api("cdn-pools?ip=" + encodeURIComponent(v.ip.trim()));
-        $("#poolHit").textContent = r.label
-          ? r.label + " · " + r.network
-          : "未匹配到已收录网段";
+        $("#poolHit").textContent = r.vendor
+          ? r.ip + " 属于 " + r.label + "（" + r.network + "）"
+          : r.ip + " 不在已收录的 CDN 地址池内";
       },
     );
   if (action === "secPoolDetail") {
@@ -888,6 +1233,7 @@ async function securityAction(action, id) {
           ? { refresh: id }
           : { vendor: id, trust: !p.items.find((r) => r.vendor === id).trust },
     );
+    if (action === "secPoolRefresh") toast("已提交更新，通常几秒内完成");
     return securityPage();
   }
   if (action === "secLog") return requestDetail(+id);
@@ -903,7 +1249,7 @@ async function securityAction(action, id) {
     );
     if (node?.isConnected && prior === secLog) {
       secBack = back;
-      node.innerHTML = requestRows(data, secLogQuery, false);
+      patch(node, requestRows(data, secLogQuery, false));
     }
     return;
   }
@@ -935,6 +1281,7 @@ async function securityAction(action, id) {
     const a = state.assets.find((r) => r.id === selected && r.managed);
     if (!a) throw Error("请先登记域名");
     secTabs[9] = "layers";
+    dlg.close();
     if (action === "secOpen") return scanStarted(a.id, "");
     return startScan(a.id, action === "secBaselineLayer" ? id : "all");
   }
@@ -993,6 +1340,7 @@ async function securityAction(action, id) {
     );
   if (action === "secImport") return xffImport();
   if (action === "secXffAsset" || action === "secXffReport") {
+    dlg.close();
     const asset = state.assets.find((r) => r.id === id);
     secProject = asset ? asset.project : reportProject || "";
     secAsset = asset?.id || "";

@@ -42,10 +42,10 @@ def assessments(db, project="", asset=""):
     )
 
 
-# A scheduled check or a sample that simply worked explains nothing afterwards.
-ROUTINE = """(r.origin IN ('scheduled','trial') AND json_extract(r.result,'$.error') IS NULL
+# A check or a sample that simply worked explains nothing afterwards.
+ROUTINE = """(r.origin IN ('scheduled','manual','trial') AND json_extract(r.result,'$.error') IS NULL
     AND (json_extract(r.result,'$.status') BETWEEN 200 AND 299
-         OR (r.origin='scheduled' AND json_extract(r.result,'$.status')=404)))"""
+         OR (r.origin!='trial' AND json_extract(r.result,'$.status')=404)))"""
 REPEAT_WINDOW = 86400
 
 

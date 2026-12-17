@@ -14,15 +14,17 @@ import time
 from urllib.parse import urlsplit
 
 # Public, unauthenticated lists published by the vendors themselves. "v4" is the
-# primary address; a vendor that splits the families adds "v6".
+# primary address; a vendor that splits the families adds "v6". One without "v4"
+# has no open list.
 OFFICIAL_SOURCES = {
     "cloudflare": {
         "v4": "https://www.cloudflare.com/ips-v4",
         "v6": "https://www.cloudflare.com/ips-v6",
         "hosts": ("www.cloudflare.com", "cloudflare.com"),
     },
+    # api.edgeone.ai/ips was retired by the vendor on 2026-07-31 and now answers
+    # 0.0.0.0/0, so there is no list to fetch. Hosts stay valid for imports.
     "edgeone": {
-        "v4": "https://api.edgeone.ai/ips",
         "hosts": ("api.edgeone.ai", "edgeone.ai", "cloud.tencent.com"),
     },
     "akamai": {

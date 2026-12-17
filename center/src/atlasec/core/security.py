@@ -24,6 +24,7 @@ ACTIONS = {
     "detect": "L2",
     "active_safe": "L2",
     "recon": "L2",
+    "xff_probe": "L2",
     "poc": "L3",
     "chain_reproduce": "L3",
     "exploit": "L3",

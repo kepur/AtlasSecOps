@@ -177,6 +177,67 @@ def tag_counts(db, project=""):
     return {"tags": by_tag, "layers": by_layer}
 
 
+def layer_coverage(db, summary_rows, draft_cves=(), project=""):
+    """Per-layer intel / payload / project-match summary for the scan page.
+
+    ``summary_rows`` maps CVE id -> catalog.summary() row (needs ``approved``).
+    ``draft_cves`` is the set of CVE ids with a pending import draft.
+
+    Each layer reports, regardless of ``project``:
+      ``library``       -- CVEs in the intel library classified into this layer
+                           (the whole catalogued universe, usually hundreds).
+      ``approved_cves`` / ``payloads`` -- of those, how many have an approved
+                           (human-reviewed) detect payload, and how many payloads
+                           -- this is probe-ready volume, gated by section 5.2.
+      ``drafts``        -- CVEs in this layer awaiting import review.
+    And, when ``project`` is given (else 0), scoped to that project's SBOM:
+      ``matched``       -- CVEs in this layer matched to the project's assets
+                           (exposure table); ``requests`` estimates probe volume
+                           as approved-payloads x matched-assets. Both are 0 until
+                           SBOM/exposure data exists for the project.
+    """
+    draft_cves = set(draft_cves)
+    ref_layers = {}
+    for ref, tag in db.execute("SELECT ref, tag FROM intel_tags"):
+        layer = LAYER_BY_TAG.get(tag)
+        if layer:
+            ref_layers.setdefault(ref, set()).add(layer)
+    exp_assets = {}
+    if project:
+        for ref, asset_id in db.execute(
+            "SELECT ref, asset_id FROM exposure WHERE project=?", (project,)
+        ):
+            exp_assets.setdefault(ref, set()).add(asset_id)
+    out = []
+    for layer, name, _ in LAYERS:
+        lib_refs = [r for r, ls in ref_layers.items() if layer in ls]
+        matched = approved_cves = payloads = requests = drafts = 0
+        for ref in lib_refs:
+            if ref in draft_cves:
+                drafts += 1
+            assets = len(exp_assets.get(ref, ()))
+            if assets:
+                matched += 1
+            approved = (summary_rows.get(ref) or {}).get("approved", 0) or 0
+            if approved > 0:
+                approved_cves += 1
+                payloads += approved
+                requests += approved * assets
+        out.append(
+            {
+                "layer": layer,
+                "name": name,
+                "library": len(lib_refs),
+                "matched": matched,
+                "approved_cves": approved_cves,
+                "payloads": payloads,
+                "requests": requests,
+                "drafts": drafts,
+            }
+        )
+    return out
+
+
 def scope(db, project="", asset=""):
     terms, params = [], []
     if project:

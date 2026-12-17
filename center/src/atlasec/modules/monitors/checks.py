@@ -49,7 +49,9 @@ def check(asset):
     timeout = 5
     port = u.port or (443 if u.scheme == "https" else 80)
     try:
-        addresses = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)
+        addresses = socket.getaddrinfo(
+            u.hostname, port, type=socket.SOCK_STREAM, flags=socket.AI_CANONNAME
+        )
         result["dns"] = round((time.monotonic() - start) * 1000, 2)
         if trace:
             trace.lap("dns")
@@ -57,6 +59,15 @@ def check(asset):
             public_ip(ipaddress.ip_address(addr[4][0])) for addr in addresses
         ):
             return dict(result, error="地址不在公网授权范围")
+        # Reuse the authorized check's public DNS answers, including both families.
+        # Keep the original connection choice and trust policy unchanged.
+        answers = list(dict.fromkeys(addr[4][0] for addr in addresses))
+        result["dnsAnswers"] = answers[:64]
+        result["dnsCount"] = len(answers)
+        # The system resolver can return a canonical name, not a full CNAME chain.
+        canonical = (addresses[0][3] or "").lower().rstrip(".")
+        if canonical and canonical != u.hostname.lower().rstrip("."):
+            result["dnsCanonical"] = canonical[:253]
         if kind == "dns":
             return dict(result, ok=1, ms=result["dns"])
         family, typ, proto, _, addr = addresses[0]

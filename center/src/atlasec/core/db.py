@@ -42,7 +42,7 @@ def database(write=False):
         db.close()
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 19
 
 
 def apply_migrations(db):
@@ -118,10 +118,22 @@ def init():
         ):
             if col not in xcols:
                 db.execute(f"ALTER TABLE xff_evidence ADD COLUMN {col} {ddl}")
+        rcols2 = {r[1] for r in db.execute("PRAGMA table_info(retests)")}
+        for col, ddl in (
+            ("reviewer", "TEXT NOT NULL DEFAULT ''"),
+            ("reviewed_ts", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in rcols2:
+                db.execute(f"ALTER TABLE retests ADD COLUMN {col} {ddl}")
         icols = {r[1] for r in db.execute("PRAGMA table_info(intel)")}
         for col, ddl in (
             ("affected_range", "TEXT NOT NULL DEFAULT ''"),
             ("fixed_version", "TEXT NOT NULL DEFAULT ''"),
+            ("cvss_vector", "TEXT NOT NULL DEFAULT ''"),
+            ("cvss_version", "TEXT NOT NULL DEFAULT ''"),
+            ("cvss_source", "TEXT NOT NULL DEFAULT ''"),
+            ("severity", "TEXT NOT NULL DEFAULT ''"),
+            ("cpe", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if col not in icols:
                 db.execute(f"ALTER TABLE intel ADD COLUMN {col} {ddl}")

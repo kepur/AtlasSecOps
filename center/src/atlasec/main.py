@@ -8,7 +8,7 @@ from pathlib import Path
 
 import jwt
 import yaml
-from flask import Flask, abort, g, jsonify, request
+from flask import Flask, abort, g, jsonify, request, stream_with_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import atlasec.modules.monitors.access_audit as access_audit
@@ -79,7 +79,8 @@ from atlasec.modules.ai_assist import audit as ai_audit, config as ai_config
 from atlasec.modules.ai_assist import provider as ai_provider, tasks as ai_tasks
 from atlasec.modules.campaigns import engine as campaigns_engine
 from atlasec.modules.cdn_xff import cdn_catalog, origin_exposure, report as cdn_report
-from atlasec.modules.cdn_xff import trust_boundary, xff_spoof_probe
+from atlasec.modules.cdn_xff import review as inventory_review
+from atlasec.modules.cdn_xff import active_probe, batch_verify, trust_boundary, xff_spoof_probe
 from atlasec.modules.config_release import release as config_release
 from atlasec.modules.exporter import metrics as exporter_metrics
 from atlasec.modules.monitors import net_probe, tls_probe
@@ -88,13 +89,49 @@ from atlasec.modules.notify import weekly as notify_weekly
 from atlasec.modules.recon import discovery as recon_discovery
 from atlasec.modules.waf_nginx import cloud_armor
 from atlasec.modules.web_audit import chain_engine, combos, lab_checks, replay
+from atlasec.modules.delivery import (
+    capacity as delivery_capacity,
+    casebook as delivery_casebook,
+    exports as delivery_exports,
+    intel_explain as delivery_intel,
+    onboarding as delivery_onboarding,
+    ops as delivery_ops,
+    real_probe as delivery_probe,
+    xff_special as delivery_xff,
+)
+from atlasec.modules.delivery.common import (
+    limits as delivery_limits,
+    retention as delivery_retention,
+    save_limits as delivery_save_limits,
+    save_retention as delivery_save_retention,
+    window as delivery_window,
+)
 from atlasec.scanners import contracts as scanner_contracts
-from atlasec.scanners import cve_verifier, registry as scanner_registry
+from atlasec.scanners import cve_probe, cve_sweep, combo_sweep, cve_verifier, scheduler, registry as scanner_registry
+from atlasec.cve_poc.payloads import catalog as cve_payload_catalog
+from atlasec.cve_poc.payloads import importer as cve_template_importer
 from atlasec.scanners import sandbox_runner
 
 app = Flask(__name__, static_folder=str(Path(__file__).resolve().parents[2] / "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 2_000_000
 init()
+
+
+def _warm_payload_catalog():
+    """后台预热载荷库派生缓存：大库首算 summary()/all_payloads() 需数秒，
+    预热后首个 /api/security 等页面即时返回。仅在服务进程（ATLAS_WARM_CATALOG=1）启用，
+    测试进程不触发，不拖慢用例。"""
+    try:
+        cve_payload_catalog.summary()
+        cve_payload_catalog.all_payloads(valid_only=True)
+    except Exception:  # noqa: BLE001 - 预热失败不得影响服务启动
+        pass
+
+
+if os.getenv("ATLAS_WARM_CATALOG"):
+    import threading
+
+    threading.Thread(target=_warm_payload_catalog, name="warm-catalog", daemon=True).start()
 MACHINE = {
     **access_audit.TOKENS,
     "/webhook": "WEBHOOK_TOKEN",
@@ -197,6 +234,15 @@ def authorize():
                     "/api/config-releases",
                     "/api/config-releases/publish",
                     "/api/config-releases/rollback",
+                    "/api/delivery/import-preview",
+                    "/api/delivery/scan-selection",
+                    "/api/delivery/jobs/action",
+                    "/api/delivery/requests",
+                    "/api/delivery/findings/link",
+                    "/api/delivery/schedules",
+                    "/api/delivery/schedules/action",
+                    "/api/delivery/retention",
+                    "/api/delivery/capacity",
                 },
                 "security_analyst": {
                     "/api/plan",
@@ -214,12 +260,19 @@ def authorize():
                     "/api/l3/request",
                     "/api/scanner/plan",
                     "/api/cve-poc/plan",
+                    "/api/cve-poc/probe/plan",
+                    "/api/cve-poc/probe/execute",
+                    "/api/cve-poc/import/nuclei",
+                    "/api/cve-poc/import/review",
                     "/api/cve-poc/chains/evaluate",
                     "/api/cve-poc/chains/replay",
                     "/api/cve-poc/combos/run",
                     "/api/cve-poc/combos/stop",
                     "/api/recon/discover",
                     "/api/cdn-xff/assess",
+                    "/api/cdn-xff/probe/plan",
+                    "/api/cdn-xff/probe/execute",
+                    "/api/cdn-xff/batch-verify",
                     "/api/cdn-pools",
                     "/api/cdn-catalog",
                     "/api/ai/config",
@@ -233,6 +286,23 @@ def authorize():
                     "/api/waf/crs-evaluate",
                     "/api/v3/monitors/evaluate",
                     "/api/notify/preview",
+                    "/api/delivery/import-preview",
+                    "/api/delivery/scan-selection",
+                    "/api/delivery/jobs/action",
+                    "/api/delivery/intel/recompute",
+                    "/api/delivery/intel/custom",
+                    "/api/delivery/cases",
+                    "/api/delivery/retest/from-finding",
+                    "/api/delivery/dispositions",
+                    "/api/delivery/requests",
+                    "/api/delivery/findings/link",
+                    "/api/delivery/schedules",
+                    "/api/delivery/schedules/action",
+                    "/api/delivery/retention",
+                    "/api/delivery/notify/lifecycle",
+                    "/api/delivery/capacity",
+                    "/api/delivery/real-probe/plan",
+                    "/api/delivery/real-probe/execute",
                 },
                 "approver": {
                     "/api/review",
@@ -242,6 +312,8 @@ def authorize():
                     "/api/config-releases/approve",
                     "/api/ai/review",
                     "/api/cve-poc/lab/review",
+                    "/api/cve-poc/import/review",
+                    "/api/delivery/dispositions",
                 },
             }
             if path not in allowed.get(g.role, set()):
@@ -518,10 +590,21 @@ def security():
             ]
         except projects.InputError as e:
             lab_error = str(e)
+        payload_summary = {row["cve"]: row for row in cve_payload_catalog.summary()}
+        draft_cves = {
+            r[0]
+            for r in db.execute(
+                "SELECT DISTINCT cve_id FROM cve_template_drafts WHERE state='draft'"
+            )
+        }
         return jsonify(
             risks=journal.assessments(db, project, key),
             layers=layers.LAYERS,
             coverage=layers.scope(db, project, key),
+            layerCoverage=layers.layer_coverage(db, payload_summary, draft_cves, project),
+            cveSweep=cve_sweep.latest(db, project) if project else None,
+            comboSweep=combo_sweep.latest(db, project) if project else None,
+            scanSchedule=scheduler.get(db, project) if project else None,
             proxyCount=len(nets),
             proxies=nets if admin else [],
             proxyError=problem,
@@ -655,6 +738,23 @@ def proxy_policy():
         return jsonify(ip_audit.save_policy(db, g.actor, body()))
 
 
+@app.get("/api/cdn-xff/review")
+def review_inventory():
+    args = request.args
+    if set(args) - {"project", "asset", "chain", "cve"} or ("chain" in args and "cve" in args):
+        abort(400)
+    definition = None
+    if "chain" in args or "cve" in args:
+        if g.role not in ("admin", "security_analyst"):
+            abort(403)
+        definition = {"chain_id": args["chain"]} if "chain" in args else {"steps": args.getlist("cve")}
+    try:
+        with database() as db:
+            return jsonify(inventory_review.run(db, args.get("project", ""), args.get("asset", ""), definition))
+    except ValueError as exc:
+        return v3_fail(exc)
+
+
 @app.get("/api/cdn-pools")
 def cdn_pool_lookup():
     args = request.args
@@ -705,14 +805,26 @@ def recompute_xff():
 
 @app.post("/api/sbom")
 def save_sbom():
+    b = body()
     with database(True) as db:
-        return jsonify(sbom_match.save_components(db, g.actor, body()))
+        saved = sbom_match.save_components(db, g.actor, b)
+        if not b.get("delete"):
+            evaluation = sbom_match.evaluate(db, b.get("project", ""), b.get("asset_id", ""), persist=True)
+            saved["evaluation"] = {
+                "summary": evaluation["summary"],
+                "diff": evaluation["diff"],
+                "explanation": evaluation["explanation"],
+            }
+        return jsonify(saved)
 
 
 @app.post("/api/retest")
 def run_retest():
+    b = body()
     with database(True) as db:
-        return jsonify(retest.run_retest(db, g.actor, body()))
+        if b.get("from_finding") or (b.get("finding_key") and not b.get("kind")):
+            return jsonify(delivery_casebook.from_finding(db, g.actor, b))
+        return jsonify(retest.run_retest(db, g.actor, b))
 
 
 @app.post("/api/ip-audit/import")
@@ -866,6 +978,400 @@ def metrics():
     return "\n".join(lines) + "\n" + extra, 200, {"Content-Type": "text/plain; version=0.0.4"}
 
 
+@app.errorhandler(delivery_onboarding.ImportError)
+def delivery_import_error(exc):
+    return jsonify(error=str(exc), detail=exc.detail), 400
+
+
+@app.errorhandler(delivery_probe.RealProbeError)
+def real_probe_error(exc):
+    return jsonify(error=str(exc), decision=exc.decision), 400
+
+
+@app.errorhandler(403)
+def forbidden_error(exc):
+    return jsonify(error=getattr(exc, "description", "无权执行此操作")), 403
+
+
+@app.post("/api/delivery/import-preview")
+def delivery_import_preview():
+    with database(True) as db:
+        return jsonify(delivery_onboarding.preview(db, g.actor, body()))
+
+
+@app.post("/api/delivery/scan-selection")
+def delivery_scan_selection():
+    with database(True) as db:
+        return jsonify(delivery_onboarding.scan_selection(db, g.actor, body()))
+
+
+@app.get("/api/delivery/jobs")
+def delivery_jobs():
+    with database() as db:
+        return jsonify(
+            jobs=delivery_onboarding.list_jobs(
+                db, request.args.get("project", ""), request.args.get("state", "")
+            ),
+            limits=delivery_limits(db),
+            retention=delivery_retention(db),
+        )
+
+
+@app.post("/api/delivery/jobs/action")
+def delivery_jobs_action():
+    with database(True) as db:
+        return jsonify(delivery_onboarding.job_action(db, g.actor, body()))
+
+
+@app.get("/api/delivery/xff")
+def delivery_xff_report():
+    args = request.args
+    try:
+        start, end = delivery_window(args, 24)
+        page = int(args.get("page", 1))
+        size = int(args.get("size", 60))
+    except (ValueError, projects.InputError) as exc:
+        return jsonify(error=str(exc)), 400
+    with database() as db:
+        return jsonify(
+            delivery_xff.report(
+                db,
+                start,
+                end,
+                args.get("project", ""),
+                args.get("asset", ""),
+                args.get("env", ""),
+                args.get("entry", ""),
+                page,
+                size,
+            )
+        )
+
+
+@app.get("/api/delivery/intel/explain")
+def delivery_intel_explain():
+    args = request.args
+    with database() as db:
+        result = sbom_match.evaluate(db, args.get("project", ""), args.get("asset", ""))
+        return jsonify(
+            summary=result["summary"],
+            explanation=result["explanation"],
+            diff=result["diff"],
+            matches=result["matches"],
+            customFindings=result["customFindings"],
+            snapshot=result["snapshot"],
+        )
+
+
+@app.post("/api/delivery/intel/recompute")
+def delivery_intel_recompute():
+    b = body()
+    with database(True) as db:
+        result = sbom_match.evaluate(db, b.get("project", ""), b.get("asset", ""), persist=True)
+        audit(db, g.actor, "重算 CVE 匹配快照并保留前后差异")
+        return jsonify(
+            summary=result["summary"],
+            explanation=result["explanation"],
+            diff=result["diff"],
+            customFindings=result["customFindings"],
+            matches=result["matches"][:100],
+        )
+
+
+@app.post("/api/delivery/intel/custom")
+def delivery_intel_custom():
+    with database(True) as db:
+        return jsonify(delivery_intel.register_custom(db, g.actor, body()))
+
+
+@app.get("/api/delivery/intel/history")
+def delivery_intel_history():
+    ref = request.args.get("ref", "")
+    with database() as db:
+        return jsonify(ref=ref, history=delivery_intel.history(db, ref))
+
+
+@app.get("/api/delivery/cases")
+def delivery_cases():
+    args = request.args
+    with database() as db:
+        if args.get("id"):
+            row = db.execute("SELECT * FROM case_cards WHERE id=?", (int(args["id"]),)).fetchone()
+            if not row:
+                return jsonify(error="用例卡不存在"), 404
+            return jsonify(card=delivery_casebook._card_dict(row))
+        return jsonify(
+            templates=delivery_casebook.templates(),
+            cards=delivery_casebook.list_cards(
+                db,
+                args.get("project", ""),
+                args.get("asset", ""),
+                args.get("case_code", ""),
+                args.get("history", "") == "1",
+            ),
+        )
+
+
+@app.post("/api/delivery/cases")
+def delivery_cases_create():
+    with database(True) as db:
+        return jsonify(delivery_casebook.create_card(db, g.actor, body()))
+
+
+@app.post("/api/delivery/retest/from-finding")
+def delivery_retest_from_finding():
+    with database(True) as db:
+        return jsonify(delivery_casebook.from_finding(db, g.actor, body()))
+
+
+@app.get("/api/delivery/dispositions")
+def delivery_dispositions():
+    args = request.args
+    with database() as db:
+        return jsonify(
+            items=delivery_casebook.dispositions(
+                db, args.get("project", ""), args.get("asset", ""), args.get("state", "")
+            ),
+            states=list(delivery_casebook.DISPOSITION_STATES),
+            transitions={k: sorted(v) for k, v in delivery_casebook.TRANSITIONS.items()},
+            coverage=delivery_casebook.coverage(db, args.get("project", ""), args.get("asset", "")),
+        )
+
+
+@app.post("/api/delivery/dispositions")
+def delivery_dispositions_set():
+    with database(True) as db:
+        return jsonify(delivery_casebook.set_disposition(db, g.actor, body(), g.role))
+
+
+@app.get("/api/delivery/coverage")
+def delivery_coverage():
+    with database() as db:
+        return jsonify(
+            delivery_casebook.coverage(
+                db, request.args.get("project", ""), request.args.get("asset", "")
+            )
+        )
+
+
+@app.get("/api/delivery/requests")
+def delivery_requests():
+    with database() as db:
+        return jsonify(delivery_exports.request_view(db, request.args))
+
+
+@app.post("/api/delivery/requests")
+def delivery_requests_add():
+    with database(True) as db:
+        return jsonify(delivery_exports.add_request(db, g.actor, body()))
+
+
+@app.post("/api/delivery/findings/link")
+def delivery_findings_link():
+    with database(True) as db:
+        return jsonify(delivery_exports.link_finding(db, g.actor, body()))
+
+
+@app.get("/api/delivery/reports/export")
+def delivery_reports_export():
+    args = request.args
+    kind = args.get("kind", "project")
+    fmt = args.get("format", "json")
+    if fmt not in delivery_exports.FORMATS:
+        return jsonify(error="导出格式需为 json / html / csv / jsonl"), 400
+    if (fmt == "jsonl" or args.get("detail") in ("1", "true")) and g.role not in delivery_exports.DETAIL_ROLES:
+        return jsonify(error="详细证据与完整请求记录导出需要管理员或安全分析员权限"), 403
+    if fmt == "jsonl":
+        with database() as db:
+            stream = delivery_exports.iter_jsonl(db, kind, args, g.role)
+            return app.response_class(
+                stream_with_context(stream),
+                mimetype="application/x-ndjson",
+                headers={"Content-Disposition": f'attachment; filename="atlas-{kind}-requests.jsonl"'},
+            )
+    with database(True) as db:
+        data = delivery_exports.build(db, kind, args, g.role)
+        if fmt == "json":
+            export_id = delivery_exports.record_export(
+                db, g.actor, kind, fmt, data, digest(dump(data["meta"]))
+            )
+            return jsonify(exportId=export_id, **data)
+        if fmt == "html":
+            payload = delivery_exports.render_html(data).encode("utf-8")
+            export_id = delivery_exports.record_export(
+                db, g.actor, kind, fmt, data, digest(payload.decode("utf-8"))
+            )
+            return app.response_class(
+                payload,
+                mimetype="text/html; charset=utf-8",
+                headers={"Content-Disposition": f'inline; filename="atlas-{kind}.html"'},
+            )
+        payload = delivery_exports.csv_bytes(data)
+        export_id = delivery_exports.record_export(
+            db, g.actor, kind, fmt, data, digest(payload.decode("utf-8-sig"))
+        )
+        return app.response_class(
+            payload,
+            mimetype="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="atlas-{kind}.csv"'},
+        )
+
+
+@app.get("/api/delivery/exports")
+def delivery_exports_list():
+    with database() as db:
+        return jsonify(items=delivery_exports.list_exports(db))
+
+
+@app.get("/api/delivery/schedules")
+def delivery_schedules():
+    with database() as db:
+        return jsonify(
+            items=delivery_ops.list_schedules(db, request.args.get("project", "")),
+            budget=delivery_ops.budget_status(db),
+        )
+
+
+@app.post("/api/delivery/schedules")
+def delivery_schedules_save():
+    with database(True) as db:
+        return jsonify(delivery_ops.save_schedule(db, g.actor, body()))
+
+
+@app.post("/api/delivery/schedules/action")
+def delivery_schedules_action():
+    with database(True) as db:
+        return jsonify(delivery_ops.schedule_action(db, g.actor, body()))
+
+
+@app.get("/api/delivery/limits")
+def delivery_limits_view():
+    with database() as db:
+        return jsonify(
+            limits=delivery_limits(db),
+            budget=delivery_ops.budget_status(db),
+            retention=delivery_retention(db),
+        )
+
+
+@app.post("/api/delivery/limits")
+def delivery_limits_save():
+    b = body()
+    with database(True) as db:
+        if b.get("retention"):
+            saved = delivery_save_retention(db, g.actor, b["retention"])
+            audit(db, g.actor, "修改保留期配置")
+            return jsonify(retention=saved)
+        saved = delivery_save_limits(db, g.actor, b)
+        audit(db, g.actor, "修改任务限额配置")
+        return jsonify(limits=saved)
+
+
+@app.get("/api/delivery/retention")
+def delivery_retention_view():
+    with database() as db:
+        return jsonify(delivery_ops.retention_status(db))
+
+
+@app.post("/api/delivery/retention")
+def delivery_retention_action():
+    b = body()
+    with database(True) as db:
+        if b.get("cleanup"):
+            return jsonify(delivery_ops.run_retention_cleanup(db, g.actor))
+        if "config" in b:
+            saved = delivery_save_retention(db, g.actor, b["config"])
+            audit(db, g.actor, "修改保留期配置")
+            return jsonify(config=saved, status=delivery_ops.retention_status(db))
+        return jsonify(error="操作需为 cleanup 或 config"), 400
+
+
+@app.post("/api/delivery/notify/lifecycle")
+def delivery_notify_lifecycle():
+    b = body()
+    with database(True) as db:
+        fingerprint = clean(str(b.get("fingerprint") or b.get("summary") or ""), 120)
+        if not fingerprint:
+            return jsonify(error="缺少事件指纹"), 400
+        event = {
+            "source": clean(str(b.get("source") or "manual"), 40),
+            "fingerprint": fingerprint,
+            "project": clean(str(b.get("project") or ""), 100),
+            "category": clean(str(b.get("category") or "风险"), 80),
+            "env": clean(str(b.get("env") or ""), 40),
+            "severity": b.get("severity", "warning"),
+            "target": clean(str(b.get("target") or ""), 300),
+            "status": b.get("status", "firing"),
+            "summary": clean(str(b.get("summary") or fingerprint), 300),
+            "start": b.get("start", ""),
+            "end": b.get("end", ""),
+        }
+        if event["severity"] not in ("critical", "warning", "info"):
+            event["severity"] = "warning"
+        if event["status"] not in ("firing", "resolved"):
+            event["status"] = "firing"
+        result = delivery_ops.dispatch_lifecycle(
+            db,
+            event,
+            clean(str(b.get("report_link") or "#/reports"), 300),
+            clean(str(b.get("evidence_status") or "证据待核对"), 120),
+        )
+        return jsonify(result)
+
+
+@app.get("/api/delivery/acceptance")
+def delivery_acceptance():
+    with database() as db:
+        return jsonify(delivery_ops.acceptance(db, g.actor))
+
+
+@app.get("/api/delivery/capacity")
+def delivery_capacity_view():
+    with database() as db:
+        return jsonify(latest=delivery_capacity.latest(db))
+
+
+@app.post("/api/delivery/capacity")
+def delivery_capacity_run():
+    b = body()
+    isolated = b.get("isolated", True) is not False
+    try:
+        if isolated:
+            return jsonify(delivery_capacity.run_isolated(g.actor, b))
+        return jsonify(delivery_capacity.run_local(g.actor, b))
+    except (ValueError, RuntimeError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.post("/api/delivery/real-probe/plan")
+def delivery_real_probe_plan():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(delivery_probe.plan(db, g.actor, b))
+    except delivery_probe.RealProbeError as exc:
+        return jsonify(error=str(exc), decision=exc.decision), 403
+
+
+@app.post("/api/delivery/real-probe/execute")
+def delivery_real_probe_execute():
+    b = body()
+    with database(True) as db:
+        return jsonify(delivery_probe.execute(db, g.actor, b))
+
+
+@app.get("/api/delivery/real-probe/runs")
+def delivery_real_probe_runs():
+    with database() as db:
+        return jsonify(runs=delivery_probe.runs(db, request.args.get("project", "")))
+
+
+@app.get("/api/delivery/real-probe/runs/<int:rid>")
+def delivery_real_probe_detail(rid):
+    with database() as db:
+        return jsonify(delivery_probe.run_detail(db, rid, request.args.get("project", "")))
+
+
 @app.errorhandler(projects.InputError)
 def form_error(exc):
     return jsonify(error=str(exc)), 400
@@ -879,8 +1385,15 @@ def create_project():
 
 @app.post("/api/domains")
 def add_domains():
+    b = body()
     with database(True) as db:
-        return jsonify(projects.enroll(db, g.actor, g.role == "admin", body()))
+        if b.get("preview"):
+            return jsonify(delivery_onboarding.preview(db, g.actor, b))
+        if b.get("start_scan") or b.get("preview_token"):
+            return jsonify(
+                delivery_onboarding.enroll_and_scan(db, g.actor, g.role == "admin", b)
+            )
+        return jsonify(projects.enroll(db, g.actor, g.role == "admin", b))
 
 
 @app.post("/ingest/telemetry")
@@ -930,6 +1443,7 @@ def state():
             live=os.getenv("ATLAS_LIVE") == "1",
             checks=sources.active_local(sources.settings(db)),
             requestLog=journal.mode(db),
+            feeds=reports.feeds(db),
             channels=channel_defaults(db),
             channelConfig=public_channel_config(db, g.role == "admin"),
             webhookConfig=public_webhook_config(db, g.role == "admin"),
@@ -953,6 +1467,15 @@ def state():
             if g.role == "admin"
             else [],
         )
+
+
+@app.get("/api/related/<key>")
+def asset_related(key):
+    with database() as db:
+        asset = next((a for a in merged(db) if a["id"] == key), None)
+        if not asset:
+            abort(404)
+        return jsonify(reports.asset_related(db, asset))
 
 
 @app.get("/api/history/<key>")
@@ -1408,6 +1931,7 @@ def v3_overview():
         reg = scanner_registry.load_registry()
         audit_info = scanner_registry.startup_audit(reg)
         cves = cve_verifier.list_cves()
+        payload_summary = {row["cve"]: row for row in cve_payload_catalog.summary()}
         chain_errors = []
         chains = chain_engine.list_chains(chain_errors)
         auth_items = [
@@ -1453,6 +1977,8 @@ def v3_overview():
                         "missing": c["missing"],
                         "verification_level": c.get("verification_level", ""),
                         "poc_available": c.get("poc_available", False),
+                        "payload_count": payload_summary.get(c["id"], {}).get("total", 0),
+                        "payload_approved": payload_summary.get(c["id"], {}).get("approved", 0),
                     }
                     for c in cves
                 ],
@@ -1508,6 +2034,7 @@ def v3_overview():
                 "SELECT vendor,source_url,fetched_at,expires_at,digest FROM cdn_catalog_records ORDER BY id DESC LIMIT 20",
             ),
             weekly=notify_weekly.get_config(db),
+            xff_batch=batch_verify.latest_run(db),
         )
 
 
@@ -1631,13 +2158,277 @@ def scanner_plan():
 
 @app.get("/api/cve-poc")
 def cve_poc_list():
+    summary = {row["cve"]: row for row in cve_payload_catalog.summary()}
+    cves = []
+    for item in cve_verifier.list_cves():
+        entry = {k: v for k, v in item.items() if k != "directory"}
+        payload_row = summary.get(item["id"]) or {}
+        entry["payload_count"] = payload_row.get("total", 0)
+        entry["payload_valid"] = payload_row.get("valid", 0)
+        entry["payload_approved"] = payload_row.get("approved", 0)
+        cves.append(entry)
     return jsonify(
-        cves=[
-            {k: v for k, v in item.items() if k != "directory"}
-            for item in cve_verifier.list_cves()
-        ],
+        cves=cves,
+        payloads=cve_payload_catalog.summary(),
         integrity=cve_verifier.integrity_report(),
     )
+
+
+@app.get("/api/cve-poc/payloads")
+def cve_poc_payloads():
+    cve_id = str(request.args.get("cve_id") or "").strip()
+    try:
+        if cve_id:
+            items = cve_payload_catalog.load_payloads(cve_id)
+            return jsonify(
+                cve_id=cve_id,
+                payloads=items,
+                summary=[r for r in cve_payload_catalog.summary() if r["cve"] == cve_id],
+            )
+        return jsonify(payloads=cve_payload_catalog.all_payloads(), summary=cve_payload_catalog.summary())
+    except ValueError as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/cve-poc/coverage")
+def cve_poc_coverage():
+    with database() as db:
+        return jsonify(cve_template_importer.coverage(db, request.args.get("gap_limit", 50)))
+
+
+@app.get("/api/cve-poc/import/drafts")
+def cve_poc_import_drafts():
+    try:
+        with database() as db:
+            return jsonify(
+                cve_template_importer.list_drafts(
+                    db,
+                    state=str(request.args.get("state") or "").strip(),
+                    cve_id=str(request.args.get("cve_id") or "").strip(),
+                    limit=request.args.get("limit", 100),
+                )
+            )
+    except ValueError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/import/nuclei")
+def cve_poc_import_nuclei():
+    b = body()
+    cve_ids = b.get("cve_ids") or []
+    if isinstance(cve_ids, str):
+        cve_ids = [c.strip() for c in cve_ids.split(",") if c.strip()]
+    try:
+        with database(True) as db:
+            result = cve_template_importer.import_nuclei(
+                db,
+                g.actor,
+                str(b.get("source_dir") or "").strip() or None,
+                cve_ids=cve_ids,
+                limit=b.get("limit"),
+                dry_run=bool(b.get("dry_run")),
+            )
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/import/review")
+def cve_poc_import_review():
+    b = body()
+    try:
+        with database(True) as db:
+            result = cve_template_importer.review_drafts(
+                db,
+                g.actor,
+                b.get("ids"),
+                str(b.get("decision") or "").strip(),
+                lab_status=str(b.get("lab_status") or "pending"),
+                lab_ref=str(b.get("lab_ref") or ""),
+                note=str(b.get("note") or ""),
+            )
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/import/review-all")
+def cve_poc_import_review_all():
+    b = body()
+    cve_ids = b.get("cve_ids") or []
+    if isinstance(cve_ids, str):
+        cve_ids = [c.strip() for c in cve_ids.split(",") if c.strip()]
+    try:
+        with database(True) as db:
+            result = cve_template_importer.approve_all(
+                db, g.actor, str(b.get("note") or ""), cve_ids=cve_ids or None, limit=b.get("limit")
+            )
+            audit(db, g.actor, f"CVE 模板一键批量核准：批准 {result['approved']} / {result['total']}")
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/sweep")
+def cve_poc_sweep_start():
+    b = body()
+    try:
+        with database(True) as db:
+            result = cve_sweep.start(db, g.actor, b)
+            audit(
+                db,
+                g.actor,
+                f"一键项目白帽探测 #{result['sweep_id']}（{result['project']}，{result['tasks']} 个 CVE 探测，{result['window_hours']}h）",
+            )
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/cve-poc/sweep/status")
+def cve_poc_sweep_status():
+    with database() as db:
+        return jsonify(sweep=cve_sweep.latest(db, str(request.args.get("project") or "").strip()))
+
+
+@app.post("/api/cve-poc/sweep/stop")
+def cve_poc_sweep_stop():
+    b = body()
+    try:
+        with database(True) as db:
+            result = cve_sweep.stop(db, g.actor, b.get("sweep_id"))
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/cve-poc/combo-sweep/plan")
+def cve_poc_combo_sweep_plan():
+    try:
+        with database() as db:
+            return jsonify(
+                combo_sweep.plan(
+                    db,
+                    str(request.args.get("project") or "").strip(),
+                    depth=request.args.get("depth", combo_sweep.DEPTH_DEFAULT),
+                )
+            )
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/combo-sweep")
+def cve_poc_combo_sweep_start():
+    b = body()
+    try:
+        with database(True) as db:
+            result = combo_sweep.start(db, g.actor, b)
+            audit(
+                db,
+                g.actor,
+                f"深度跨层组合探测 #{result['sweep_id']}（{result['project']}，{result['tasks']} 个组合，跨 {result['depth']} 层，{result['window_hours']}h）",
+            )
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/cve-poc/combo-sweep/status")
+def cve_poc_combo_sweep_status():
+    with database() as db:
+        return jsonify(sweep=combo_sweep.latest(db, str(request.args.get("project") or "").strip()))
+
+
+@app.post("/api/cve-poc/combo-sweep/stop")
+def cve_poc_combo_sweep_stop():
+    b = body()
+    try:
+        with database(True) as db:
+            result = combo_sweep.stop(db, g.actor, b.get("sweep_id"))
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/scan-schedule")
+def scan_schedule_status():
+    with database() as db:
+        return jsonify(schedule=scheduler.get(db, str(request.args.get("project") or "").strip()))
+
+
+@app.post("/api/scan-schedule")
+def scan_schedule_set():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(schedule=scheduler.set_schedule(db, g.actor, b))
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/probe/plan")
+def cve_poc_probe_plan():
+    b = body()
+    try:
+        with database(True) as db:
+            plan = cve_probe.plan(
+                db,
+                str(b.get("cve_id") or ""),
+                str(b.get("authorization_id") or ""),
+                str(b.get("target") or ""),
+                str(b.get("mode") or "detect"),
+            )
+            db.execute(
+                "INSERT INTO cve_verifications(cve_id,project,asset_id,target,mode,gate,allowed,reasons,state,actor,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    plan.get("cve", ""),
+                    str(b.get("project") or ""),
+                    str(b.get("asset_id") or ""),
+                    str(b.get("target") or ""),
+                    str(b.get("mode") or "detect"),
+                    plan.get("gate", ""),
+                    int(bool(plan.get("allowed"))),
+                    dump(plan.get("reasons") or []),
+                    "planned" if plan.get("allowed") else "rejected",
+                    g.actor,
+                    now(),
+                ),
+            )
+            audit(
+                db,
+                g.actor,
+                f"CVE 探测载荷计划 {plan.get('cve')}（{plan.get('gate')}，{plan.get('payload_count', 0)} 条载荷，{'允许' if plan.get('allowed') else '拒绝'}）",
+            )
+        return jsonify(plan)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/probe/execute")
+def cve_poc_probe_execute():
+    b = body()
+    try:
+        with database(True) as db:
+            result = cve_probe.execute(db, g.actor, b)
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/cve-poc/probe/runs")
+def cve_poc_probe_runs():
+    cve_id = str(request.args.get("cve_id") or "").strip()
+    with database() as db:
+        return jsonify(runs=cve_probe.runs(db, cve_id))
+
+
+@app.get("/api/cve-poc/probe/runs/<int:rid>")
+def cve_poc_probe_run_detail(rid):
+    try:
+        with database() as db:
+            return jsonify(run=cve_probe.run_detail(db, rid))
+    except ValueError as exc:
+        return v3_fail(exc)
 
 
 @app.post("/api/cve-poc/plan")
@@ -1874,6 +2665,59 @@ def cdn_xff_assess():
         return jsonify(origin=origin, xff=xff, boundary=boundary, report=report)
     except (ValueError, TypeError) as exc:
         return v3_fail(exc)
+
+
+@app.post("/api/cdn-xff/probe/plan")
+def cdn_xff_probe_plan():
+    b = body()
+    try:
+        with database(True) as db:
+            plan = active_probe.build_plan(db, g.actor, b)
+            audit(
+                db,
+                g.actor,
+                f"生成 XFF 伪造探测计划 {plan['host']}（授权 {plan['authorization_id']}，节点 {len(plan['edges'])}，探测项 {len(plan['cases'])}）",
+            )
+        return jsonify(plan)
+    except active_probe.ProbeError as exc:
+        if exc.decision and not exc.decision.get("allowed"):
+            return jsonify(error=str(exc), decision=exc.decision), 403
+        return v3_fail(exc)
+
+
+@app.post("/api/cdn-xff/probe/execute")
+def cdn_xff_probe_execute():
+    b = body()
+    try:
+        with database(True) as db:
+            result = active_probe.execute_plan(db, g.actor, b)
+        return jsonify(result)
+    except active_probe.ProbeError as exc:
+        if exc.decision and not exc.decision.get("allowed"):
+            return jsonify(error=str(exc), decision=exc.decision), 403
+        return v3_fail(exc)
+
+
+@app.post("/api/cdn-xff/batch-verify")
+def cdn_xff_batch_verify():
+    b = body()
+    try:
+        with database(True) as db:
+            result = batch_verify.verify_project(db, g.actor, b)
+        return jsonify(result)
+    except batch_verify.BatchError as exc:
+        return v3_fail(exc)
+    except active_probe.ProbeError as exc:
+        if exc.decision and not exc.decision.get("allowed"):
+            return jsonify(error=str(exc), decision=exc.decision), 403
+        return v3_fail(exc)
+
+
+@app.get("/api/cdn-xff/batch-verify")
+def cdn_xff_batch_latest():
+    project = request.args.get("project", "")
+    with database() as db:
+        return jsonify(run=batch_verify.latest_run(db, project))
 
 
 @app.post("/api/cdn-catalog")

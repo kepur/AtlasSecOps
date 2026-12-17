@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS intel(
  nvd_title TEXT, nvd_at TEXT, cvss REAL, withdrawn INTEGER DEFAULT 0,
  kev_date TEXT, kev_title TEXT, kev_action TEXT, epss REAL, epss_date TEXT,
  title TEXT, url TEXT, zero_day INTEGER DEFAULT 0, fix TEXT,
- affected_range TEXT NOT NULL DEFAULT '', fixed_version TEXT NOT NULL DEFAULT ''
+ affected_range TEXT NOT NULL DEFAULT '', fixed_version TEXT NOT NULL DEFAULT '',
+ cvss_vector TEXT NOT NULL DEFAULT '', cvss_version TEXT NOT NULL DEFAULT '',
+ cvss_source TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '',
+ cpe TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS exposure(
  ref TEXT NOT NULL REFERENCES intel(ref) ON UPDATE CASCADE, asset_id TEXT NOT NULL,
@@ -102,13 +105,22 @@ CREATE TABLE IF NOT EXISTS components(
  UNIQUE(asset_id,name,version)
 );
 CREATE INDEX IF NOT EXISTS comp_asset ON components(asset_id,project);
+CREATE TABLE IF NOT EXISTS scan_schedules(
+ project TEXT NOT NULL,tier TEXT NOT NULL,
+ enabled INTEGER NOT NULL DEFAULT 0,interval_hours INTEGER NOT NULL,
+ last_run INTEGER NOT NULL DEFAULT 0,next_due INTEGER NOT NULL DEFAULT 0,
+ actor TEXT NOT NULL DEFAULT '',updated INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(project,tier)
+);
+CREATE INDEX IF NOT EXISTS sched_due ON scan_schedules(enabled,next_due);
 CREATE TABLE IF NOT EXISTS retests(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  ts INTEGER NOT NULL,kind TEXT NOT NULL,finding_key TEXT NOT NULL,
  asset_id TEXT NOT NULL,project TEXT NOT NULL,target TEXT NOT NULL,
  base_run_id INTEGER,retest_run_id INTEGER,
  old_verdict TEXT NOT NULL,new_verdict TEXT NOT NULL,outcome TEXT NOT NULL,
- env_diff TEXT NOT NULL DEFAULT '{}',evidence TEXT NOT NULL DEFAULT '',actor TEXT NOT NULL
+ env_diff TEXT NOT NULL DEFAULT '{}',evidence TEXT NOT NULL DEFAULT '',actor TEXT NOT NULL,
+ reviewer TEXT NOT NULL DEFAULT '', reviewed_ts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS retest_asset ON retests(asset_id,project,ts);
 CREATE TABLE IF NOT EXISTS xff_recompute_runs(
@@ -254,5 +266,5 @@ CREATE TABLE IF NOT EXISTS lab_checks(
  previous_id INTEGER REFERENCES lab_checks(id)
 );
 CREATE INDEX IF NOT EXISTS lab_checks_state ON lab_checks(state,id);
-PRAGMA user_version=13;
+PRAGMA user_version=14;
 COMMIT;

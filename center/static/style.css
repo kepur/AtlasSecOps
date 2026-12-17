@@ -503,7 +503,7 @@ header {
 }
 .cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 14px;
   margin-bottom: var(--gap);
 }
@@ -731,6 +731,10 @@ th.ops {
 }
 .panel .chips:not(.pad) {
   padding: 12px 20px;
+}
+.panel .filters > .chips:not(.pad),
+.panel .line > .chips:not(.pad) {
+  padding: 0;
 }
 .chips .badge + .badge {
   margin-left: 0;

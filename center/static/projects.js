@@ -113,7 +113,10 @@ function domainModal(batch = false, asset = null) {
     html +=
       '<label class="check full enrollment"><input type="checkbox" name="authorize" ' +
       (asset?.approved ? "checked" : "") +
-      ">我已获授权，允许定期访问以上域名的健康检查路径</label>";
+      ">我已获授权，允许定期访问以上域名的健康检查路径</label>" +
+      (asset
+        ? ""
+        : '<label class="check full"><input type="checkbox" name="start_scan"> 保存后立即开始扫描（仅对已授权的新域名创建可追踪任务）</label>');
   const hint = !admin
     ? "运维员可登记域名，定期检查需管理员授权。"
     : !state.siteAllowed
@@ -140,6 +143,7 @@ function domainModal(batch = false, asset = null) {
         health_path: v.health_path,
         note: v.note,
         authorize: admin ? !!v.authorize : undefined,
+        start_scan: admin && !asset && !!v.start_scan ? true : undefined,
       });
       currentProject = result.project;
       page = 1;
@@ -267,7 +271,6 @@ function showDomains() {
             : []),
           "域名 / 实例",
           "健康检查路径",
-          "备注",
           "项目",
           "状态",
           "检查周期",
@@ -289,11 +292,10 @@ function showDomains() {
             r.managed
               ? r.target.replace(/^https:\/\//, "").replace(/\/$/, "")
               : r.target,
-            r.managed ? "secOpen" : "detail",
+            "detail",
             r.id,
-          ),
+          ) + (r.name ? "<br><small>" + esc(r.name) + "</small>" : ""),
           r.managed ? (write ? link(r.health_path || "/", "edit", r.id) : esc(r.health_path || "/")) : "—",
-          esc(r.name || "—"),
           esc(r.project || "未分组"),
           projectHealth(r) +
             '<div class="scanSlot" data-keep="slot-' +
@@ -309,7 +311,7 @@ function showDomains() {
                 ? intervals[r.interval] || r.interval + " 秒"
                 : "Prometheus",
           cert(r),
-          tm(r.ts),
+          when(r.ts),
           ...(write
             ? [
                 '<div class="rowOps">' +
@@ -320,8 +322,7 @@ function showDomains() {
                       esc(r.id) +
                       '"><option value="">按层…</option>' +
                       selectItems(scanLayers, "") +
-                      "</select>" +
-                      link("详情", "detail", r.id)
+                      "</select>"
                     : canProbe(r)
                       ? link("立即探测", "probeOne", r.id)
                       : "") +
@@ -368,11 +369,12 @@ function projectPage() {
     (r) => !currentProject || r.project === currentProject,
   );
   const managed = entries.filter((r) => r.managed && r.approved && r.enabled);
-  const actions = canEdit()
-    ? btn("新建项目", "newProject") +
-      btn("批量导入", "bulkDomain") +
-      btn(icon(7) + " 添加域名", "addDomain", "", "primary")
-    : "";
+  const actions =
+    (canEdit()
+      ? btn("新建项目", "newProject") +
+        btn("批量导入", "bulkDomain") +
+        btn(icon(7) + " 添加域名", "addDomain", "", "primary")
+      : "") + btn("交付任务", "deliveryOpen", "onboard");
   titleActions(actions);
   mount($("#content"), "1",
     '<section class="panel projectBar"><div class="line"><div class="actions">' +
@@ -383,7 +385,7 @@ function projectPage() {
       : "") +
     '</div><div class="actions">' +
     badge("共 " + state.projects.length + " 个项目", "blue") +
-    btn("查看项目报表", "projectReport") +
+    btn("查看项目总览", "projectReport") +
     "</div></div>" +
     '<div class="projectStats">' +
     [

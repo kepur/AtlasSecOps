@@ -1,5 +1,59 @@
 # 验证记录 · 2026-12-16
 
+## 每个 CVE 探测载荷：Nuclei 模板复用与覆盖率（架构 §5.2）
+
+- 新增 `src/atlasec/cve_poc/payloads/nuclei.py`（Nuclei 模板翻译）与 `src/atlasec/cve_poc/payloads/importer.py`（草稿导入、人工复核落盘、覆盖率统计）；迁移 `migrations/0007_cve_template_import.sql`（`cve_template_drafts`，SQLite v16）。
+- 载荷目录支持 `origin/review/lab_regression` 元数据：手写/内置载荷默认视为已复核；导入草稿为 `review.status=draft`，`catalog.payloads_for_cve(approved_only=True)` 与 `verification_plan` 只使用已批准载荷，草稿即使被手工放入 `payloads/` 也不会被计划/执行；`integrity_report()` 对结构化 YAML 走目录校验（OOB 检查限定在请求面，签名可引用响应中的 URL）。
+- 翻译器只接受只读 GET/HEAD/OPTIONS、无请求体、无攻击载荷列表、无 interactsh OOB、无 flow 的模板；支持 raw（含 `@timeout` 注解）与结构化请求、status/word/regex/简单 dsl、`content_type`/`location`/`set_cookie` 头部 part、`all/any` 复合匹配；非法模板按原因跳过并计数。
+- 复核门禁：`POST /api/cve-poc/import/review` 批准需 `lab_status=passed` 或 `not_applicable`+说明，批准后写入 `cve_poc/<CVE>/payloads/*.yml`、补齐标准目录并登记 `_index.yml`；拒绝不落盘；同一草稿不可重复复核。
+- 接口：`GET /api/cve-poc/coverage`、`GET /api/cve-poc/import/drafts`、`POST /api/cve-poc/import/nuclei`、`POST /api/cve-poc/import/review`；RBAC 白名单允许管理员/安全分析员导入与复核、审批人复核，viewer 只读；`/api/cve-poc` 与 `/api/v3/overview` 增加每 CVE `payload_approved`。
+- 前端「企业架构 v3 → 复现与验证」新增模板复用与覆盖率面板（缺口表、待复核草稿、批准/拒绝、导入表单）；`tests/ui.cjs` 增加覆盖率与导入表单断言并通过。
+- 新增 `tests/test_cve_nuclei_import.py` 8 项：只读 raw/dsl 模板翻译与安全标记注入；非只读/请求体/攻击列表/interactsh/flow/敏感头/硬编码主机/未知变量/复杂 dsl/破坏性路径/负向匹配器均拒绝；复合匹配语义；导入草稿、去重、dry-run 与 CVE 过滤；复核门禁（缺靶场回归拒绝、批准落盘与索引登记、完整性校验、计划允许、注入桩执行命中 observed、重复复核拒绝）；拒绝与草稿不可执行；覆盖率优先级（SBOM 命中 → KEV → 高 EPSS → 其余）及 API 权限/端到端。
+- 真实数据实测：对 nuclei-templates `http/cves`（commit `4b0b1b19`，4893 个模板）扫描：可翻译 1255 个 CVE、1456 条草稿；跳过原因主要为 `flow_unsupported` 1125、`method_POST` 1025、`interactsh_oob` 505、`dsl_unsupported` 374、`template_variable` 127、`attack_payloads` 89、`validation` 80 等；1456 条草稿已导入本地 `state/atlas.sqlite`（待人工复核，未自动批准）。
+- 全量 Python 测试 226 项通过；`tests/ui.cjs` 通过；`node --check static/*.js`、`compileall` 通过。
+- 未执行：人工复核批准真实 Nuclei 草稿；真实目标探测（测试均注入桩发送器）；L3 靶场回归自动化。
+
+## 每个 CVE 对应的探测载荷（L2 只读探测）
+
+- 新增 `cve_poc/CVE-2016-2183/payloads/detect-tls-weak-cipher.yml`（TLS ClientHello 弱套件枚举）与 `CVE-2021-41773` 完整复现目录及 `payloads/detect-path-traversal.yml`（Apache 2.4.49 只读路径遍历检测）；索引新增 `CVE-2021-41773`。
+- 新增 `modules` 侧 `cve_poc/payloads/catalog.py` 与 `scanners/cve_probe.py`：加载/校验每 CVE 载荷、无 YAML 时由 `detect/probe.yml` 自动合成、渲染 `{{token}}/{{marker}}/{{target}}`、L2 只读门禁、`observed` 候选判定（不自动确认）、限量限速与每次请求前重验授权；数据库迁移 `migrations/0006_cve_probe.sql`（SQLite v15）。
+- 新增接口：`GET /api/cve-poc/payloads`、`POST /api/cve-poc/probe/plan`、`POST /api/cve-poc/probe/execute`、`GET /api/cve-poc/probe/runs[/<id>]`；`/api/cve-poc` 与 `/api/v3/overview` 增加每 CVE 载荷数量；`/api/cve-poc/plan` 返回对应载荷列表。
+- 前端「企业架构 v3 → 复现与验证」新增每 CVE「探测载荷」查看、计划生成与确认执行；`tests/ui.cjs` 覆盖载荷列表加载。
+- 新增 `tests/test_cve_probe_payloads.py` 13 项：每个索引 CVE 均有校验通过的载荷；渲染替换安全标记与目标；校验拒绝缺标记/外网 OOB/破坏性命令/非只读方法/敏感头/非安全 L2；无 YAML 时合成 HTTP/TLS 载荷；完整性报告标记非法载荷定义；API 列表/过滤/计划/权限/缺 confirm/越界目标；注入桩发送器验证 HTTP 与 TLS 探测携带安全标记、命中记 `observed`、修复后 `not_observed`、异常记录、载荷过滤、`max_requests` 上限与请求前撤销即停。
+- 全量 Python 测试 218 项通过；`tests/ui.cjs` 通过；`node --check static/*.js`、`compileall` 通过。
+- 未执行：向真实授权目标发送真实探测请求（测试全部使用注入桩发送器）；L3 PoC 载荷与隔离靶场执行；真实 24 小时容量长跑。
+
+## 后台页面合并、CDN 地址池与请求记录策略
+
+- 页面合并后，原证书、报表、通知路由、系统记录、接口测试和隔离验证地址跳转到新位置，由 `tests/ui.cjs` 覆盖。该测试还检查指标点击、目标筛选、域名详情关联、无数据视图隐藏与调试记录开关。
+- `tests/test_cdn_pools.py` 覆盖各厂商返回格式、私网与过宽网段过滤、失败保留上次结果、骤减拒绝、故障合并计次、调试到期恢复及总览关联数据。
+- 在本机隔离实例实际请求了厂商官方接口。EdgeOne 接口返回停用公告与 `0.0.0.0/0`，内容被丢弃，已移出自动来源。
+- 浏览器在 1440、1024、768、375 像素宽度遍历全部页面与标签，未发现页面级横向溢出或脚本错误。「交付与探测」只检查了默认标签。隔离实例使用模拟域名与本机 HTTPS 服务。
+- 未执行：对真实业务域名的扫描；真实 CDN 域名的厂商识别；用户现有 Docker 实例的升级。
+
+## 漏洞检测、复现与复测 v1 交付（AT-01 ～ AT-12）
+
+- 新增 `tests/test_delivery_v1.py` 13 项，覆盖：AT-01 500 行导入预览计数与预览令牌绑定、保存并开始扫描与任务追踪、暂停/恢复/取消/重试；AT-02 按层/单项选择仅执行所选范围；AT-03/04/05 XFF 指标、无样本不误报、重复导入去重、IP-01～IP-09 与六类组合禁止结论、无编号单列；AT-07 CVSS 原始信息与「未评分」、P0 优先级原因、排除/未知原因、快照差异、自定义策略缺陷与历史；AT-08 V-01～V-08 用例卡版本递增、从发现点复测、上下文差异、证据缺失判「复测不完整」、处置状态机与例外校验、覆盖率；AT-06/10 两项目隔离、请求脱敏与两视图、关联校验、四类导出 json/csv/html/jsonl、SHA-256 与导出审计；AT-11 调度与授权撤销停止、通知生命周期分类合并、限额预算、保留期清理与磁盘状态；AT-12 验收清单 12 项与容量分档（短时本地/隔离运行，24 小时未达标明确标出）。
+- 真实探测通过注入桩发送器验证：无授权 403、缺 confirm 400、计划/执行校验、重复执行拒绝、反射仅记待确认、应用日志匹配才确认、遇内网地址立即停止、授权在请求前撤销即停、业务域名模式拒绝私网并绑定已登记资产；验证环境未向真实 CDN 节点或业务域名发送请求。
+- 前端新增第 14 个导航「交付与探测」（`static/delivery.js`，8 个页签），既有页面补充任务/专项报告/可解释匹配/复测处置/请求导出/真实探测入口；`tests/ui.cjs` 覆盖页签加载、导入预览、导出链接与探测/复测/调度表单，既有断言保持通过。
+- 全量 Python 测试 205 项通过；`tests/ui.cjs` 通过；`node --check static/*.js`、`compileall`、`gunicorn --check-config app:app`、`bash -n deploy/*.sh`、`docker compose config -q` 通过；`tests/benchmark.py` 离线基准与 `--acceptance` 容量验收（短时档）运行通过。
+- AT-12 容量验收新增 CLI：`PYTHONPATH=src python3 -m atlasec.modules.delivery.capacity --tiers 100,300,500 --hours 24`（隔离状态目录执行，产物复制到 `state/capacity/`），`tests/benchmark.py --acceptance` 同样调用该流程并明确列出未达标档位与原因。
+- 未执行：向真实 CDN 节点或业务域名发送真实探测请求（验证环境全部使用注入桩发送器）；真实应用日志与授权决策源对接；目标机器 100/300/500 资产、最高档持续 24 小时容量长跑（验收页会明确标出该档未满足）。
+
+## IP-10 项目级批量真实链路防伪造 IP 核验
+
+- 新增 `modules/cdn_xff/batch_verify.py` 与 `POST/GET /api/cdn-xff/batch-verify`，并在「企业架构 v3 → 边界评估」新增批量核验面板。
+- `tests/test_v3_xff_probe.py` 新增 4 项批量用例（共 15 项通过）：一次运行覆盖项目内域名，逐域名输出 `verified` / `insufficient` / `not_covered` / `skipped`；CNAME 规范名与官方 CDN 厂商识别、真实 CDN 节点选择与 Host/SNI 绑定；应用日志确认采信 + 决策证据确认访问决策受影响；仅响应反射或无应用证据记为证据不足；缺 DNS 或不在官方地址池记为未覆盖；无授权/撤销/过期/环境不符/越界/超限/超预算均跳过；`dry_run` 不发送请求；基线响应差异只记疑似；内部地址停止整批并脱敏；结果不含原始 IP；仅实际发送请求的域名 `counts_as_real_chain=true`，解析归属/历史日志/离线回放不计入；API 权限与最近结果查询、`v3/overview` 汇总通过。
+- 全量 Python 测试 191 项通过；`tests/ui.cjs`、`node --check static/v3.js`、`compileall`、`gunicorn --check-config` 通过。
+- 未执行：真实 CDN 节点/业务域名批量探测；真实应用日志与授权决策源对接；真实项目 100/300/500 域名容量验收（AT-12）。
+
+## 伪造 XFF 主动探测（授权门禁 + 官方 CDN 节点绑定 Host）
+
+- 新增 `tests/test_v3_xff_probe.py`（11 项）：授权缺失/越界/撤销/过期均 fail-closed；节点必须位于官方 CDN 地址池且为公网地址；显式节点去重与每批上限；资产监控解析 `dnsAnswers` 选择节点；计划仅 GET、路径与探测头白名单校验；执行必须 `confirm=true` 且重新校验授权（计划后撤销即拒绝、篡改目标/节点即拒绝）；批量请求绑定目标 Host、按节点×探测头发送并限速；响应反射仅判 `xff_reflection_candidate`（inferred），应用日志比对一致才判 `xff_spoofable`（observed）；响应头/正文出现内网或云元数据地址立即停止整批并脱敏；发送异常只记录不抛出。
+- API 用例覆盖角色权限（viewer 403、security_analyst 未授权 403、生成计划 200、缺 confirm 400），执行通过注入桩发送器验证，未发起真实网络请求。
+- 全量 Python 测试 186 项通过；`tests/ui.cjs` 通过；`node --check static/v3.js` 通过。
+- 未执行：向真实 CDN 节点或真实业务域名发送伪造头探测；真实应用日志比对。
+
 ## 后台共享脚本与隔离证据核对
 
 - 按 `index.html` 真实脚本顺序逐个在 jsdom 加载，使用 Flask 测试客户端。验证有数据的漏洞情报页、9.8 分与 0 分、项目筛选、请求日志、报表、IP 核验、接口测试、组合选择、无授权提示、报告导入与逐项复核。

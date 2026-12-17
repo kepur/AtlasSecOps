@@ -124,7 +124,7 @@ function xffPanel(x, report = false) {
     : "";
   const filterBtn = (label, key, value, on = xffQuery[key] === value) =>
     btn(label, "secXffFilter", key + ":" + value, on ? "chosen" : "");
-  const filters = report
+  const filters = report || !x.total
     ? ""
     : '<div class="pad chips">' +
       filterBtn("全部结果", "outcome", "") +
@@ -199,8 +199,10 @@ function xffPanel(x, report = false) {
         : "") +
       "</div>"
     : "";
-  const metrics =
-    '<div class="cards xffStats">' +
+  // Seven zeros and a filter bar over nothing say less than one sentence.
+  const metrics = !x.total
+    ? ""
+    : '<div class="cards xffStats">' +
     card(
       "有 XFF 的记录",
       x.present,
@@ -255,8 +257,9 @@ function xffPanel(x, report = false) {
         ? link("查看核验", "secXffReport")
         : (intelEdit() && x.total ? btn("离线复算", "secXffRecompute") : "") +
           (intelEdit()
-            ? btn("导入并核验 XFF", "secImport", "", "primary")
-            : "")),
+            ? btn("补充日志", "secImport")
+            : "")) +
+      link("专项指标报告", "deliveryOpen", "xff"),
   );
 }
 function xffImport() {
@@ -381,4 +384,103 @@ function xffImport() {
     el.oninput = reset;
     el.onchange = reset;
   });
+}
+
+// Batch review reads existing monitor and log evidence. It never queues a probe.
+function reviewEdge(e) {
+  const lines = [];
+  if (e.dns) {
+    lines.push("地址池命中 " + e.matched + " / " + e.checked);
+    if (e.checked < e.dns) lines.push("共解析 " + e.dns + " 个地址，快照已截断");
+    if (e.vendors.length) lines.push(e.vendors.join("、"));
+  } else lines.push(e.error || "暂无 DNS 快照");
+  if (e.canonical)
+    lines.push("规范名 " + e.canonical + (e.aliases.length ? " · " + e.aliases.join("、") : ""));
+  if (e.peer) lines.push("最近识别的对端 · " + e.peer);
+  if (e.hint) lines.push("响应头线索 · " + e.hint);
+  if (e.ts) lines.push((e.stale ? "快照已过期 · " : "") + tm(e.ts));
+  return '<div class="riskText">' + lines.map(esc).join("<br>") + "</div>";
+}
+
+function reviewLog(log) {
+  if (!log.total) return "近 7 天没有代理日志";
+  const lines = ["可对照应用 " + log.compared + " / " + log.total + " 条"];
+  for (const [key, text] of [
+    ["conflicts", "策略预期拒绝，实际放行"],
+    ["mismatches", "应用与可信边界不一致"],
+    ["adopted", "其中应用取值与 XFF 某项相同"],
+    ["flagged", "需复核"],
+    ["missingPeer", "缺原始对端"],
+    ["missingPolicy", "缺可信代理策略"],
+    ["missingApp", "缺应用地址"],
+  ]) if (log[key]) lines.push(text + " " + log[key] + " 条");
+  if (log.present < log.total) lines.push("缺 XFF " + (log.total - log.present) + " 条");
+  return '<div class="riskText">' + lines.map(esc).join("<br>") + "</div>";
+}
+
+async function reviewInventory(action, id) {
+  const params = new URLSearchParams();
+  if (action === "secReviewScope") {
+    params.set("project", secProject);
+    params.set("asset", secAsset);
+  } else if (action === "secReviewChain") params.set("chain", id);
+  else if (action === "secReviewCve") params.set("cve", id);
+  else if (action === "secReviewSelected") {
+    const refs = all("#intelList [name=labCve]:checked");
+    if (!refs.length || refs.length > 8) throw Error("请勾选 1 至 8 条 CVE");
+    for (const ref of refs) params.append("cve", ref.value);
+  }
+  const combo = params.has("chain") || params.has("cve");
+  modal(combo ? "已授权资产 · 证据核验" : "防伪造 IP · 批量核验",
+    '<div id="inventoryReview" role="status">正在汇总本地证据…</div>', "", null, "wide");
+  const root = $("#inventoryReview");
+  let result;
+  try {
+    result = await api("cdn-xff/review?" + params);
+  } catch (err) {
+    if (root.isConnected) root.textContent = "核验失败 · " + err.message;
+    return;
+  }
+  if (!root.isConnected || !dlg.open) return;
+  const {items, steps} = result;
+  const labels = { review: "待复核", unknown: "证据不足", consistent: "取值一致",
+    clear: "已有记录未复现", skipped: "未匹配授权" };
+  const counts = Object.fromEntries(Object.keys(labels).map(k => [k, items.filter(r => r.state === k).length]));
+  root.innerHTML =
+    (combo ? "<h3>" + esc(steps.map(s => s.label).join(" · ")) + "</h3>" : "") +
+    '<p class="note">' + esc(tm(result.ts)) + " · " +
+    (combo ? "按台账匹配，已核验 " + (items.length - counts.skipped) + " 个资产。"
+      : "核对最近一次监控快照和近 7 天的日志。规范名仅作 CNAME 线索。") +
+    "仅读取本地证据，不发起网络请求。取值相同不能单独证明 IP 被伪造。</p>" +
+    '<div class="actions"><select aria-label="筛选核验结果"><option value="">全部 ' + items.length + "</option>" +
+    Object.keys(labels).filter(k => counts[k]).map(k =>
+      '<option value="' + k + '">' + labels[k] + " " + counts[k] + "</option>").join("") +
+    '</select><span>待复核 <b>' + counts.review + "</b>　证据不足 <b>" + counts.unknown +
+    "</b>" + (counts.skipped ? "　未匹配授权 <b>" + counts.skipped + "</b>" : "") +
+    '</span></div><div id="reviewRows"></div>';
+  const select = root.querySelector("select"), rows = root.querySelector("#reviewRows");
+  function draw(offset = 0) {
+    const list = items.filter(r => !select.value || select.value === r.state);
+    const size = 30;
+    rows.innerHTML = list.length ? table(
+      ["结果", "项目 / 目标", ...(combo ? ["步骤与依据"] : ["解析与 CDN", "XFF 与访问决策"]), "操作"],
+      list.slice(offset, offset + size).map(r => [
+        badge(labels[r.state], r.state === "review" ? "amber" : r.state === "consistent" ? "green" : ""),
+        '<div class="riskText">' + esc(r.project) + "<br>" + esc(r.target) + "<br>" +
+          esc(r.auth ? r.auth + " · " + r.scope : combo ? r.scope : r.health ? "已授权健康检查" : "仅读取记录") + "</div>",
+        ...(combo ? [r.steps.map(s => '<div class="riskText">' + esc(s.label) + " · " +
+          v3Badge(s.state) + " " + esc(s.note) + " " + esc(s.evidence_refs.join("、")) +
+          (s.ts ? " · " + esc(tm(s.ts)) : "") + "</div>").join("") || esc(r.scope)]
+          : [reviewEdge(r.edge), reviewLog(r.log)]),
+        r.state === "skipped" ? "—" : link("查看日志", "secReviewLogs", r.id),
+      ]),
+    ) + (list.length > size ? '<div class="actions">' +
+        (offset ? '<button type="button" data-shift="-1">上一页</button>' : "") +
+        (offset + 1) + "–" + Math.min(offset + size, list.length) + " / " + list.length +
+        (offset + size < list.length ? '<button type="button" data-shift="1">下一页</button>' : "") + "</div>" : "")
+      : '<p class="note">没有匹配的资产。请检查项目与域名清单。</p>';
+    rows.querySelectorAll("[data-shift]").forEach(b => b.onclick = () => draw(offset + size * Number(b.dataset.shift)));
+  }
+  select.onchange = () => draw();
+  draw();
 }

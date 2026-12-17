@@ -123,7 +123,7 @@ class ChannelRestrictionTests(V3WorkerBase):
         store.init()
         store.init()
         with database() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(db.execute("SELECT title FROM chain_replays").fetchone()[0], "saved")
             self.assertEqual(db.execute("SELECT count(*) FROM lab_checks").fetchone()[0], 0)
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
@@ -140,7 +140,7 @@ class ChannelRestrictionTests(V3WorkerBase):
         store.init()
         store.init()
         with database() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(db.execute("SELECT enabled FROM notify_channels").fetchone()[0], 0)
             self.assertEqual([r[0] for r in db.execute("SELECT state FROM outbox ORDER BY id")],
                              ["sent", "disabled", "disabled", "pending"])

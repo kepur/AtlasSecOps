@@ -108,13 +108,29 @@ def integrity_report():
                     continue
                 if "atlasec-" not in text:
                     errors.append(f"{item['id']}:payload_missing_marker:{payload.name}")
-                for url in re.findall(r"https?://[^\s\"'<>]+", text):
-                    try:
-                        host = urlsplit(url).hostname or ""
-                    except ValueError:
-                        host = ""
-                    if not _private_host(host):
-                        errors.append(f"{item['id']}:payload_external_oob:{url[:60]}")
+                # Structured payload YAML is validated by the payload catalog
+                # (outbound request surface only); loose files keep the raw scan.
+                if payload.suffix.lower() not in (".yml", ".yaml"):
+                    for url in re.findall(r"https?://[^\s\"'<>]+", text):
+                        try:
+                            host = urlsplit(url).hostname or ""
+                        except ValueError:
+                            host = ""
+                        if not _private_host(host):
+                            errors.append(f"{item['id']}:payload_external_oob:{url[:60]}")
+        try:
+            from atlasec.cve_poc.payloads import catalog as payload_catalog
+
+            loaded = payload_catalog.load_payloads(item["id"], root)
+        except Exception:  # noqa: BLE001 - integrity report must stay fail-safe
+            loaded = []
+        if not loaded:
+            errors.append(f"{item['id']}:payload_missing")
+        for payload in loaded:
+            validation = payload.get("validation") or {}
+            if not validation.get("ok"):
+                for err in validation.get("errors") or ["invalid"]:
+                    errors.append(f"{item['id']}:payload_invalid:{payload.get('id') or '?'}:{err}")
     return {"ok": not errors, "cves": len(cves), "errors": errors}
 
 
@@ -175,8 +191,17 @@ def verification_plan(cve_id, db, authorization_id, target, mode="detect"):
         raise ValueError("verification mode 只能是 detect 或 poc")
     decision = security.authorize_action(db, authorization_id, target, action, gate=gate)
     reasons = [] if decision["allowed"] else [decision["reason"]]
+    try:
+        from atlasec.cve_poc.payloads import catalog as payload_catalog
+
+        payload_items = payload_catalog.payloads_for_cve(cve_id, mode=mode, valid_only=True)
+    except Exception:  # noqa: BLE001 - payload catalog must not break planning
+        payload_items = []
+    if mode == "detect" and not payload_items:
+        reasons.append("no_detect_payload")
+    allowed = bool(decision["allowed"]) and not (mode == "detect" and not payload_items)
     return {
-        "allowed": decision["allowed"],
+        "allowed": allowed,
         "gate": gate,
         "action": action,
         "cve": cve_id,
@@ -184,6 +209,25 @@ def verification_plan(cve_id, db, authorization_id, target, mode="detect"):
         "authorization": decision,
         "reasons": reasons,
         "steps": steps,
+        "payloads": [
+            {
+                "id": p["id"],
+                "cve": p["cve"],
+                "kind": p["kind"],
+                "gate": p["gate"],
+                "mode": p["mode"],
+                "safe": p.get("safe", False),
+                "description": p.get("description", ""),
+                "marker": p.get("marker", ""),
+                "request": p.get("request") or {},
+                "signatures": p.get("signatures") or [],
+                "expected": p.get("expected") or {},
+                "cleanup": p.get("cleanup") or [],
+                "source": p.get("source", ""),
+            }
+            for p in payload_items
+        ],
+        "payload_count": len(payload_items),
         "requires_lab": gate == "L3",
         "assertions": item["expected"],
         "cleanup": item["probe"].get("cleanup") or [],

@@ -313,6 +313,171 @@ def save_components(db, actor: str, b: dict):
     return {"ok": True, "saved": saved}
 
 
+# ── 扫描指纹 → SBOM 自动发现（AT：SBOM 应"扫出来"而非手填）────────────────────
+# 基线扫描已会探测组件清单（composer.json/package.json/requirements.txt/installed.json）
+# 与版本泄露头（Server / X-Powered-By）。这里把"探到的清单/版本"解析成结构化组件，
+# 入 components 表并匹配情报；仅对高置信（affected，组件名命中且版本落在受影响范围）
+# 写 exposure 的 suspected 候选（§6：机器只产候选，人工复核后方可 confirmed）。
+_SERVER_VER_RE = re.compile(r"([A-Za-z][A-Za-z0-9_.+-]*)/(\d+(?:\.\d+)+)")
+_CONFIRMED_STATES = ("confirmed", "mitigated", "fixed")
+
+
+def _components_from_banner(header, source):
+    out = []
+    for name, ver in _SERVER_VER_RE.findall(header or "")[:10]:
+        out.append(
+            {"name": name.lower(), "version": ver, "ecosystem": "", "patch_note": "", "source": source}
+        )
+    return out
+
+
+def _components_from_installed_json(text):
+    """composer 的 vendor/composer/installed.json：{"packages":[{name,version}]} 或顶层 list。"""
+    try:
+        doc = json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return []
+    pkgs = doc.get("packages") if isinstance(doc, dict) else (doc if isinstance(doc, list) else [])
+    out = []
+    for p in (pkgs or [])[:500]:
+        if isinstance(p, dict) and p.get("name"):
+            out.append(
+                {
+                    "name": clean(str(p["name"]), 100),
+                    "version": clean(str(p.get("version") or ""), 60),
+                    "ecosystem": "packagist",
+                    "patch_note": "",
+                    "source": "scan:installed.json",
+                }
+            )
+    return out
+
+
+def components_from_scan(manifests, headers):
+    """把扫描捕获的清单 body 与版本头解析成组件列表（去重，**不保留原始 body**）。
+
+    manifests: [{"path":.., "body":..}]；headers: {"server":.., "powered":..}。
+    供 baseline 在扫描进程内就地调用——body 只在内存中解析，不写库、不入 result。
+    """
+    items = {}
+
+    def add(c):
+        name = (c.get("name") or "").strip()
+        if not name:
+            return
+        items.setdefault((name.lower(), (c.get("version") or "").strip()), c)
+
+    for m in manifests or []:
+        path = m.get("path", "")
+        body = (m.get("body") or "").strip() if isinstance(m.get("body"), str) else ""
+        if not body:
+            continue
+        try:
+            if path.endswith("/installed.json"):
+                parsed = _components_from_installed_json(body)
+            elif path.endswith(".json"):
+                # 按路径定解析器：.json 只当 JSON 解析，不回退文本（避免把 HTML/垃圾响应误解析）
+                parsed = (
+                    [dict(c, source="scan:" + path) for c in parse_sbom_input({"text": body})]
+                    if body.startswith("{")
+                    else []
+                )
+            else:  # requirements.txt 等文本清单
+                parsed = [dict(c, source="scan:" + path) for c in parse_sbom_input({"text": body})]
+        except Exception:  # noqa: BLE001 - 解析不可信响应体不得影响扫描
+            parsed = []
+        for c in parsed:
+            add(c)
+    for c in _components_from_banner(headers.get("server", ""), "scan:Server"):
+        add(c)
+    for c in _components_from_banner(headers.get("powered", ""), "scan:X-Powered-By"):
+        add(c)
+    return list(items.values())
+
+
+def _map_severity(label):
+    return {"critical": "critical", "high": "critical", "medium": "warning"}.get(label, "info")
+
+
+def discover(db, project, asset_id, components, actor="scanner"):
+    """扫描发现落库：组件入 components 表 → 匹配情报 → 高置信写 suspected 候选 + 告警。
+
+    仅写 verdict=affected（组件名命中公告且精确版本落在受影响范围）的候选；已被人工判定为
+    confirmed/mitigated/fixed 的 exposure 不回退。返回 {components, candidates}。
+    """
+    if not components:
+        return {"components": 0, "candidates": 0}
+    asset = {a["id"]: a for a in merged(db)}.get(asset_id)
+    if not asset:
+        return {"components": 0, "candidates": 0}
+    proj = asset.get("project") or project or "未分组"
+    target = asset["target"]
+    ts = now()
+    saved = 0
+    for c in components[:500]:
+        db.execute(
+            """INSERT INTO components(asset_id,project,target,name,version,ecosystem,patch_note,source,actor,ts)
+               VALUES(?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(asset_id,name,version) DO UPDATE SET
+               ecosystem=coalesce(nullif(excluded.ecosystem,''),ecosystem),
+               source=excluded.source, actor=excluded.actor, ts=excluded.ts""",
+            (
+                asset_id, proj, target,
+                clean(str(c.get("name", "")), 100), clean(str(c.get("version", "")), 60),
+                clean(str(c.get("ecosystem", "")), 40), clean(str(c.get("patch_note", "")), 200),
+                clean(str(c.get("source", "scan")), 40), actor, ts,
+            ),
+        )
+        saved += 1
+    from atlasec.core import taxonomy as layers
+
+    matches = [m for m in evaluate(db, proj, asset_id)["matches"] if m["verdict"] == "affected"]
+    written = []
+    for m in matches:
+        row = db.execute(
+            "SELECT status FROM exposure WHERE ref=? AND asset_id=? AND component=?",
+            (m["ref"], asset_id, m["component"]),
+        ).fetchone()
+        if row and row["status"] in _CONFIRMED_STATES:
+            continue  # 人工已判定，不回退为候选
+        evid = clean(
+            f"扫描发现 {m['component']} {m['actual_version']} 疑似受影响："
+            f"{m.get('title') or m['ref']}（{m.get('severityLabel') or ''}）；修复条件 {m['advisory_condition']}",
+            400,
+        )
+        db.execute(
+            """INSERT INTO exposure(ref,asset_id,component,project,target,status,severity,evidence,owner,updated)
+               VALUES(?,?,?,?,?,'suspected',?,?,'',?)
+               ON CONFLICT(ref,asset_id,component) DO UPDATE SET
+               status=CASE WHEN exposure.status IN('confirmed','mitigated','fixed') THEN exposure.status ELSE 'suspected' END,
+               severity=excluded.severity,evidence=excluded.evidence,updated=excluded.updated,
+               project=excluded.project,target=excluded.target""",
+            (m["ref"], asset_id, m["component"], proj, target, _map_severity(m["severity"]), evid, ts),
+        )
+        layers.classify(db, m["ref"])
+        written.append(m)
+    if written:
+        audit(db, actor, f"SBOM 扫描发现 {proj}/{target}：组件 {saved} 项，疑似受影响候选 {len(written)} 项（待复核）")
+        try:
+            from atlasec.modules.notify import notifications
+
+            for m in written[:50]:
+                notifications.alert_candidate(
+                    db,
+                    source="sbom-scan",
+                    project=proj,
+                    target=target,
+                    category="sbom-exposure",
+                    fingerprint=f"sbom:{m['ref']}:{asset_id}:{m['component']}",
+                    summary=f"{m['component']} {m['actual_version']} 疑似受影响：{m.get('title') or m['ref']}"
+                    f"（{m.get('severityLabel') or ''}，扫描发现待复核）",
+                    severity="high" if _map_severity(m["severity"]) == "critical" else "medium",
+                )
+        except Exception:  # noqa: BLE001 - 告警失败不得影响扫描落库
+            pass
+    return {"components": saved, "candidates": len(written)}
+
+
 def list_components(db, project="", asset_id=""):
     where = "WHERE 1"
     args = []
@@ -325,13 +490,16 @@ def list_components(db, project="", asset_id=""):
     return rows(db, f"SELECT * FROM components {where} ORDER BY project,target,name,version", args)
 
 
-def evaluate(db, project="", asset_id=""):
+def evaluate(db, project="", asset_id="", persist=False):
+    from atlasec.modules.delivery import intel_explain
+
     assets = [
         a
         for a in merged(db)
         if (not project or a.get("project") == project)
         and (not asset_id or a["id"] == asset_id)
     ]
+    assets_by_id = {a["id"]: a for a in assets}
     comps = list_components(db, project, asset_id)
     bulletins = rows(db, "SELECT * FROM intel WHERE withdrawn=0 ORDER BY updated DESC LIMIT 500")
     total_bulletins = db.execute("SELECT COUNT(*) FROM intel WHERE withdrawn=0").fetchone()[0]
@@ -340,6 +508,13 @@ def evaluate(db, project="", asset_id=""):
         + (" AND project=?" if project else ""),
         (project,) if project else (),
     ).fetchone()[0]
+    exposures = {
+        (r["ref"], r["asset_id"], r["component"]): dict(r)
+        for r in db.execute("SELECT * FROM exposure")
+    }
+    dispositions = {
+        r["finding_key"]: dict(r) for r in db.execute("SELECT * FROM dispositions")
+    }
 
     # Pre-compile name regex per component candidate alias
     comp_regex = {}
@@ -355,6 +530,7 @@ def evaluate(db, project="", asset_id=""):
         explicit_range, fixed, cond_src = _extract_conditions(b)
         cond_label = explicit_range or (f"< {fixed} (修复版本 {fixed})" if fixed else "未提供版本范围")
         fixed_t = _ver_tuple(fixed)
+        cvss = intel_explain.cvss_detail(b)
         for c in comps:
             c_eco = _norm_ecosystem(c.get("ecosystem", ""))
             if c_eco in ECOSYSTEM_ALIASES and b_ecosystems and c_eco not in b_ecosystems:
@@ -401,13 +577,35 @@ def evaluate(db, project="", asset_id=""):
             else:
                 verdict = "unknown"
 
+            exposure = exposures.get((b["ref"], c["asset_id"], c["name"]))
+            disposition = (
+                dispositions.get(f"exposure:{b['ref']}:{c['asset_id']}:{c['name']}")
+                or dispositions.get(f"sbom:{c['asset_id']}:{c['name']}")
+                or dispositions.get(f"cve:{b['ref']}:{c['asset_id']}")
+            )
+            priority = intel_explain.priority_factors(
+                b,
+                {
+                    "verdict": verdict,
+                    "condition_source": cond_src,
+                    "patch_note": c.get("patch_note", ""),
+                },
+                assets_by_id.get(c["asset_id"], {}),
+                disposition,
+                exposure,
+            )
             matches.append(
                 {
                     "ref": b["ref"],
+                    "advisory_kind": "ADV" if str(b["ref"]).startswith("ADV-") else "CVE",
                     "title": b.get("title") or b.get("kev_title") or b.get("nvd_title") or b["ref"],
                     "cvss": b.get("cvss"),
+                    "cvss_detail": cvss,
+                    "severity": cvss["severity"],
+                    "severityLabel": cvss["severityLabel"],
                     "kev_date": b.get("kev_date"),
                     "epss": b.get("epss"),
+                    "epss_date": b.get("epss_date"),
                     "asset_id": c["asset_id"],
                     "project": c["project"],
                     "target": c["target"],
@@ -420,14 +618,20 @@ def evaluate(db, project="", asset_id=""):
                     "matched_reasons": matched_reasons,
                     "excluded_reasons": excluded_reasons,
                     "unknown_reasons": unknown_reasons,
+                    "priority": priority,
+                    "owner": priority["factors"]["owner"],
+                    "disposition": (disposition or {}).get("state", ""),
+                    "patch_note": c.get("patch_note", ""),
                 }
             )
 
+    matches.sort(key=lambda m: (-m["priority"]["score"], m["ref"], m["component"]))
     assets_with_sbom = len({c["asset_id"] for c in comps})
     eco_counts = {}
     for c in comps:
         ek = _norm_ecosystem(c.get("ecosystem", "")) or "other"
         eco_counts[ek] = eco_counts.get(ek, 0) + 1
+    custom = intel_explain.custom_findings(db, project, asset_id)
     summary = {
         "totalBulletins": total_bulletins,
         "totalAssets": len(assets),
@@ -440,6 +644,23 @@ def evaluate(db, project="", asset_id=""):
         "excludedCount": sum(1 for m in matches if m["verdict"] == "excluded"),
         "unknownCount": sum(1 for m in matches if m["verdict"] == "unknown"),
         "confirmedExposureCount": confirmed_exp,
+        "unratedCount": sum(1 for m in matches if not m["cvss_detail"]["rated"]),
+        "kevCount": sum(1 for m in matches if m.get("kev_date")),
+        "advisoriesWithoutCve": len({m["ref"] for m in matches if m["advisory_kind"] == "ADV"}),
+        "customPolicyFindings": len(custom),
         "ecosystemBreakdown": eco_counts,
     }
-    return {"components": comps, "matches": matches[:200], "summary": summary}
+    result = {
+        "components": comps,
+        "matches": matches[:200],
+        "customFindings": custom,
+        "summary": summary,
+    }
+    result["explanation"] = intel_explain.explanation(
+        db, project, asset_id, result, matches, comps, assets
+    )
+    result["diff"] = intel_explain.apply_snapshot(
+        db, project, asset_id, {"matches": matches, "summary": summary}, persist=persist
+    )
+    result["snapshot"] = {"persisted": bool(persist), "scope": {"project": project or "", "asset": asset_id or ""}}
+    return result

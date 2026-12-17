@@ -61,8 +61,9 @@ function feedLabels(sync) {
 async function intelPage() {
   titleActions(
     link("分层扫描", "secIntel") +
+      link("可解释匹配", "deliveryOpen", "intel") +
       link("报告接入", "findings") +
-      (me.role === "admin" ? btn("组合验证", "v3LabSelect") : "") +
+      (me.role === "admin" ? btn("一键核验所选", "secReviewSelected") + link("隔离报告", "v3LabSelect") : "") +
       (me.role === "admin" ? btn("同步设置", "intelSettings") : "") +
       (intelEdit() ? btn(icon(7, 16) + " 登记预警", "intelAdd", "", "primary") : ""),
   );
@@ -161,10 +162,13 @@ function intelBody(d) {
           tk,
           intelQuery.tag === tk ? "chosen" : "",
         ),
-      first = chips.filter(([k], i) => i < 12 || k === intelQuery.tag),
-      more = chips.filter((x) => !first.includes(x));
+      used = chips.filter(([k]) => counts[k] || k === intelQuery.tag),
+      first = used.filter(([k], i) => i < 12 || k === intelQuery.tag),
+      more = used.filter((x) => !first.includes(x)),
+      // Nothing to count or browse until the library holds its first entry.
+      stocked = s.total > 0 || intelQuery.layer || intelQuery.tag;
     return (
-      '<div class="cards">' +
+      (stocked ? '<div class="cards">' +
       card(
         "筛选结果",
         stats.total,
@@ -175,7 +179,7 @@ function intelBody(d) {
       card("零日预警", stats.zero, "按公告人工标记", 2, "amber") +
       card("已知在野利用", stats.kev, "CISA KEV 收录", 3, "red") +
       card("待处置条目", stats.affected, "存在未关闭的资产风险", 8, "blue") +
-      "</div>" +
+      "</div>" : "") +
       '<div class="info line"><div class="actions">' +
       feedLabels(s) +
       "</div><span>" +
@@ -196,7 +200,7 @@ function intelBody(d) {
           tm(archive.floor) +
           "</p>"
         : "") +
-      tabsBar(Object.entries(intelTabs), intelQuery.tab, "intelTab") +
+      (stocked ? tabsBar(Object.entries(intelTabs), intelQuery.tab, "intelTab") +
       panel(
         "安全分层导航",
         '<div class="chips pad">' +
@@ -234,7 +238,7 @@ function intelBody(d) {
               "primary",
             )
           : "",
-      ) +
+      ) : "") +
       panel(
         "情报清单　<small>" + d.total + " 条</small>",
         '<form id="intelFilters" class="filters"><select aria-label="项目" name="project"><option value="">全部项目</option>' +
@@ -444,7 +448,7 @@ async function showIntel(ref) {
         ? source("https://nvd.nist.gov/vuln/detail/" + a.ref, "NVD")
         : "") +
       (me.role === "admin" && !a.withdrawn && /^CVE-\d{4}-\d{4,}$/.test(a.ref)
-        ? btn("验证证据","v3LabSingle",a.ref) : "") +
+        ? btn("一键核验","secReviewCve",a.ref) + link("隔离报告","v3LabSingle",a.ref) : "") +
       (intelEdit() ? link("编辑公告", "intelEdit") : "") +
       "</div>" +
       "<h3>" +
@@ -591,18 +595,24 @@ async function intelAction(action, id) {
     const m = (intelSnapshot.sbom?.matches || [])[+id];
     if (!m) return;
     return modal(
-      "匹配依据 · " + m.ref + " / " + m.component,
-      "<p><b>目标：</b>" +
+      "漏洞风险 · " + m.ref,
+      '<p><b>风险等级：</b>' +
+        sbomSevBadge(m) +
+        "</p><p><b>这是什么漏洞：</b>" +
+        esc(m.title || m.ref) +
+        "</p><p><b>受影响组件：</b>" +
+        esc(m.component + " " + m.actual_version) +
+        "</p><p><b>如何处置：</b>" +
+        esc(sbomFix(m)) +
+        "</p><p><b>目标：</b>" +
         esc(m.project + " · " + m.target) +
-        "</p><p><b>实际版本：</b>" +
-        esc(m.actual_version) +
-        "　<b>公告条件：</b>" +
+        "</p><hr><h3>技术判定依据</h3><p><b>公告条件：</b>" +
         esc(m.advisory_condition) +
-        "</p><h3>满足项</h3><p>" +
+        "</p><h4>满足项</h4><p>" +
         esc(m.matched_reasons.join("；") || "无") +
-        "</p><h3>排除项</h3><p>" +
+        "</p><h4>排除项</h4><p>" +
         esc(m.excluded_reasons.join("；") || "无") +
-        "</p><h3>未知项 / 缺口</h3><p>" +
+        "</p><h4>未知项 / 缺口</h4><p>" +
         esc(m.unknown_reasons.join("；") || "无") +
         "</p>",
     );
@@ -616,6 +626,22 @@ async function intelAction(action, id) {
   if (action === "intelPage") intelQuery.page = +id;
   await intelPage();
 }
+const SBOM_SEV_COLOR = { critical: "red", high: "red", medium: "amber", low: "blue", none: "", unknown: "" };
+// 风险等级徽标：严重度 + 在野利用/利用概率，小白一眼看懂“有多严重”
+function sbomSevBadge(m) {
+  let out = badge(m.severityLabel || m.severity || "未知", SBOM_SEV_COLOR[m.severity] || "amber");
+  if (m.kev_date) out += " " + badge("已知在野利用", "red");
+  else if (m.epss != null && m.epss >= 0.1) out += ' <span class="muted">利用概率 ' + Math.round(m.epss * 100) + "%</span>";
+  return out;
+}
+// 把“公告条件”翻译成一句处置建议
+function sbomFix(m) {
+  const c = m.advisory_condition || "";
+  const mm = c.match(/修复版本\s*([\d.]+)/);
+  if (mm) return "升级到 " + mm[1] + " 及以上";
+  if (/^\s*</.test(c)) return "升级到 " + c.replace(/^\s*<\s*/, "≥ ").replace(/\s*\(.*\)$/, "") + " 及以上";
+  return "参见公告修复建议";
+}
 function sbomPanel(d) {
   const sbom = d.sbom || { components: [], matches: [], summary: {} };
   const sm = sbom.summary || {};
@@ -628,18 +654,16 @@ function sbomPanel(d) {
     "</div>" +
     (sbom.matches.length
       ? table(
-          ["资产 / 组件", "实际版本", "公告条件", "匹配结论", "满足 / 排除 / 未知依据", "操作"],
+          ["资产 / 组件", "风险等级", "漏洞说明 (CVE)", "当前版本 → 处置", "结论", "操作"],
           sbom.matches.map((m, i) => [
-            esc(m.project + " · " + m.component) + "<br>" + esc(m.ref),
-            esc(m.actual_version),
-            esc(m.advisory_condition),
+            esc(m.project + " · " + m.component),
+            sbomSevBadge(m),
+            esc(m.ref) + '<br><span class="muted">' + esc(m.title || "") + "</span>",
+            esc(m.actual_version) + " → <b>" + esc(sbomFix(m)) + "</b>",
             badge(
-              { affected: "满足受影响条件", excluded: "已排除", unknown: "未知/待核" }[m.verdict] || m.verdict,
+              { affected: "确认受影响", excluded: "已排除", unknown: "待核实" }[m.verdict] || m.verdict,
               m.verdict === "affected" ? "red" : m.verdict === "excluded" ? "green" : "amber",
             ),
-            '<div class="wrap">' +
-              esc([...m.matched_reasons, ...m.excluded_reasons, ...m.unknown_reasons].join(" · ")) +
-              "</div>",
             link("解释明细", "intelSbomDetail", i),
           ]),
         )

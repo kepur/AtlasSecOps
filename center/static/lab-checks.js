@@ -1,9 +1,11 @@
 "use strict";
 // Evidence from an isolated test is compared locally. No scanner is started here.
-const labButton = (id) =>
-  v3Role() === "admin"
-    ? btn("验证证据", "v3LabPreset", id, "primary small")
-    : "";
+function reviewButtons(d, id, single = false) {
+  if (!canReplay()) return "";
+  return btn("一键核验", single ? "secReviewCve" : "secReviewChain", id, "primary small") +
+    (v3Role() === "admin" && labOptions(d).length
+      ? link("隔离报告", single ? "v3LabSingle" : "v3LabPreset", id) : "");
+}
 function labPanel(d) {
   const runs = (d.lab_checks || []).map((r) => [
     "#" + r.id,
@@ -109,7 +111,7 @@ function labForm(d, chain, refs, previous) {
           (o, i) =>
             '<option value="' +
             i +
-            '">' +
+            (options.length === 1 ? '" selected>' : '">') +
             esc([o.authorization_id, o.project, o.target].join(" · ")) +
             "</option>",
         )

@@ -222,6 +222,18 @@
 .layerBox .panel > .actions {
   margin-top: auto;
 }
+.layerStat {
+  margin: -4px 0 6px;
+  padding: 0 20px;
+  font-size: 13px;
+}
+.layerStat b {
+  color: var(--ink, inherit);
+  font-variant-numeric: tabular-nums;
+}
+.amberNote {
+  color: var(--amber);
+}
 .secTags {
   display: flex;
   flex-wrap: wrap;
@@ -397,10 +409,6 @@ summary {
 .reportControls {
   margin: 0 0 var(--gap);
 }
-.reportScope {
-  margin: 0 0 14px;
-  font-size: 13px;
-}
 .periods {
   display: flex;
   padding: 3px;
@@ -420,95 +428,115 @@ summary {
   background: white;
   box-shadow: 0 1px 3px #0928551f;
 }
-.chartGrid,
 .duo {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0 var(--gap);
 }
-.duo {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.chartGrid .panel,
 .duo .panel {
   display: flex;
   flex-direction: column;
 }
-.riskChart {
-  flex-grow: 1;
-  display: flex;
+.kpi {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  white-space: normal;
+  text-align: left;
+  font-weight: 400;
+}
+@media (max-width: 1240px) {
+  .cards:has(> .kpi:nth-child(6)) {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+@media (max-width: 640px) {
+  .cards:has(> .kpi:nth-child(6)) {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.panel > .grid {
+  padding: 0 20px 16px;
+}
+.kpi > span {
+  color: var(--ink-2);
+}
+.kpi b small {
+  font-size: 15px;
+}
+.kpi::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: #cfd8e8;
+}
+.kpi.good::before {
+  background: #3aa87c;
+}
+.kpi.warn::before {
+  background: #e09a22;
+}
+.kpi.bad::before {
+  background: #d8484f;
+}
+.kpi:hover {
+  color: inherit;
+}
+.uptime {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-evenly;
-  gap: 12px;
-  min-height: 190px;
-  padding: 8px 17px 25px;
+  gap: 10px;
 }
-.riskChart > svg {
-  width: 48%;
-  max-width: 180px;
+.uptime svg {
+  width: 168px;
+  height: 22px;
 }
-.riskChart > div {
-  flex: 1;
-  min-width: 110px;
-  max-width: 180px;
+.uptime b {
+  min-width: 52px;
+  font-weight: 500;
 }
-.legend {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 13px 0;
-  font-size: 12px;
-  white-space: nowrap;
+.uptime .none {
+  fill: #dfe5ef;
 }
-.legend b {
-  margin-left: auto;
+.uptime .good,
+.chart .good {
+  fill: #3aa87c;
 }
-.legend span {
-  min-width: 36px;
-  text-align: right;
-  color: var(--ink-3);
+.uptime .some {
+  fill: #e09a22;
 }
-.legend i {
-  width: 8px;
-  height: 8px;
-  border-radius: 3px;
-}
-.legend .high {
-  background: #e45659;
-}
-.legend .medium {
-  background: #efa52d;
-}
-.legend .low {
-  background: #396ce9;
-}
-.legend .unknown {
-  background: #96a3b7;
+.uptime .bad,
+.chart .bad {
+  fill: #d8484f;
 }
 .hbars {
   display: grid;
-  gap: 10px;
-  margin: auto 0;
-  padding: 10px 20px 18px;
+  gap: 2px;
+  padding: 0 12px 14px;
 }
 .hbar {
   display: grid;
-  grid-template-columns: minmax(0, 40%) 1fr auto;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
+  grid-template-columns: minmax(0, 34%) 1fr auto;
+  justify-content: stretch;
+  gap: 10px;
+  padding: 6px 8px;
+  font-size: 13px;
+  font-weight: 400;
+  text-align: left;
+  border-color: transparent;
 }
 .hbar span {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .hbar svg {
   width: 100%;
   height: 9px;
 }
 .hbar b {
-  min-width: 20px;
+  min-width: 28px;
+  font-weight: 500;
   text-align: right;
 }
 .plot {
@@ -587,18 +615,11 @@ summary {
 }
 
 @media (max-width: 1180px) {
-  .chartGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .chartGrid .panel:last-child {
-    grid-column: 1/-1;
-  }
   .layerBox {
     grid-template-columns: 1fr;
   }
 }
 @media (max-width: 760px) {
-  .chartGrid,
   .duo,
   .headerCols {
     grid-template-columns: minmax(0, 1fr);
@@ -639,7 +660,7 @@ summary {
   #tools,
   .reportControls,
   .actions,
-  button:not(.link),
+  button:not(.link, .kpi, .hbar),
   .reportFoot {
     display: none !important;
   }
@@ -675,9 +696,8 @@ summary {
     white-space: normal;
     word-break: break-word;
   }
-  .cards,
-  .chartGrid {
-    grid-template-columns: repeat(2, 1fr);
+  .cards {
+    grid-template-columns: repeat(3, 1fr);
   }
 }
 

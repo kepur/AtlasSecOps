@@ -68,6 +68,12 @@ def bulletin(db, b, actor):
     existing = db.execute("SELECT title FROM intel WHERE ref=?", (ref,)).fetchone()
     if existing and existing[0] and prior != ref:
         raise InputError("此 CVE 已有公告，请在原记录编辑")
+    from atlasec.modules.delivery import intel_explain
+
+    old_row = db.execute(
+        "SELECT * FROM intel WHERE ref=?", (prior or ref,)
+    ).fetchone()
+    before_snapshot = dict(old_row) if old_row else {}
     if prior and prior != ref:
         if existing:
             if db.execute(
@@ -91,6 +97,16 @@ def bulletin(db, b, actor):
         affected_range=excluded.affected_range,fixed_version=excluded.fixed_version""",
         (ref, now(), title, link, int(b.get("zero_day") is True), fix, affected_range, fixed_version),
     )
+    after_row = db.execute("SELECT * FROM intel WHERE ref=?", (ref,)).fetchone()
+    after_snapshot = dict(after_row) if after_row else {}
+    if prior and prior != ref:
+        action = "merged"
+    elif old_row:
+        action = "updated"
+    else:
+        action = "created"
+    if action != "updated" or before_snapshot != after_snapshot:
+        intel_explain.record_history(db, ref, action, before_snapshot, after_snapshot, actor)
     audit(
         db,
         actor,
@@ -284,4 +300,11 @@ def details(db, args):
     )
     if args.get("asset"):
         items = [r for r in items if r["asset_id"] == args.get("asset")]
-    return {"item": layers.labels(db, info)[0], "items": items}
+    from atlasec.modules.delivery import intel_explain
+
+    return {
+        "item": layers.labels(db, info)[0],
+        "items": items,
+        "cvss_detail": intel_explain.cvss_detail(info[0]),
+        "history": intel_explain.history(db, ref),
+    }

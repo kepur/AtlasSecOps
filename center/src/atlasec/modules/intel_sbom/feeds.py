@@ -50,12 +50,37 @@ def plan_archive(db, days):
 
 
 def status(db):
+    feeds = {k: get(db, "feed_" + k, {}) for k in URLS}
+    total = db.execute("SELECT COUNT(*) FROM intel").fetchone()[0]
+    span = db.execute(
+        "SELECT MIN(updated),MAX(updated) FROM intel"
+    ).fetchone()
+    last_success = max((info.get("last", 0) for info in feeds.values()), default=0)
+    failures = [
+        {"feed": name, "errors": info.get("errors", 0), "error": info.get("error", ""),
+         "retry": info.get("retry", 0), "retryIn": max(0, info.get("retry", 0) - now())}
+        for name, info in feeds.items() if info.get("errors", 0) > 0
+    ]
     return {
         "allowed": enabled(),
         "archive": archive_status(db),
-        "total": db.execute("SELECT COUNT(*) FROM intel").fetchone()[0],
+        "total": total,
+        "unique": total,
+        "range": {"from": span[0] or 0, "to": span[1] or 0},
+        "lastSuccess": last_success,
+        "failure": failures[0] if failures else None,
+        "retryProgress": [
+            {"feed": name, "errors": info.get("errors", 0), "retry": info.get("retry", 0),
+             "retryIn": max(0, info.get("retry", 0) - now())}
+            for name, info in feeds.items() if info.get("errors", 0) > 0 or info.get("retry", 0) > now()
+        ],
+        "scoredAt": {
+            "epss": max((info.get("published", "") for name, info in feeds.items() if name == "epss"), default=""),
+            "kev": max((info.get("published", "") for name, info in feeds.items() if name == "kev"), default=""),
+            "nvd": max((info.get("published", "") for name, info in feeds.items() if name == "nvd"), default=""),
+        },
         "auto": get(db, "intel_auto", False),
-        "feeds": {k: get(db, "feed_" + k, {}) for k in URLS},
+        "feeds": feeds,
     }
 
 
@@ -171,19 +196,38 @@ def nvd(raw, start, stop, offset):
     if doc["startIndex"] != offset or end > total or (end < total and not records):
         raise ValueError()
     result = []
+    versions = {"cvssMetricV40": "4.0", "cvssMetricV31": "3.1", "cvssMetricV30": "3.0", "cvssMetricV2": "2.0"}
     for row in records:
         c = row["cve"]
         score = None
+        vector = ""
+        version = ""
+        severity = ""
+        source = ""
         for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
             metrics = c.get("metrics", {}).get(key, [])
             if metrics:
                 metric = next(
                     (m for m in metrics if m.get("type") == "Primary"), metrics[0]
                 )
-                score = float(metric["cvssData"]["baseScore"])
+                data = metric["cvssData"]
+                score = float(data["baseScore"])
                 if not 0 <= score <= 10:
                     raise ValueError()
+                vector = clean(str(data.get("vectorString") or ""), 160)
+                version = clean(str(data.get("version") or versions.get(key, "")), 10)
+                severity = clean(str(data.get("baseSeverity") or metric.get("baseSeverity") or ""), 20)
+                source = clean(str(metric.get("source") or "NVD"), 80)
                 break
+        cpes = []
+        for conf in c.get("configurations") or []:
+            for node in conf.get("nodes") or []:
+                for match in node.get("cpeMatch") or []:
+                    criteria = match.get("criteria")
+                    if isinstance(criteria, str) and criteria not in cpes:
+                        cpes.append(criteria)
+                    if len(cpes) >= 50:
+                        break
         summary = next(
             (x["value"] for x in c.get("descriptions", []) if x["lang"] == "en"), ""
         )
@@ -194,6 +238,11 @@ def nvd(raw, start, stop, offset):
                 c["lastModified"],
                 score,
                 int(c["vulnStatus"] == "Rejected"),
+                vector,
+                version,
+                severity,
+                source,
+                json.dumps(cpes, ensure_ascii=False),
             )
         )
     more = end < total
@@ -302,13 +351,51 @@ def apply(db, name, data, ts):
             [(*r, ts) for r in data],
         )
     elif name == "nvd":
+        from atlasec.modules.delivery import intel_explain
+
+        history = []
+        for r in data:
+            old_row = db.execute(
+                "SELECT withdrawn,cvss,cvss_vector,cvss_version,cvss_source,severity,cpe,affected_range,fixed_version FROM intel WHERE ref=?",
+                (r[0],),
+            ).fetchone()
+            history.append((r[0], old_row, r))
         db.executemany(
-            """INSERT INTO intel(ref,nvd_title,nvd_at,cvss,withdrawn,updated) VALUES(?,?,?,?,?,?)
+            """INSERT INTO intel(ref,nvd_title,nvd_at,cvss,withdrawn,cvss_vector,cvss_version,cvss_source,severity,cpe,updated)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(ref) DO UPDATE SET nvd_title=excluded.nvd_title,nvd_at=excluded.nvd_at,
-           cvss=excluded.cvss,withdrawn=excluded.withdrawn,updated=excluded.updated
+           cvss=excluded.cvss,withdrawn=excluded.withdrawn,cvss_vector=excluded.cvss_vector,
+           cvss_version=excluded.cvss_version,cvss_source=excluded.cvss_source,
+           severity=excluded.severity,cpe=excluded.cpe,updated=excluded.updated
            WHERE nvd_at IS NULL OR nvd_at<excluded.nvd_at""",
-            [(*r, ts) for r in data],
+            [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], ts) for r in data],
         )
+        for ref, old_row, r in history:
+            if not old_row:
+                continue
+            before = {
+                "withdrawn": old_row["withdrawn"],
+                "cvss": old_row["cvss"],
+                "cvssVector": old_row["cvss_vector"],
+                "severity": old_row["severity"],
+                "affectedRange": old_row["affected_range"],
+                "fixedVersion": old_row["fixed_version"],
+            }
+            after = {
+                "withdrawn": r[4],
+                "cvss": r[3],
+                "cvssVector": r[5],
+                "severity": r[7],
+                "affectedRange": old_row["affected_range"],
+                "fixedVersion": old_row["fixed_version"],
+            }
+            action = None
+            if int(old_row["withdrawn"] or 0) != int(r[4]):
+                action = "withdrawn" if r[4] else "reinstated"
+            elif old_row["cvss"] != r[3] or old_row["cvss_vector"] != r[5]:
+                action = "corrected"
+            if action:
+                intel_explain.record_history(db, ref, action, before, after, "feed:nvd")
 
     else:
         db.execute("UPDATE intel SET epss=NULL,epss_date=NULL WHERE epss IS NOT NULL")
@@ -389,6 +476,7 @@ def run(name):
                 last=ts,
                 count=len(data),
                 errors=0,
+                error="",
                 retry=ts + (10 if extra.get("offset") else 60),
                 next=ts + INTERVAL[name],
             )
@@ -398,5 +486,5 @@ def run(name):
         with database(True) as db:
             errors = info.get("errors", 0) + 1
             retry = now() + min(3600, 60 * 2 ** min(6, errors - 1))
-            info.update(running=0, errors=errors, next=retry, retry=retry)
+            info.update(running=0, errors=errors, next=retry, retry=retry, error="同步失败，保留上次有效快照")
             put(db, key, info)

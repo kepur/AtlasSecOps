@@ -15,6 +15,7 @@ HTTPS_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)
 HTTPS_ORIGIN_RE = re.compile(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?")
 TG_TOKEN_RE = re.compile(r"[0-9]+:[a-zA-Z0-9_-]+")
 FIELD_NAME_RE = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+SEVERITY_ORDER = ("info", "low", "medium", "high", "critical")
 
 
 def channel_config(db):
@@ -318,11 +319,24 @@ def webhook_events(db, payload):
 def suppression_config(db):
     saved = get(db, "suppression") or {}
     default_min = max(1, int(os.getenv("REPEAT_SECONDS", "3600")) // 60)
+    push_min = str(saved.get("push_min_severity") or "")
+    if push_min not in SEVERITY_ORDER:
+        push_min = ""
     return {
         "enabled": saved.get("enabled", True) is True,
         "repeat_minutes": int(saved.get("repeat_minutes", default_min)),
         "max_repeats": int(saved.get("max_repeats", 3)),
         "backoff_hours": int(saved.get("backoff_hours", 12)),
+        # Severity routing: only findings at or above this push to channels;
+        # anything below is kept as a backend event only (后台提示). "" = push all.
+        "push_min_severity": push_min,
+        # Alert window (UTC+8 hour of day). start==end means all day.
+        "active_start": int(saved.get("active_start", 0)),
+        "active_end": int(saved.get("active_end", 0)),
+        # Max channel pushes per fingerprint per day. 0 = unlimited.
+        "max_per_day": int(saved.get("max_per_day", 0)),
+        # Critical findings bypass the window and the daily cap (紧急修复).
+        "urgent_bypass": saved.get("urgent_bypass", True) is True,
     }
 
 
@@ -344,11 +358,29 @@ def validate_suppression(payload):
         raise ValueError("长周期退避间隔范围为 1–168 小时")
     if backoff_hours * 60 < repeat_minutes:
         raise ValueError("长周期退避间隔不能小于常规重复间隔")
+    push_min = str(payload.get("push_min_severity") or "")
+    if push_min and push_min not in SEVERITY_ORDER:
+        raise ValueError("推送严重度阈值无效")
+    try:
+        active_start = int(payload.get("active_start", 0))
+        active_end = int(payload.get("active_end", 0))
+        max_per_day = int(payload.get("max_per_day", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("告警时段与每日上限需为整数") from exc
+    if not 0 <= active_start <= 24 or not 0 <= active_end <= 24:
+        raise ValueError("告警时段为 0–24 时")
+    if not 0 <= max_per_day <= 1000:
+        raise ValueError("每日告警上限范围为 0–1000（0 表示不限）")
     return {
         "enabled": enabled,
         "repeat_minutes": repeat_minutes,
         "max_repeats": max_repeats,
         "backoff_hours": backoff_hours,
+        "push_min_severity": push_min,
+        "active_start": active_start,
+        "active_end": active_end,
+        "max_per_day": max_per_day,
+        "urgent_bypass": payload.get("urgent_bypass", True) is True,
     }
 
 
@@ -399,6 +431,62 @@ def suppression_status(db):
     return dict(cfg, active_backoff=active)
 
 
+def _severity_rank(severity):
+    try:
+        return SEVERITY_ORDER.index(str(severity or "").lower())
+    except ValueError:
+        return len(SEVERITY_ORDER)  # unknown severity never below a threshold
+
+
+def _is_urgent(cfg, event):
+    return cfg["urgent_bypass"] and str(event.get("severity") or "").lower() == "critical"
+
+
+def _window_due(cfg, ts=None):
+    """(active_now, due_ts): when a channel push may be sent given the alert window."""
+    ts = ts or now()
+    start, end = cfg["active_start"], cfg["active_end"]
+    if start == end:
+        return True, ts
+    dt = datetime.fromtimestamp(ts, TZ)
+    hour = dt.hour
+    active = start <= hour < end if start < end else (hour >= start or hour < end)
+    if active:
+        return True, ts
+    nxt = dt.replace(hour=start % 24, minute=0, second=0, microsecond=0)
+    if nxt.timestamp() <= ts:
+        nxt += timedelta(days=1)
+    return False, int(nxt.timestamp())
+
+
+def _pushed_today(db, fingerprint):
+    day_start = int(
+        datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    )
+    row = db.execute(
+        "SELECT count(*) n FROM events WHERE fingerprint=? AND status='firing' AND route!='' AND ts>=?",
+        (fingerprint, day_start),
+    ).fetchone()
+    return int(row["n"] or 0)
+
+
+def _route_for(db, sup, e):
+    """Choose channels, then apply severity routing and the daily push cap.
+
+    Firing findings below ``push_min_severity`` are kept as a backend event only
+    (后台提示) with no channel route; critical findings bypass when urgent_bypass.
+    """
+    route = ",".join(choose(db, e))
+    if not route or e.get("status") != "firing" or _is_urgent(sup, e):
+        return route
+    floor = sup["push_min_severity"]
+    if floor and _severity_rank(e.get("severity")) < _severity_rank(floor):
+        return ""
+    if sup["max_per_day"] and _pushed_today(db, e["fingerprint"]) >= sup["max_per_day"]:
+        return ""
+    return route
+
+
 def enqueue(db, events):
     groups = defaultdict(list)
     sup = suppression_config(db)
@@ -409,7 +497,7 @@ def enqueue(db, events):
             "SELECT status,ts,summary,severity,route FROM events WHERE fingerprint=? ORDER BY id DESC LIMIT 1",
             (e["fingerprint"],),
         ).fetchone()
-        route = ",".join(choose(db, e))
+        route = _route_for(db, sup, e)
         if (
             prev
             and prev["status"] == e["status"]
@@ -449,16 +537,47 @@ def enqueue(db, events):
                     "summary",
                     "start",
                     "end",
+                    "lifecycle",
+                    "report_link",
+                    "evidence_status",
                 )
             )
             groups[(group, route)].append((eid, e["target"]))
     for (group, route), items in groups.items():
-        project, category, env, severity, status, summary, start, end = group
-        label = "告警" if status == "firing" else "恢复"
+        (
+            project,
+            category,
+            env,
+            severity,
+            status,
+            summary,
+            start,
+            end,
+            lifecycle,
+            report_link,
+            evidence_status,
+        ) = group
+        # Alert window: defer non-urgent pushes to the next active hour; critical
+        # findings go out immediately (紧急修复).
+        if sup["urgent_bypass"] and severity == "critical":
+            due = now()
+        else:
+            _, due = _window_due(sup)
+        label = {
+            "first_seen": "首次发现",
+            "escalated": "风险升级",
+            "ongoing": "持续异常",
+            "relapse": "复发",
+            "recovered": "恢复",
+        }.get(lifecycle or "") or ("告警" if status == "firing" else "恢复")
         time_info = (f"\n开始时间：{start}" if start else "") + (
             f"\n结束时间：{end}" if end else ""
         )
         msg = f"告警通知 · {label}\n项目：{project} / {env or '—'}\n分类：{category} · {severity}\n描述：{summary}{time_info}\n实例数：{len(items)}\n"
+        if report_link:
+            msg += f"\n报告链接：{report_link}"
+        if evidence_status:
+            msg += f"\n证据状态：{evidence_status}"
         msg += "\n".join(target for _, target in items)
         limit = max(200, min(4000, int(os.getenv("MESSAGE_LIMIT", "800"))))
         while msg:
@@ -472,8 +591,49 @@ def enqueue(db, events):
                 db.execute(
                     """INSERT INTO outbox(event_id,channel,body,state,tries,due,live)
                    VALUES(?,?,?,'pending',0,?,?)""",
-                    (items[0][0], c, chunk, now(), int(os.getenv("ATLAS_LIVE") == "1")),
+                    (items[0][0], c, chunk, due, int(os.getenv("ATLAS_LIVE") == "1")),
                 )
+
+
+def alert_candidate(
+    db,
+    *,
+    source,
+    project,
+    target,
+    category,
+    fingerprint,
+    summary,
+    severity="high",
+    env="",
+):
+    """Raise an alert for a scan hit (combo / CVE probe / real-link).
+
+    Hits are candidate evidence pending human review (§6), so the summary says so
+    and the default severity is ``high``; the push policy (severity routing, alert
+    window, daily cap, urgent bypass) then decides whether it reaches a channel or
+    stays a backend-only notice. Alerting must never break a scan, so every failure
+    is swallowed.
+    """
+    try:
+        enqueue(
+            db,
+            [
+                {
+                    "source": source,
+                    "fingerprint": fingerprint,
+                    "project": project or "",
+                    "category": category,
+                    "env": env or "",
+                    "severity": severity,
+                    "target": target or "",
+                    "status": "firing",
+                    "summary": summary,
+                }
+            ],
+        )
+    except Exception:  # noqa: BLE001 - alerting must never interrupt a scan
+        pass
 
 
 def send(c, message, cfg=None):

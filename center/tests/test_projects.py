@@ -181,7 +181,10 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual([(r["id"], r["good"], r["n"]) for r in report["uptime"]], [(key, 1, 1)])
         self.assertEqual(report["strip"]["rows"][key][0][1:3], [1, 1])
         self.assertFalse(report["failures"])
-        self.assertEqual([r["uri"] for r in report["requests"]["items"]], ["/version.txt"])
+        # It worked, so it is on record without being listed as a problem.
+        self.assertFalse(report["requests"]["items"])
+        kept = self.c.get("/api/requests?view=all").json["items"]
+        self.assertEqual([r["uri"] for r in kept], ["/version.txt"])
         with database(True) as db:
             for _ in range(2):
                 checks.evaluate(db, key, a, dict(row, status=503, ok=0))
