@@ -65,6 +65,7 @@ services:
     environment:
       <<: *settings
       PROM_TOKEN: "${PROM_TOKEN:-}"
+    restart: unless-stopped
     command: ["python","worker.py"]
     depends_on:
       init:

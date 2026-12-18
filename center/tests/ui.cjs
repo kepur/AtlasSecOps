@@ -203,9 +203,9 @@ const submit = (s) =>
   await until(() => $("#list").textContent.includes("new-project"));
   assert.deepEqual(
     Array.from(d.querySelectorAll("nav [data-do=page]"), (n) => +n.dataset.id),
-    [0, 1, 3, 9, 10, 8, 6, 13, 14],
+    [0, 1, 3, 9, 14, 8, 6, 13],
   );
-  for (const i of [0, 1, 3, 6, 8, 9, 10, 13]) {
+  for (const i of [0, 1, 3, 6, 8, 9, 13]) {
     click("page", i);
     await until(() => settled() && $("#content .panel, #content .empty"));
   }
@@ -214,8 +214,10 @@ const submit = (s) =>
   await until(() => $("#targets"));
   assert.equal($("#reportBody .subtabs"), null);
   assert.doesNotMatch($("#content").textContent, /业务流量|吞吐量|请求链路/);
-  click("page", 10);
+  // 接口与防伪造(10) 已并入交付与探测(14)：不再是独立导航项，经页内分段开关或书签到达。
+  visit("client-ip");
   await until(() => settled() && $("#requestRows"));
+  assert.ok($('#content [data-do=page][data-id="14"]'), "接口与防伪造页应有切回交付与探测的分段开关");
   assert.equal($("[data-do=secTab][data-id=trials], [data-do=secTab][data-id=lab]"), null);
   for (const [old, now] of [
     ["certificates", "#overview"],
@@ -483,6 +485,10 @@ const submit = (s) =>
   click("secLogView", "issues");
   await until(() => $("#requestRows .chosen").dataset.id === "issues");
   click("page", 9);
+  await until(() => settled() && $("[data-do=secOpenProject]"));
+  click("secOpenProject", "项目甲");
+  await until(() => settled() && $("[data-do=secOpenTarget]"));
+  click("secOpenTarget");
   await until(() => settled() && $(".layerBox"));
   click("secCatalog", "web");
   await until(() => settled() && $("#intelFilters") && $(".intelBrief"));
@@ -749,7 +755,7 @@ const submit = (s) =>
   );
 })()
   .catch((e) => {
-    console.error(e);
+    console.error(e && e.stack ? e.stack : e);
     process.exitCode = 1;
   })
   .finally(() => {

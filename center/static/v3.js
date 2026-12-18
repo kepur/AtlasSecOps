@@ -61,6 +61,21 @@ const v3Json = (text, label) => {
     throw Error(label + " 必须是合法 JSON 对象");
   }
 };
+function v3ProjectField(selected, required = true) {
+  const names = projectChoices();
+  const current = names.includes(selected) ? selected : names[0] || "";
+  const empty = names.length
+    ? options(names, current)
+    : '<option value="">还没有项目，请先到「项目与域名」建立</option>';
+  return (
+    '<label>项目<select name="project"' +
+    (required ? " required" : "") +
+    ">" +
+    (required ? "" : '<option value="">不限项目</option>') +
+    empty +
+    "</select></label>"
+  );
+}
 const v3Lines = (text) =>
   String(text || "")
     .split(/[\n,，]+/)
@@ -72,7 +87,9 @@ function v3AuthTable(d) {
     esc(a.id),
     esc(a.project),
     v3Badge(a.environment),
-    '<div class="riskText">' + esc((a.targets || []).join(", ")) + "</div>",
+    (a.targets || []).join(",") === "*"
+      ? "整个项目"
+      : '<div class="riskText">' + esc((a.targets || []).join(", ")) + "</div>",
     esc(a.written_ref),
     esc(a.approved_by),
     tm(a.expires_at),
@@ -80,7 +97,7 @@ function v3AuthTable(d) {
   ]);
   const body = rows.length
     ? table(["授权编号", "项目", "环境", "白名单", "书面依据", "审批人", "到期", "操作"], rows)
-    : '<p class="note">暂无生效授权。未取得书面授权与目标白名单的域名不可创建主动 Campaign。</p>';
+    : '<p class="note">暂无生效授权。授权按项目生效，覆盖该项目里已登记的全部域名。</p>';
   return panel(
     "授权台账与分级门禁（L1 导入 / L2 授权探测 / L3 靶场复现）",
     body,
@@ -309,10 +326,12 @@ function v3CvePanel(d) {
     '<p class="note">已收录 ' +
       esc(cve.count ?? items.length) +
       " 条 CVE，完整性校验 " +
-      (integrity.ok ? badge("通过", "green") : badge("异常: " + (integrity.errors || []).join("; "), "red")) +
-      "。一键核验自动匹配生效授权，批量读取已有证据，未匹配的资产会列明原因。</p>" +
+      (integrity.ok ? badge("索引可读", "green") : badge("索引异常", "red")) +
+      "。整库不再在这一页逐条展开。</p>" +
       (d.chain_errors || []).map(e=>'<p class="info danger">已跳过无效组合 '+esc(e)+'</p>').join("") +
-      table(["CVE", "标题/组件", "门禁", "验证级别", "PoC", "目录完整性", "探测载荷", "操作"], rows) +
+      (rows.length
+        ? table(["CVE", "标题/组件", "门禁", "验证级别", "PoC", "目录完整性", "探测载荷", "操作"], rows)
+        : '<p class="note">复现库 ' + esc(cve.count ?? 0) + " 条。打开本页不再扫描和渲染全部 CVE，页面可以正常进入。</p>") +
       v3CveCoveragePanel() +
       v3CvePayloadPanel() +
       "<h3 class=\"inset\">组合链（离线证据回放）</h3>" +
@@ -381,11 +400,11 @@ function v3CveCoveragePanel() {
   const buttons =
     (canManage ? btn("导入 Nuclei 模板", "v3CveImportOpen", "", "primary") + " " : "") +
     (canManage && drafts.length ? btn("一键批量核准草稿", "v3CveApproveAll", "") + " " : "") +
-    (canManage ? btn("一键项目白帽探测", "v3CveSweep", "", "primary") + " " : "") +
+    (canManage ? btn("CVE全量", "v3CveSweep", "", "primary") + " " : "") +
     btn("加载覆盖率与草稿", "v3CveCoverage", "");
   return (
     '<div class="pad"><h3>Nuclei 模板复用（人工复核 + 靶场回归）</h3>' +
-    '<p class="note">复用已核验的开源 Nuclei 模板：只接受只读 GET/HEAD/OPTIONS、无 OOB 回调、无攻击载荷列表的模板；AI 与代码不自动生成利用 payload，不为凑数造脚本。<b>一键批量核准</b>把只读检测草稿经人工确认后批量写入复现库，<b>一键项目白帽探测</b>再按项目把已核准 CVE 分布探测（基础即时 + CVE 白帽 6–72h），命中进复核队列并按严重度告警。</p>' +
+    '<p class="note">复用已核验的开源 Nuclei 模板：只接受只读 GET/HEAD/OPTIONS、无 OOB 回调、无攻击载荷列表的模板；AI 与代码不自动生成利用 payload，不为凑数造脚本。<b>一键批量核准</b>把只读检测草稿经人工确认后批量写入复现库，<b>CVE全量</b>按项目把已核准 CVE 分布探测，不附带基础检查。白帽交叉在分层扫描的项目页单独发起。</p>' +
     v3SweepStatus() +
     buttons +
     "</div>" +
@@ -787,7 +806,9 @@ async function v3Action(action, id) {
       "登记授权台账",
       '<div class="grid"><label>授权编号<input name="id" required pattern="[A-Za-z0-9][A-Za-z0-9_.:-]{1,63}" value="AUTH-' +
         Date.now().toString(36).toUpperCase() +
-        '"></label><label>项目<input name="project" required maxlength="100"></label><label>环境<select name="environment"><option value="production">production</option><option value="staging">staging</option><option value="lab">lab</option></select></label><label>审批人（不得与登记人相同）<input name="approved_by" required></label><label>书面授权依据<input name="written_ref" required placeholder="合同/工单/邮件编号"></label><label>有效天数<input name="days" type="number" min="1" max="366" value="30" required></label><label class="full">目标白名单（逗号或换行，支持 *.example.org）<textarea name="targets" required placeholder="shop.example.org"></textarea></label></div>',
+        '"></label>' +
+        v3ProjectField(secProject) +
+        '<label>环境<select name="environment"><option value="production">production</option><option value="staging">staging</option><option value="lab">lab</option></select></label><label>审批人（不得与登记人相同）<input name="approved_by" required></label><label>书面授权依据<input name="written_ref" required placeholder="合同/工单/邮件编号"></label><label>有效天数<input name="days" type="number" min="1" max="366" value="30" required></label></div><p class="note">按项目授权，覆盖这个项目里已经登记的全部域名，不用再逐个填写域名。</p>',
       "登记",
       async (v) => {
         const item = await api("authorizations", {
@@ -796,7 +817,7 @@ async function v3Action(action, id) {
           environment: v.environment,
           approved_by: v.approved_by.trim(),
           written_ref: v.written_ref.trim(),
-          targets: v3Lines(v.targets),
+          project_scope: true,
           expires_at: Math.floor(Date.now() / 1000) + Math.max(1, Math.min(366, +v.days || 30)) * 86400,
         });
         dlg.close();
@@ -815,9 +836,9 @@ async function v3Action(action, id) {
   if (action === "v3RunRecon") {
     return modal(
       "多级接口发现规划",
-      '<div class="grid"><label>项目<input name="project" required value="' +
-        esc(secProject || "") +
-        '"></label><label>目标域名<input name="target" required placeholder="shop.example.org"></label><label>最大层级<select name="max_level"><option value="1">L1</option><option value="2">L2</option><option value="3">L3</option></select></label><label class="full">观测分类（可选 JSON 数组，仅离线分类，不发请求）<textarea name="observations" placeholder=\'[{"path":"/api/","response":{"status":200,"length":20,"content_type":"application/json","body_hash":"x"}}]\'></textarea></label></div>',
+      '<div class="grid">' +
+      v3ProjectField(secProject) +
+      '<label>目标域名<input name="target" required placeholder="shop.example.org"></label><label>最大层级<select name="max_level"><option value="1">L1</option><option value="2">L2</option><option value="3">L3</option></select></label><label class="full">观测分类（可选 JSON 数组，仅离线分类，不发请求）<textarea name="observations" placeholder=\'[{"path":"/api/","response":{"status":200,"length":20,"content_type":"application/json","body_hash":"x"}}]\'></textarea></label></div>',
       "生成规划",
       async (v) => {
         const payload = { project: v.project.trim(), target: v.target.trim(), max_level: +v.max_level };
@@ -864,7 +885,7 @@ async function v3Action(action, id) {
       .join("");
     return modal(
       "创建完整 Campaign",
-      '<div class="grid"><label>项目<input name="project" required></label><label>目标域名<input name="target" required></label><label class="full">授权台账<select name="authorization_id" required>' +
+      '<div class="grid">' + v3ProjectField(secProject) + '<label>目标域名<input name="target" required></label><label class="full">授权台账<select name="authorization_id" required>' +
         (auths || '<option value="">（无生效授权，请先登记）</option>') +
         '</select></label><label class="full">能力（逗号分隔：recon, fingerprint, xff_boundary, cdn_origin, cve_detect, web_audit, api_lab）<input name="capabilities" value="recon"></label><label>最大请求数<input name="max_requests" type="number" min="1" max="100000" value="120"></label><label>WAF 拦截即停<select name="waf_block_stop"><option value="true">是</option><option value="false">否</option></select></label></div>',
       "创建",
@@ -908,7 +929,7 @@ async function v3Action(action, id) {
   if (action === "v3NewDraft") {
     return modal(
       "新建配置发布草稿",
-      '<div class="grid"><label>类型<select name="kind"><option value="config">config（完整资产配置快照）</option><option value="policy">policy</option></select></label><label>项目（可留空）<input name="project" maxlength="100"></label><label class="full">快照内容 JSON 对象<textarea name="body" rows="6" required>{}</textarea></label><label class="full">备注<input name="note" maxlength="300"></label></div>',
+      '<div class="grid"><label>类型<select name="kind"><option value="config">config（完整资产配置快照）</option><option value="policy">policy</option></select></label>' + v3ProjectField("", false) + '<label class="full">快照内容 JSON 对象<textarea name="body" rows="6" required>{}</textarea></label><label class="full">备注<input name="note" maxlength="300"></label></div>',
       "保存草稿",
       async (v) => {
         const item = await api("config-releases", {
@@ -937,7 +958,7 @@ async function v3Action(action, id) {
   if (action === "v3AiConfig") {
     return modal(
       "配置 AI 辅助（默认关闭）",
-      '<div class="grid"><label>项目<input name="project" required></label><label>提供方<select name="provider"><option value="openai_compatible">openai_compatible</option><option value="azure_openai">azure_openai</option><option value="anthropic_compatible">anthropic_compatible</option><option value="local">local</option></select></label><label class="full">Base URL<input name="base_url" placeholder="https://api.example.com/v1"></label><label>模型<input name="model"></label><label>API Key（写专用，留空保持不变，__clear__ 清除）<input name="api_key" autocomplete="off"></label><label>允许外网<select name="allow_external"><option value="false">否（仅本机端点）</option><option value="true">是（HTTPS）</option></select></label><label>启用<select name="enabled"><option value="false">关闭</option><option value="true">启用</option></select></label><label>Token 预算<input name="budget_tokens" type="number" min="0" max="2000000" value="0"></label></div>',
+      '<div class="grid">' + v3ProjectField() + '<label>提供方<select name="provider"><option value="openai_compatible">openai_compatible</option><option value="azure_openai">azure_openai</option><option value="anthropic_compatible">anthropic_compatible</option><option value="local">local</option></select></label><label class="full">Base URL<input name="base_url" placeholder="https://api.example.com/v1"></label><label>模型<input name="model"></label><label>API Key（写专用，留空保持不变，__clear__ 清除）<input name="api_key" autocomplete="off"></label><label>允许外网<select name="allow_external"><option value="false">否（仅本机端点）</option><option value="true">是（HTTPS）</option></select></label><label>启用<select name="enabled"><option value="false">关闭</option><option value="true">启用</option></select></label><label>Token 预算<input name="budget_tokens" type="number" min="0" max="2000000" value="0"></label></div>',
       "保存",
       async (v) => {
         await api("ai/config", {
@@ -1138,8 +1159,8 @@ async function v3Action(action, id) {
   }
   if (action === "v3CveSweep" && ["admin", "security_analyst"].includes(role)) {
     modal(
-      "一键项目白帽探测（基础即时 + CVE 白帽 6–72h）",
-      '<div class="grid"><label class="full">项目<input name="project" required maxlength="100" placeholder="项目名称"></label><label>分布窗口（小时，6–72）<input name="window_hours" type="number" min="6" max="72" value="24"></label></div><p class="note">按项目一键启动：立即对已授权域名跑基础暴露扫描（Tier1），并把每个 SBOM 命中、<b>已核准</b>的 CVE 作为只读 L2 检测载荷在窗口内分布探测（Tier2）。仅覆盖已核准载荷（未复核草稿不探测），命中进复核队列并按严重度告警。深度组合（Tier3）仍用组合扫描按周进行。</p>',
+      "CVE 全量扫描",
+      '<div class="grid">' + v3ProjectField(secProject) + '<label>分布窗口（小时，1–72）<input name="window_hours" type="number" min="1" max="72" value="24"></label></div><p class="note">只排已核准 CVE 的只读检测，不跑基础检查，也不跑白帽交叉。未复核草稿不探测。命中进复核队列，只作为候选。</p>',
       "启动一键探测",
       async (v) => {
         const res = await api("cve-poc/sweep", {
@@ -1149,7 +1170,7 @@ async function v3Action(action, id) {
         dlg.close();
         await v3LoadCveCoverage();
         await v3Refresh(
-          "已启动：项目 " + res.project + "，授权域名 " + res.assets + " 个，排程 CVE 探测 " + res.tasks + " 个（基础扫描 " + res.baseline_enqueued + " 个，窗口 " + res.window_hours + "h）",
+          "已启动 CVE 全量：项目 " + res.project + "，授权域名 " + res.assets + " 个，排程 " + res.tasks + " 个（窗口 " + res.window_hours + "h，不含基础检查）",
         );
       },
     );
@@ -1158,7 +1179,7 @@ async function v3Action(action, id) {
   if (action === "v3CveSweepStop" && ["admin", "security_analyst"].includes(role)) {
     await api("cve-poc/sweep/stop", { sweep_id: +id });
     await v3LoadCveCoverage();
-    return v3Refresh("已停止该项目的白帽探测");
+    return v3Refresh("已停止该项目的 CVE 全量");
   }
   if (action === "v3CvePayloads") {
     const data = await api("cve-poc/payloads?cve_id=" + encodeURIComponent(id));
@@ -1171,7 +1192,7 @@ async function v3Action(action, id) {
       "生成 CVE 探测载荷计划（L2 授权探测，非破坏）",
       '<div class="grid"><label>CVE<input name="cve_id" required value="' +
         esc(id || v3State.cvePayloads?.cve || "") +
-        '"></label><label>授权编号<input name="authorization_id" required placeholder="AUTH-..."></label><label>目标域名<input name="target" required placeholder="shop.example.org"></label><label>项目（可空）<input name="project"></label><label>关联资产 ID（可空）<input name="asset_id"></label></div><p class="note">仅生成计划并渲染对应载荷；执行前会再次校验 L2 授权台账与目标白名单。</p>',
+        '"></label><label>授权编号<input name="authorization_id" required placeholder="AUTH-..."></label><label>目标域名<input name="target" required placeholder="shop.example.org"></label>' + v3ProjectField("", false) + '<label>关联资产 ID（可空）<input name="asset_id"></label></div><p class="note">仅生成计划并渲染对应载荷；执行前会再次校验 L2 授权台账与目标白名单。</p>',
       "生成计划",
       async (v) => {
         const plan = await api("cve-poc/probe/plan", {
@@ -1219,7 +1240,7 @@ async function v3Action(action, id) {
   if (action === "v3BatchRun" && ["admin", "security_analyst"].includes(role)) {
     modal(
       "项目批量真实链路核验（IP-10）",
-      '<div class="grid"><label>项目<input name="project" required placeholder="项目名称"></label><label>仅预览计划<select name="dry_run"><option value="false">否（发送真实探测）</option><option value="true">是（不发送请求）</option></select></label><label>每域名节点数<input name="edges_per_domain" type="number" min="1" max="8" value="1"></label><label>单批域名上限<input name="limit" type="number" min="1" max="100" value="50"></label><label>单批请求预算<input name="max_total_requests" type="number" min="1" max="1000" value="200"></label><label>路径<input name="path" value="/"></label></div><p class="note">仅对项目内已授权域名发起；节点必须属于官方 CDN 地址池；绑定目标 Host/SNI，仅 GET，不跟随重定向，遇内网地址即停。解析归属、历史日志和离线回放不计入真实链路验证。</p>',
+      '<div class="grid">' + v3ProjectField(secProject) + '<label>仅预览计划<select name="dry_run"><option value="false">否（发送真实探测）</option><option value="true">是（不发送请求）</option></select></label><label>每域名节点数<input name="edges_per_domain" type="number" min="1" max="8" value="1"></label><label>单批域名上限<input name="limit" type="number" min="1" max="100" value="50"></label><label>单批请求预算<input name="max_total_requests" type="number" min="1" max="1000" value="200"></label><label>路径<input name="path" value="/"></label></div><p class="note">仅对项目内已授权域名发起；节点必须属于官方 CDN 地址池；绑定目标 Host/SNI，仅 GET，不跟随重定向，遇内网地址即停。解析归属、历史日志和离线回放不计入真实链路验证。</p>',
       "开始核验",
       async (v) => {
         const payload = {

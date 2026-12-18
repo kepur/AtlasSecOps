@@ -27,7 +27,7 @@ from atlasec.modules.delivery import ops as delivery_ops
 from atlasec.scanners import cve_probe, cve_sweep
 from atlasec.scanners import importer as findings_queue
 
-WINDOW_MIN, WINDOW_MAX, WINDOW_DEFAULT = 24, 168, 168  # hours; Tier3 weekly default
+WINDOW_MIN, WINDOW_MAX, WINDOW_DEFAULT = 1, 168, 168  # hours; Tier3 weekly default（可自定义缩短至 1h）
 DEPTH_MIN, DEPTH_MAX, DEPTH_DEFAULT = 2, 4, 2  # how many layers one combination spans
 MAX_PER_LAYER = 40  # cap CVEs taken per layer before combining (keeps N×M bounded)
 MAX_TASKS = 500  # safety cap on scheduled combinations per sweep
@@ -298,6 +298,7 @@ def run(task):
     task_id = task["id"]
     cve_ids = [c for c in str(task["cve_ids"]).split(",") if c]
     layers = [L for L in str(task["layers"]).split(",") if L]
+    layer_label = " × ".join(LAYER_NAMES.get(L, L).split(" · ")[0] for L in layers) or "跨层"
     observed_members, state, err, reachable = 0, "done", "", 0
     hit_cves = []
     try:
@@ -319,6 +320,13 @@ def run(task):
                                 "authorization_id": auth_id,
                                 "project": task["project"],
                                 "asset_id": task["asset_id"],
+                                "log_kind": "combo",
+                                "log_scan_id": task["sweep_id"],
+                                "log_combo": {
+                                    "name": "深度跨层组合",
+                                    "layers_label": layer_label,
+                                    "cve_ids": cve_ids,
+                                },
                             },
                         )
                         if int(res.get("observed") or 0) > 0:

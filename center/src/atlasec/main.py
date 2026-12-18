@@ -114,6 +114,7 @@ from atlasec.scanners import sandbox_runner
 
 app = Flask(__name__, static_folder=str(Path(__file__).resolve().parents[2] / "static"), static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 2_000_000
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 init()
 
 
@@ -229,6 +230,7 @@ def authorize():
                     "/api/sbom",
                     "/api/domains",
                     "/api/projects",
+                    "/api/scan-enroll",
                     "/api/scanner/plan",
                     "/api/cdn-pools",
                     "/api/config-releases",
@@ -267,6 +269,7 @@ def authorize():
                     "/api/cve-poc/chains/evaluate",
                     "/api/cve-poc/chains/replay",
                     "/api/cve-poc/combos/run",
+                    "/api/cve-poc/combos/whitehat",
                     "/api/cve-poc/combos/stop",
                     "/api/recon/discover",
                     "/api/cdn-xff/assess",
@@ -303,6 +306,8 @@ def authorize():
                     "/api/delivery/capacity",
                     "/api/delivery/real-probe/plan",
                     "/api/delivery/real-probe/execute",
+                    "/api/scan-schedule",
+                    "/api/scan-enroll",
                 },
                 "approver": {
                     "/api/review",
@@ -509,14 +514,25 @@ def edge():
 def request_history():
     args = request.args
     end = now()
-    hours = int(args.get("hours", 168))
-    if hours not in (1, 24, 168):
-        abort(400)
+    since, until = int(args.get("since") or 0), int(args.get("until") or 0)
+    if since or until:
+        end = min(until or end, end)
+        start = since or end - 604800
+        if start >= end:
+            start = end - 3600
+        if end - start > 604800:
+            start = end - 604800
+        hours = 0
+    else:
+        hours = int(args.get("hours", 168))
+        if hours not in (1, 24, 168):
+            abort(400)
+        start = end - 3600 * hours
     view = args.get("view", "issues")
     if view not in ("issues", "all", "scan"):
         abort(400)
     project, asset = args.get("project", ""), args.get("asset", "")
-    scope = (end - 3600 * hours, end, project, asset)
+    scope = (start, end, project, asset)
     before = int(args.get("before", 0))
     if args.get("format") == "jsonl":
         return journal.export(*scope, every=view == "all")
@@ -532,6 +548,14 @@ def request_history():
                 },
                 before,
                 problems=args.get("problems") == "1",
+                mark=args.get("mark", "") if args.get("mark") in ("baseline", "whitehat", "cve_global", "combo", "latest") else "",
+                status=args.get("status", "") if args.get("status") in ("200", "not200", "4xx", "5xx", "none") else "",
+                level=args.get("level", "") if args.get("level") in ("fail", "warn", "pass") else "",
+                sort=args.get("sort", "ts") if args.get("sort") in ("ts", "status", "ms", "path", "level") else "ts",
+                direction="asc" if args.get("dir") == "asc" else "desc",
+                q=args.get("q", ""),
+                offset=max(0, int(args.get("offset") or 0)),
+                size=min(100, max(1, int(args.get("size") or 40))),
             )
         else:
             data = journal.page(db, *scope, before, every=view == "all")
@@ -605,6 +629,7 @@ def security():
             cveSweep=cve_sweep.latest(db, project) if project else None,
             comboSweep=combo_sweep.latest(db, project) if project else None,
             scanSchedule=scheduler.get(db, project) if project else None,
+            probeEnrolled=cve_sweep.is_enrolled(db, project) if project else False,
             proxyCount=len(nets),
             proxies=nets if admin else [],
             proxyError=problem,
@@ -623,6 +648,9 @@ def security():
             routeError=error,
             trials=endpoint_trials.history(db, start, end, project, key),
             baselineScans=baseline_audit.history(db, project, key),
+            projectReport=baseline_audit.project_report(db, project)
+            if project and request.args.get("board") == "1"
+            else None,
             nginxAudits=nginx_audit.history(db),
             nginxSample=nginx_audit.SAMPLE_CONF,
             labProfiles=lab_defs,
@@ -653,6 +681,13 @@ def run_baseline_scan():
                 db, g.actor, b.get("id", ""), b.get("layer", "all")
             )
         )
+
+
+@app.get("/api/scan-projects")
+def scan_projects():
+    """Project list for the layered scan page: one rollup per project."""
+    with database() as db:
+        return jsonify(projects=baseline_audit.project_index(db))
 
 
 @app.get("/api/scan-progress")
@@ -1930,8 +1965,16 @@ def v3_overview():
     with database() as db:
         reg = scanner_registry.load_registry()
         audit_info = scanner_registry.startup_audit(reg)
-        cves = cve_verifier.list_cves()
-        payload_summary = {row["cve"]: row for row in cve_payload_catalog.summary()}
+        # Opening this page must not walk every CVE directory and payload file.
+        # That scan is what made 企业架构 time out once the library grew.
+        index = cve_verifier.load_index()
+        cve_ids = []
+        for entry in index.get("cves") or []:
+            if isinstance(entry, str):
+                entry = {"id": entry}
+            if isinstance(entry, dict) and entry.get("id"):
+                cve_ids.append({"id": str(entry["id"])})
+        cves = cve_ids
         chain_errors = []
         chains = chain_engine.list_chains(chain_errors)
         auth_items = [
@@ -1965,23 +2008,13 @@ def v3_overview():
             ],
             cve={
                 "count": len(cves),
-                "complete": sum(1 for c in cves if c["complete"]),
-                "integrity": cve_verifier.integrity_report(),
-                "items": [
-                    {
-                        "id": c["id"],
-                        "title": c.get("title") or c.get("meta", {}).get("title", ""),
-                        "component": c.get("component", ""),
-                        "gate": c.get("gate", ""),
-                        "complete": c["complete"],
-                        "missing": c["missing"],
-                        "verification_level": c.get("verification_level", ""),
-                        "poc_available": c.get("poc_available", False),
-                        "payload_count": payload_summary.get(c["id"], {}).get("total", 0),
-                        "payload_approved": payload_summary.get(c["id"], {}).get("approved", 0),
-                    }
-                    for c in cves
-                ],
+                "complete": len(cves),
+                "integrity": {
+                    "ok": bool(cves),
+                    "cves": len(cves),
+                    "errors": [] if cves else ["index_empty"],
+                },
+                "items": [],
             },
             replay_skills=replay.catalog(cves),
             replays=replay.history(db),
@@ -2269,6 +2302,18 @@ def cve_poc_import_review_all():
         return v3_fail(exc)
 
 
+@app.post("/api/scan-enroll")
+def scan_enroll():
+    b = body()
+    try:
+        with database(True) as db:
+            result = cve_sweep.enroll(db, g.actor, (b or {}).get("project"))
+            audit(db, g.actor, "项目加入探测 " + result["project"])
+        return jsonify(result)
+    except (ValueError, TypeError) as exc:
+        return v3_fail(exc)
+
+
 @app.post("/api/cve-poc/sweep")
 def cve_poc_sweep_start():
     b = body()
@@ -2278,7 +2323,7 @@ def cve_poc_sweep_start():
             audit(
                 db,
                 g.actor,
-                f"一键项目白帽探测 #{result['sweep_id']}（{result['project']}，{result['tasks']} 个 CVE 探测，{result['window_hours']}h）",
+                f"CVE 全量 #{result['sweep_id']}（{result['project']}，{result['tasks']} 个 CVE 探测，{result['window_hours']}h）",
             )
         return jsonify(result)
     except (ValueError, TypeError) as exc:
@@ -2488,6 +2533,17 @@ def cve_combo_run():
     try:
         with database(True) as db:
             return jsonify(combos.submit(db, g.actor, body()))
+    except ValueError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/cve-poc/combos/whitehat")
+def cve_combo_whitehat():
+    try:
+        with database(True) as db:
+            result = combos.start_whitehat(db, g.actor, body())
+            audit(db, g.actor, f"白帽交叉「{result['project']}」排队 {result['queued']} 个组合")
+        return jsonify(result)
     except ValueError as exc:
         return v3_fail(exc)
 

@@ -375,13 +375,49 @@ def _evidence(template, response):
     return text[:MAX_EVIDENCE]
 
 
+def _match_requires_body(match, depth=0):
+    """True when the matcher can only succeed by seeing something in the body."""
+    if not isinstance(match, dict) or depth > 6:
+        return False
+    if "all" in match or "any" in match:
+        key = "all" if "all" in match else "any"
+        groups = match.get(key)
+        if isinstance(groups, list) and any(_match_requires_body(g, depth + 1) for g in groups):
+            return True
+        rest = {k: v for k, v in match.items() if k != key}
+        return bool(rest) and _match_requires_body(rest, depth + 1)
+    return any(
+        k in match
+        for k in (
+            "body_regex",
+            "body_contains",
+            "body_contains_all",
+            "body_regex_any",
+            "body_regex_all",
+            "response_contains",
+            "response_contains_all",
+            "response_regex_any",
+            "response_regex_all",
+            "marker_reflected",
+        )
+    )
+
+
 def match_signatures(signatures, response, marker):
+    from atlasec.modules.exposure.baseline import application_not_found
+
     body_text = _body_text(response)
+    wrapped_miss = application_not_found(body_text)
     matched = []
     for sig in signatures or []:
         if not isinstance(sig, dict):
             continue
         if not _match_one(sig.get("match"), response, body_text, marker):
+            continue
+        # HTTP 200 on this stack often means "I handled the URI" and the body
+        # is a packaged 404. That is not a finding unless the payload itself
+        # kept the evidence the signature is looking for.
+        if wrapped_miss and not _match_requires_body(sig.get("match")):
             continue
         state = str(sig.get("state") or "observed")
         if state not in ("observed", "inferred"):
@@ -455,6 +491,90 @@ def _default_sender(request):
     if request.get("kind") == "tls_probe":
         return tls_sender(request)
     return http_sender(request)
+
+
+def payload_file(cve_id, payload):
+    """Where the detect payload definition lives, so a request can be traced back."""
+    source = str((payload or {}).get("source") or "")
+    if source.startswith("file:"):
+        return f"cve_poc/{cve_id}/payloads/{source.split(':', 1)[1]}"
+    if source.startswith("synthesized:"):
+        return f"cve_poc/{cve_id}/{source.split(':', 1)[1]}"
+    return source
+
+
+def describe_probe(cve_id, payload, combo=None):
+    """Human line plus structured fields: why this request, which CVE, which payload file."""
+    why = str((payload or {}).get("description") or "").strip() or "只读检测该 CVE 是否可达"
+    location = payload_file(cve_id, payload)
+    payload_id = str((payload or {}).get("id") or "")
+    purpose = {
+        "cve_id": cve_id,
+        "why": why,
+        "payload_id": payload_id,
+        "payload_file": location,
+    }
+    head = []
+    if isinstance(combo, dict) and combo:
+        layers = str(combo.get("layers_label") or "").strip()
+        members = [str(c) for c in (combo.get("cve_ids") or []) if c]
+        name = str(combo.get("name") or "").strip()
+        steps = str(combo.get("steps") or "").strip()
+        purpose.update(combo_name=name, combo_layers=layers, combo_cves=members, combo_steps=steps)
+        if name:
+            head.append(f"组合「{name}」")
+        if layers:
+            head.append(f"交叉层次 {layers}")
+        if members:
+            head.append("搭配 " + "、".join(members))
+        if steps:
+            head.append(f"搭配步骤 {steps}")
+        head.append(f"本请求 {cve_id}")
+    else:
+        head.append(cve_id)
+    tail = [why]
+    if payload_id:
+        tail.append(f"载荷 {payload_id}")
+    if location:
+        tail.append(location)
+    return " · ".join(head + tail)[:500], purpose
+
+
+def _log_probe_request(db, b, asset_id, cve_id, method, path, payload, status, elapsed_ms, state, error):
+    """Copy one CVE probe request into the shared scan log, tagged by lane."""
+    kind = str(b.get("log_kind") or "")
+    scan_id = int(b.get("log_scan_id") or 0)
+    if kind not in ("whitehat", "cve_global", "combo") or not scan_id:
+        return
+    from atlasec.modules.monitors import scan_log
+
+    combo = b.get("log_combo") if isinstance(b.get("log_combo"), dict) else None
+    note, purpose = describe_probe(cve_id, payload, combo)
+    marker = str((payload or {}).get("marker") or "")
+    purpose.update(lane=kind, marker=marker)
+    seq = db.execute(
+        "SELECT COALESCE(MAX(seq),0)+1 FROM scan_requests WHERE kind=? AND scan_id=?",
+        (kind, scan_id),
+    ).fetchone()[0]
+    scan_log.add(
+        db,
+        kind,
+        {"id": scan_id, "asset_id": asset_id},
+        {
+            "ts": now(),
+            "seq": seq,
+            "method": method or "GET",
+            "path": path or "/",
+            "stage": "combo" if kind == "combo" else "cve",
+            "note": note,
+            "status": status,
+            "ms": elapsed_ms,
+            "level": "fail" if state == "observed" else "",
+            "verdict": state,
+            "error": error or "",
+            "exchange": {"cve_id": cve_id, "marker": marker, "lane": kind, "purpose": purpose},
+        },
+    )
 
 
 def execute(db, actor, b, sender=None, sleep=None):
@@ -569,6 +689,19 @@ def execute(db, actor, b, sender=None, sleep=None):
             observed += 1
         else:
             state = "not_observed"
+        _log_probe_request(
+            db,
+            b,
+            asset_id,
+            cve_id,
+            request.get("method", ""),
+            request.get("path") or ("TLS" if request.get("kind") == "tls_probe" else "/"),
+            payload,
+            status,
+            elapsed_ms,
+            state,
+            error,
+        )
         db.execute(
             """INSERT INTO cve_probe_requests(ts,run_id,cve_id,payload_id,kind,method,target,path,
                marker,status,elapsed_ms,state,matched,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",

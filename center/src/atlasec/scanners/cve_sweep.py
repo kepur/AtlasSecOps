@@ -6,7 +6,9 @@ One click on a project schedules two tiers at once:
   assets, enqueued immediately; baseline already raises an alert on failure.
 * **Tier 2 (CVE 白帽)** — for every authorized asset, each SBOM-matched CVE
   (``exposure`` table) that ALREADY has an APPROVED probe payload is scheduled as a
-  read-only L2 detect probe. Nothing here touches the §5.2 human-review gate:
+  read-only L2 detect probe. A project-level join (``enroll``) skips the component
+  form: with no SBOM rows, the same approved library is scheduled instead.
+  Nothing here touches the §5.2 human-review gate:
   ``catalog.payloads_for_cve(..., approved_only=True)`` means unreviewed drafts are
   never probed. Tasks carry a ``due`` timestamp spread evenly across a 6–72h window,
   and the worker drains the due ones one at a time through ``cve_probe.execute``,
@@ -17,14 +19,16 @@ Tier 3 (深度组合, 每周) stays with the existing combo engine; this module 
 immediate baseline sweep and the distributed per-CVE probing.
 """
 
+import json
+
 from atlasec.core import security
-from atlasec.core.db import clean, config, database, now
+from atlasec.core.db import clean, config, database, dump, get, now, put
 from atlasec.cve_poc.payloads import catalog
 from atlasec.modules.delivery import ops as delivery_ops
 from atlasec.modules.exposure import baseline as baseline_audit
 from atlasec.scanners import cve_probe
 
-WINDOW_MIN, WINDOW_MAX, WINDOW_DEFAULT = 6, 72, 24
+WINDOW_MIN, WINDOW_MAX, WINDOW_DEFAULT = 1, 72, 24  # 窗口可自定义缩短至 1h（不强制最短）
 MAX_TASKS = 2000  # safety cap on scheduled probes per sweep
 BASELINE_CHUNK = 50  # enqueue_many batch size
 STALE = 1800  # seconds before a stuck running task is recovered
@@ -39,22 +43,68 @@ def _clamp_window(hours):
 
 
 def _auto_auth(db, project, target):
-    """A valid (non-revoked, unexpired, in-scope) authorization for one-click runs."""
+    """Authorization for one-click runs.
+
+    A joined project covers every domain registered on that project. A ledger
+    row is only required when the project itself has not been approved.
+    """
     try:
         host = security.target_host(target)
     except security.ScopeError:
         return ""
+    if project and is_enrolled(db, project):
+        _rev, assets = config(db)
+        for key, asset in (assets or {}).items():
+            if not str(key).startswith("a-") or (asset or {}).get("project") != project:
+                continue
+            if (asset or {}).get("enabled", True) is False:
+                continue
+            try:
+                if security.target_host((asset or {}).get("target") or "") == host:
+                    return "project:" + project
+            except security.ScopeError:
+                continue
     ts = now()
     for auth in security.list_authorizations(db, project or None):
         if auth["revoked"] or auth["expires_at"] <= ts:
             continue
-        if any(security._matches(t, host) for t in auth["targets"]):
+        if "*" in auth["targets"] and auth["project"] == project:
+            return auth["id"]
+        if any(security._matches(t, host) for t in auth["targets"] if t != "*"):
             return auth["id"]
     return ""
 
 
+ENROLL_KEY = "scan_enrolled"
+
+
+def enrolled_projects(db):
+    raw = get(db, ENROLL_KEY, [])
+    return [str(name) for name in raw] if isinstance(raw, list) else []
+
+
+def is_enrolled(db, project):
+    return bool(project) and project in enrolled_projects(db)
+
+
+def enroll(db, actor, project):
+    """Approve one project for probing. No component list."""
+    project = clean(str(project or ""), 100)
+    if not project:
+        raise ValueError("必须指定项目")
+    names = enrolled_projects(db)
+    if project not in names:
+        names.append(project)
+        put(db, ENROLL_KEY, names)
+    return {"project": project, "enrolled": True}
+
+
 def candidates(db, project, asset_ids=None):
-    """(assets, tasks): SBOM-matched CVEs with an APPROVED payload, per asset."""
+    """(assets, tasks): approved-payload CVEs for the project.
+
+    SBOM matches win when they exist. A joined project with no component list
+    uses the approved payload library directly.
+    """
     assets = delivery_ops._project_authorized_assets(db, project, asset_ids)
     if not assets:
         return [], []
@@ -85,6 +135,15 @@ def candidates(db, project, asset_ids=None):
         tasks.append({"asset_id": r["asset_id"], "target": target, "cve_id": cve})
         if len(tasks) >= MAX_TASKS:
             break
+    if not tasks and is_enrolled(db, project):
+        for asset_id in assets:
+            target = (conf.get(asset_id) or {}).get("target", "")
+            if not target:
+                continue
+            for cve in catalog.approved_cve_ids():
+                tasks.append({"asset_id": asset_id, "target": target, "cve_id": cve})
+                if len(tasks) >= MAX_TASKS:
+                    return assets, tasks
     return assets, tasks
 
 
@@ -109,17 +168,19 @@ def start(db, actor, b):
     if db.execute(
         "SELECT id FROM cve_sweeps WHERE project=? AND state='active'", (project,)
     ).fetchone():
-        raise ValueError("该项目已有进行中的白帽探测，请先停止或等待完成")
+        raise ValueError("该项目已有进行中的 CVE 全量，请先停止或等待完成")
     assets, tasks = candidates(db, project, asset_ids)
     if not assets:
         raise ValueError("项目下没有已授权且已启用的域名")
-    baseline = _enqueue_baseline(db, actor, assets)
+    # 基础 41 项不随 CVE 全量发出。白帽交叉是更高的独立档，也不在这里。
+    baseline = 0
+    lane = "cve_global"
     ts = now()
     state = "active" if tasks else "done"
     sweep_id = db.execute(
         """INSERT INTO cve_sweeps(ts,actor,project,window_hours,state,total,done,observed,assets,baseline,summary,finished)
            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (ts, actor, project, window, state, len(tasks), 0, 0, len(assets), baseline, "", 0 if tasks else ts),
+        (ts, actor, project, window, state, len(tasks), 0, 0, len(assets), baseline, dump({"lane": lane}), 0 if tasks else ts),
     ).lastrowid
     if tasks:
         step = (window * 3600) / len(tasks) if len(tasks) > 1 else 0
@@ -159,9 +220,26 @@ def claim(db, ts=None):
         "UPDATE cve_sweep_tasks SET state='pending' WHERE state='running' AND started<?",
         (ts - STALE,),
     )
+    # One worker serves every project. Take the project that has waited longest,
+    # so a newly started batch is not stuck at 0 behind another project's queue.
     row = db.execute(
-        "SELECT * FROM cve_sweep_tasks WHERE state='pending' AND due<=? ORDER BY due,id LIMIT 1",
-        (ts,),
+        """SELECT t.* FROM cve_sweep_tasks t
+           WHERE t.state='pending' AND t.due<=?
+           AND t.sweep_id = (
+             SELECT s.id FROM cve_sweeps s
+             WHERE s.state='active'
+             AND EXISTS (
+               SELECT 1 FROM cve_sweep_tasks p
+               WHERE p.sweep_id=s.id AND p.state='pending' AND p.due<=?
+             )
+             ORDER BY (
+               SELECT COALESCE(MAX(started), 0) FROM cve_sweep_tasks r
+               WHERE r.sweep_id=s.id AND r.state IN ('running','done','error','skipped')
+             ), s.id
+             LIMIT 1
+           )
+           ORDER BY t.due, t.id LIMIT 1""",
+        (ts, ts),
     ).fetchone()
     if not row:
         return None
@@ -195,7 +273,7 @@ def _refresh(db, sweep_id):
 def run(task):
     """Worker entry point: run one scheduled CVE probe. Opens its own connection."""
     task_id = task["id"]
-    observed, state, err = 0, "done", ""
+    observed, state, err, run_id = 0, "done", "", 0
     try:
         with database(True) as db:
             auth_id = _auto_auth(db, task["project"], task["target"])
@@ -203,6 +281,15 @@ def run(task):
                 state, err = "skipped", "无有效授权"
             else:
                 try:
+                    lane = "whitehat"
+                    sweep = db.execute(
+                        "SELECT summary FROM cve_sweeps WHERE id=?", (task["sweep_id"],)
+                    ).fetchone()
+                    if sweep and sweep["summary"]:
+                        try:
+                            lane = json.loads(sweep["summary"]).get("lane") or lane
+                        except (TypeError, ValueError):
+                            lane = "whitehat"
                     res = cve_probe.execute(
                         db,
                         "sweep",
@@ -214,8 +301,11 @@ def run(task):
                             "authorization_id": auth_id,
                             "project": task["project"],
                             "asset_id": task["asset_id"],
+                            "log_kind": lane if lane in ("whitehat", "cve_global") else "whitehat",
+                            "log_scan_id": task["sweep_id"],
                         },
                     )
+                    run_id = int(res.get("run_id") or 0)
                     observed = int(res.get("observed") or 0)
                     if res.get("state") == "error":
                         state, err = "error", str(res.get("stop_reason") or "探测异常")[:200]
@@ -224,8 +314,8 @@ def run(task):
                 except Exception:  # noqa: BLE001 - a bad probe must not halt the sweep
                     state, err = "error", "探测异常"
             db.execute(
-                "UPDATE cve_sweep_tasks SET state=?,observed=?,error=?,finished=? WHERE id=?",
-                (state, observed, err, now(), task_id),
+                "UPDATE cve_sweep_tasks SET state=?,observed=?,error=?,finished=?,run_id=? WHERE id=?",
+                (state, observed, err, now(), run_id, task_id),
             )
             _refresh(db, task["sweep_id"])
     except Exception:  # noqa: BLE001 - never crash the worker loop
@@ -248,5 +338,23 @@ def latest(db, project=""):
         "SELECT MIN(due) nxt FROM cve_sweep_tasks WHERE sweep_id=? AND state='pending'",
         (row["id"],),
     ).fetchone()
+    counts = db.execute(
+        """SELECT
+           SUM(CASE WHEN state='done' THEN 1 ELSE 0 END) sent,
+           SUM(CASE WHEN state='skipped' THEN 1 ELSE 0 END) skipped,
+           SUM(CASE WHEN state='error' THEN 1 ELSE 0 END) errors
+           FROM cve_sweep_tasks WHERE sweep_id=?""",
+        (row["id"],),
+    ).fetchone()
+    reason = db.execute(
+        """SELECT error FROM cve_sweep_tasks
+           WHERE sweep_id=? AND state='skipped' AND error!=''
+           GROUP BY error ORDER BY COUNT(*) DESC LIMIT 1""",
+        (row["id"],),
+    ).fetchone()
     data["next_due"] = int(pend["nxt"]) if pend and pend["nxt"] else 0
+    data["sent"] = int(counts["sent"] or 0)
+    data["skipped"] = int(counts["skipped"] or 0)
+    data["errors"] = int(counts["errors"] or 0)
+    data["skip_reason"] = reason["error"] if reason and reason["error"] else ""
     return data

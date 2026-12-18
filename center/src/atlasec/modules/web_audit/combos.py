@@ -173,18 +173,10 @@ def _asset(db, asset_id):
 
 
 def _auto_authorization(db, project, target):
-    """Pick a valid (non-revoked, unexpired, in-scope) authorization for one-click runs."""
-    try:
-        host = security.target_host(target)
-    except security.ScopeError:
-        return ""
-    ts = security.now()
-    for auth in security.list_authorizations(db, project or None):
-        if auth["revoked"] or auth["expires_at"] <= ts:
-            continue
-        if any(security._matches(t, host) for t in auth["targets"]):
-            return auth["id"]
-    return ""
+    """Project approval covers every domain on that project; a domain ledger row is optional."""
+    from atlasec.scanners import cve_sweep
+
+    return cve_sweep._auto_auth(db, project, target)
 
 
 def _ephemeral_profile(combo, asset, asset_id):
@@ -249,6 +241,10 @@ def submit(db, actor, b):
         (now() - 30,),
     ).fetchone():
         raise InputError("已有组合扫描任务或尚在 30 秒冷却期")
+    return _insert_combo_run(db, actor, kind, combo, asset_id, asset, authorization_id, planned)
+
+
+def _insert_combo_run(db, actor, kind, combo, asset_id, asset, authorization_id, planned):
     run_id = db.execute(
         """INSERT INTO combo_runs(ts,actor,kind,combo_id,title,asset_id,project,target,
            authorization_id,gate,state,summary,planned,sent)
@@ -271,6 +267,54 @@ def submit(db, actor, b):
     return {"id": run_id, "planned": planned, "combo": combo["name"]}
 
 
+def start_whitehat(db, actor, b):
+    """Queue the layer-combo set for one project. Does not start CVE 全量 or the baseline."""
+    if not isinstance(b, dict) or b.get("confirmed") is not True:
+        raise InputError("请确认仅在已获授权范围内执行白帽交叉")
+    project = str(b.get("project") or "").strip()
+    if not project:
+        raise InputError("必须指定项目")
+    if db.execute(
+        "SELECT 1 FROM combo_runs WHERE project=? AND state IN ('queued','running')",
+        (project,),
+    ).fetchone():
+        raise InputError("该项目已有白帽交叉在排队或执行")
+    _, assets = config(db)
+    chosen = []
+    for key, asset in (assets or {}).items():
+        if not str(key).startswith("a-"):
+            continue
+        asset = asset or {}
+        if asset.get("project") != project or not asset.get("managed") or not asset.get("enabled", True):
+            continue
+        if not projects.allowed(db, key, asset):
+            continue
+        if not str(asset.get("target") or "").startswith("https://"):
+            continue
+        chosen.append((key, asset))
+    if not chosen:
+        raise InputError("项目下没有已授权且已启用的 https 域名")
+    queued = []
+    for asset_id, asset in chosen:
+        for layer in LAYER_COMBOS:
+            combo = resolve_combo("layer", layer)
+            authorization_id = _auto_authorization(db, project, asset["target"])
+            if not authorization_id:
+                continue
+            decision = security.authorize_action(db, authorization_id, asset["target"], "active_safe", gate="L2")
+            if not decision["allowed"]:
+                continue
+            profile = _ephemeral_profile(combo, asset, asset_id)
+            planned = lab._planned(profile, "input") + (lab._planned(profile, "ip") if profile["ip"]["enabled"] else 0)
+            if planned < 1 or planned > lab.MAX_PLANNED:
+                continue
+            row = _insert_combo_run(db, actor, "layer", combo, asset_id, asset, authorization_id, planned)
+            queued.append(row)
+    if not queued:
+        raise InputError("白帽交叉没有可执行的组合，请先确认项目授权")
+    return {"project": project, "queued": len(queued), "runs": queued}
+
+
 def cancel(db, actor, run_id):
     cur = db.execute(
         "UPDATE combo_runs SET state='stopped',reason='用户已停止',finished=? WHERE id=? AND state IN ('queued','running')",
@@ -284,11 +328,11 @@ def cancel(db, actor, run_id):
 def claim(db):
     db.execute(
         "UPDATE combo_runs SET state='stopped',reason='排队超时，未执行',finished=? WHERE state='queued' AND ts<?",
-        (now(), now() - 300),
+        (now(), now() - 6 * 3600),
     )
     db.execute(
         "UPDATE combo_runs SET state='stopped',reason='任务超时，未重试',finished=? WHERE state='running' AND started<?",
-        (now(), now() - 300),
+        (now(), now() - 1800),
     )
     task = db.execute(
         "SELECT * FROM combo_runs WHERE state='queued' ORDER BY id LIMIT 1"
@@ -391,11 +435,43 @@ def execute(task):
                     raise lab.ProbeStop("任务已停止")
 
         def observe(item):
+            step_names = "、".join(
+                STEP_LABEL.get(s.get("type"), s.get("type", "")) for s in combo["steps"]
+            )
+            layer = {
+                "network": "网络与传输",
+                "platform": "系统与环境",
+                "runtime": "中间件与框架",
+                "web": "Web 应用",
+            }.get(combo.get("layer") or "", combo.get("layer") or "")
+            why = item.get("note") or "组合探测"
+            note = " · ".join(
+                part
+                for part in (
+                    f"组合「{combo['name']}」",
+                    f"交叉层次 {layer}" if layer else "",
+                    f"搭配步骤 {step_names}" if step_names else "",
+                    f"本请求 {why}",
+                )
+                if part
+            )
+            exchange = dict(item.get("exchange") or {})
+            exchange["purpose"] = {
+                "combo_name": combo["name"],
+                "combo_layers": layer,
+                "combo_steps": step_names,
+                "why": why,
+                "lane": "combo",
+            }
+            logged = dict(item, note=note[:500], stage="combo", exchange=exchange)
             try:
                 with database(True) as db:
+                    from atlasec.modules.monitors import scan_log
+
+                    scan_log.add(db, "combo", {"id": run_id, "asset_id": task["asset_id"]}, logged)
                     db.execute(
                         "UPDATE combo_runs SET sent=?,summary=? WHERE id=? AND state='running'",
-                        (item["seq"], f"正在探测：{item.get('note', '')}"[:160], run_id),
+                        (item["seq"], f"正在探测：{why}"[:160], run_id),
                     )
             except Exception:  # noqa: BLE001 - busy storage must not interrupt a run
                 pass

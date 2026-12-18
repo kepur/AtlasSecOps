@@ -1,5 +1,6 @@
 """Per-CVE probe payload tests: catalog, safety validation, planning, execution."""
 
+import json
 import os
 import tempfile
 import time
@@ -325,6 +326,40 @@ class CveProbeExecuteTests(unittest.TestCase):
             row = db.execute("SELECT state,allowed FROM cve_verifications ORDER BY id DESC LIMIT 1").fetchone()
             self.assertEqual(row["state"], "observed")
             self.assertEqual(row["allowed"], 1)
+
+    def test_scan_log_records_cve_reason_and_payload_file(self):
+        def sender(request):
+            return {"status": 404, "headers": {}, "body": b"no"}
+
+        note, purpose = cve_probe.describe_probe(
+            "CVE-2021-41773",
+            {"id": "path-traversal", "description": "路径穿越只读检测", "source": "file:apache.yml"},
+            {"name": "深度跨层组合", "layers_label": "网络 × Web", "cve_ids": ["CVE-2021-41773", "CVE-2020-11022"]},
+        )
+        self.assertIn("交叉层次 网络 × Web", note)
+        self.assertIn("搭配 CVE-2021-41773、CVE-2020-11022", note)
+        self.assertEqual(purpose["payload_file"], "cve_poc/CVE-2021-41773/payloads/apache.yml")
+
+        with database(True) as db:
+            self._execute(
+                db,
+                {
+                    "cve_id": "CVE-2021-41773",
+                    "asset_id": "a1",
+                    "log_kind": "whitehat",
+                    "log_scan_id": 7,
+                },
+                sender,
+            )
+            row = db.execute(
+                "SELECT note, detail FROM scan_requests WHERE kind='whitehat' AND scan_id=7"
+            ).fetchone()
+        self.assertIn("CVE-2021-41773", row["note"])
+        self.assertIn("cve_poc/CVE-2021-41773/payloads/", row["note"])
+        detail = json.loads(row["detail"])
+        self.assertTrue(detail["purpose"]["why"])
+        self.assertTrue(detail["purpose"]["payload_id"])
+        self.assertIn("payloads/", detail["purpose"]["payload_file"])
 
     def test_http_probe_fixed_is_not_observed(self):
         def sender(request):

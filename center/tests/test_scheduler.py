@@ -119,14 +119,14 @@ class ScheduleTick(unittest.TestCase):
             with patch.object(scheduler.delivery_ops, "_project_authorized_assets", return_value=["a-1"]), \
                  patch.object(scheduler.cve_sweep, "_enqueue_baseline", return_value=1) as base, \
                  patch.object(scheduler.cve_sweep, "start") as cstart, \
-                 patch.object(scheduler.combo_sweep, "start") as mstart:
+                 patch.object(scheduler.combos, "start_whitehat") as mstart:
                 scheduler._enqueue(db, "scheduler", "p1", "hourly", 1)
                 scheduler._enqueue(db, "scheduler", "p1", "daily", 24)
                 scheduler._enqueue(db, "scheduler", "p1", "deep", 168)
                 base.assert_called_once()
                 cstart.assert_called_once()
                 mstart.assert_called_once()
-                self.assertEqual(mstart.call_args[0][2]["depth"], 2)
+                self.assertTrue(mstart.call_args[0][2]["confirmed"])
 
 
 if __name__ == "__main__":

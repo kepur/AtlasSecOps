@@ -176,11 +176,15 @@ def register_authorization(db, actor, data):
         raise ScopeError("缺少审批人")
     if approved_by.strip() == actor.strip():
         raise ScopeError("登记人不能自批授权")
+    project_scope = data.get("project_scope") is True
     targets = data.get("targets")
-    if not isinstance(targets, list) or not 1 <= len(targets) <= 100:
-        raise ScopeError("授权目标需为 1 至 100 个主机或通配域名")
-    normalized = sorted({normalize_target(t) for t in targets})
-    if environment != "lab":
+    if project_scope:
+        normalized = ["*"]
+    else:
+        if not isinstance(targets, list) or not 1 <= len(targets) <= 100:
+            raise ScopeError("授权目标需为 1 至 100 个主机或通配域名")
+        normalized = sorted({normalize_target(t) for t in targets})
+    if environment != "lab" and not project_scope:
         for t in normalized:
             host = t[2:] if t.startswith("*.") else t
             if is_private_host(host):
@@ -320,8 +324,58 @@ def _decision(allowed, gate, reason, authorization_id="", target=""):
     }
 
 
+def _project_hosts(db, project):
+    """Hosts registered on a project. Project authorization covers these, not a typed domain list."""
+    from atlasec.core.db import config
+
+    _rev, assets = config(db)
+    hosts = set()
+    for key, asset in (assets or {}).items():
+        if not str(key).startswith("a-") or (asset or {}).get("project") != project:
+            continue
+        if (asset or {}).get("enabled", True) is False:
+            continue
+        try:
+            hosts.add(target_host((asset or {}).get("target") or ""))
+        except ScopeError:
+            continue
+    return hosts
+
+
+def _project_enrolled(db, project):
+    from atlasec.core.db import get
+
+    raw = get(db, "scan_enrolled", [])
+    return bool(project) and isinstance(raw, list) and project in [str(name) for name in raw]
+
+
+def _project_l2(db, authorization_id, project, target, action, gate):
+    if gate != "L2" or action in LAB_ONLY_ACTIONS:
+        return _decision(False, gate, "project_auth_is_l2_only", authorization_id, target or "")
+    try:
+        host = target_host(target)
+    except ScopeError:
+        return _decision(False, gate, "invalid_target", authorization_id, target or "")
+    if host not in _project_hosts(db, project):
+        return _decision(False, gate, "target_out_of_scope", authorization_id, host)
+    if is_private_host(host):
+        return _decision(False, gate, "private_target_requires_lab", authorization_id, host)
+    return _decision(True, gate, "project_authorized", authorization_id, host)
+
+
 def authorize_action(db, authorization_id, target, action, gate=None):
     """Fail-closed decision for any outbound/active action."""
+    if str(authorization_id or "").startswith("project:"):
+        project = str(authorization_id).split(":", 1)[1]
+        if action not in ACTIONS:
+            return _decision(False, gate or "", "unknown_action", authorization_id, target or "")
+        required = ACTIONS[action]
+        gate = gate or required
+        if gate not in GATES or GATE_RANK[gate] < GATE_RANK[required] or gate != required:
+            return _decision(False, gate, "gate_mismatch", authorization_id, target or "")
+        if not _project_enrolled(db, project):
+            return _decision(False, gate, "project_not_enrolled", authorization_id, target or "")
+        return _project_l2(db, authorization_id, project, target, action, gate)
     if action not in ACTIONS:
         return _decision(False, gate or "", "unknown_action", authorization_id or "", target or "")
     required = ACTIONS[action]
@@ -346,7 +400,9 @@ def authorize_action(db, authorization_id, target, action, gate=None):
         host = target_host(target)
     except ScopeError:
         return _decision(False, gate, "invalid_target", authorization_id, target or "")
-    matched = next((t for t in auth["targets"] if _matches(t, host)), None)
+    matched = next((t for t in auth["targets"] if t != "*" and _matches(t, host)), None)
+    if not matched and auth["targets"] == ["*"] and host in _project_hosts(db, auth["project"]):
+        matched = host
     if not matched:
         return _decision(False, gate, "target_out_of_scope", authorization_id, host)
     if is_private_host(host) and auth["environment"] != "lab":

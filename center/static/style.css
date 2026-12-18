@@ -369,6 +369,7 @@ header {
   z-index: 5;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
   min-height: 56px;
   padding: 8px 24px;
@@ -395,6 +396,10 @@ header {
   color: var(--ink);
 }
 #tools {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
   margin-left: auto;
 }
 #tools > button {
@@ -449,8 +454,14 @@ header {
   padding: 10px 20px;
 }
 .bar h2 {
+  flex: 1 1 12rem;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.bar .actions {
+  flex: 1 1 12rem;
+  justify-content: flex-end;
+  min-width: 0;
 }
 .bar .actions button:not(.link),
 .bar .actions .button {

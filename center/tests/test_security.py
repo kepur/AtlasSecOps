@@ -355,7 +355,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.json["state"], "queued")
 
-        def fake_req(_addr, _host, _netloc, _scheme, _port, method, path):
+        def fake_req(_addr, _host, _netloc, _scheme, _port, method, path, _extra=None):
             if method == "TRACE":
                 return 200, {}, "", ""
             if method == "OPTIONS":
@@ -436,7 +436,7 @@ class SecurityTests(unittest.TestCase):
         self.assertGreaterEqual(cat["layerCounts"]["tags"]["deser"], 1)
 
         # Runtime layer probe detects Vue/Vite SourceMap, PHP Composer/debug, and Python Django/requirements
-        def framework_req(_addr, _host, _netloc, _scheme, _port, method, path):
+        def framework_req(_addr, _host, _netloc, _scheme, _port, method, path, _extra=None):
             if path == "/":
                 return (
                     200,
@@ -472,7 +472,7 @@ class SecurityTests(unittest.TestCase):
         self.assertTrue(any("Django Debug 页面" in k and v["level"] == "fail" for k, v in items.items()))
 
         # K8s layer and CDN/IP boundary layer + finish() XFF/policy correlation
-        def k8s_cdn_req(_addr, _host, _netloc, _scheme, _port, method, path):
+        def k8s_cdn_req(_addr, _host, _netloc, _scheme, _port, method, path, _extra=None):
             if path == "/":
                 return (
                     200,
@@ -555,3 +555,40 @@ map $http_x_forwarded_for $reject_fake_private_xff {
         self.assertEqual(r2.status_code, 200, r2.data)
         self.assertEqual(r2.json["fail"], 0)
         self.assertEqual(len(self.get()["nginxAudits"]), 2)
+
+    def test_project_board(self):
+        findings = json.dumps(
+            [
+                {"level": "fail", "layer": "web", "category": "敏感路径", "item": ".env 泄露", "actual": "200", "detail": "secret"},
+                {"level": "warn", "layer": "web", "category": "响应头", "item": "缺少 CSP", "actual": "无", "detail": "建议补上"},
+                {"level": "pass", "layer": "network", "category": "协议", "item": "HTTPS", "actual": "ok", "detail": "加密"},
+            ],
+            ensure_ascii=False,
+        )
+        with database(True) as db:
+            db.execute(
+                """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now() - 100, self.key, "甲", "https://stage.example.org/", "admin", "all", "done", "旧记录", 0, 0, 9, "[]"),
+            )
+            db.execute(
+                """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), self.key, "甲", "https://stage.example.org/", "admin", "all", "done", "有风险", 1, 1, 1, findings),
+            )
+            db.execute(
+                """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), self.ids[1], "乙", "https://stage.example.org/", "admin", "all", "queued", "等待", 0, 0, 0, "[]"),
+            )
+        boards = {b["project"]: b for b in self.get("scan-projects")["projects"]}
+        self.assertEqual(boards["甲"]["high"], 1)
+        self.assertEqual(boards["甲"]["fail"], 1)
+        self.assertEqual(boards["甲"]["warn"], 1)
+        self.assertEqual(boards["甲"]["scanned"], 1)
+        self.assertEqual(boards["乙"]["running"], 1)
+        self.assertIsNone(self.get("security?project=甲")["projectReport"])
+        report = self.get("security?project=甲&board=1")["projectReport"]
+        self.assertEqual(len(report["targets"]), 1)
+        self.assertEqual(report["targets"][0]["fail"], 1)
+        self.assertEqual({r["item"] for r in report["targets"][0]["risks"]}, {".env 泄露", "缺少 CSP"})

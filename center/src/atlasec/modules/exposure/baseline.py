@@ -67,6 +67,8 @@ SENSITIVE_PATHS = [
     ("runtime", "nginx", "Web 服务器配置", "/nginx.conf", re.compile(r"\b(http|server|location)\s*\{")),
     ("runtime", "java", "Java / Spring 端点", "/actuator", re.compile(r'"_links"|"status"\s*:', re.I)),
     ("runtime", "java", "Java / Spring 端点", "/actuator/env", re.compile(r'"activeProfiles"|"propertySources"', re.I)),
+    ("runtime", "java", "Java / Spring 端点", "/actuator/heapdump", re.compile(r"JAVA PROFILE|HPROF|heap dump", re.I)),
+    ("runtime", "java", "Java / Spring 端点", "/actuator/threaddump", re.compile(r"Full thread dump|java\.lang\.Thread\.State", re.I)),
     ("runtime", "java", "Java / Spring 端点", "/druid/index.html", re.compile(r"Druid Stat|druid", re.I)),
     ("runtime", "java", "Java / Spring 端点", "/jolokia", re.compile(r'"request"|"value"', re.I)),
     ("runtime", "java", "Java / Spring 配置", "/WEB-INF/web.xml", re.compile(r"<web-app\b", re.I)),
@@ -76,11 +78,11 @@ SENSITIVE_PATHS = [
     ("runtime", "plugin", "API 文档与组件", "/swagger-ui.html", re.compile(r"swagger-ui|SwaggerUIBundle", re.I)),
     ("runtime", "plugin", "API 文档与组件", "/v3/api-docs", re.compile(r'"openapi"\s*:|"paths"\s*:', re.I)),
     ("runtime", "plugin", "API 文档与组件", "/doc.html", re.compile(r"knife4j|swagger", re.I)),
-    ("runtime", "frontend", "前端依赖 / 构建暴露", "/package.json", re.compile(r'"(name|dependencies|devDependencies|scripts)"\s*:', re.I)),
-    ("runtime", "frontend", "Vite 开发服务暴露", "/@vite/client", re.compile(r"(createHotContext|@vite/env|vite)", re.I)),
+    ("runtime", "frontend", "前端依赖 / 构建暴露", "/package.json", re.compile(r'"(dependencies|devDependencies)"\s*:\s*\{', re.I)),
+    ("runtime", "frontend", "Vite 开发服务暴露", "/@vite/client", re.compile(r"createHotContext|@vite/env|import\.meta\.hot", re.I)),
     ("runtime", "php", "调试组件泄露", "/phpinfo.php", re.compile(r"PHP Version|phpinfo\(\)", re.I)),
-    ("runtime", "php", "PHP 依赖与框架配置", "/composer.json", re.compile(r'"(require|require-dev|autoload|laravel|topthink)"\s*:', re.I)),
-    ("runtime", "php", "PHP 已装组件清单", "/vendor/composer/installed.json", re.compile(r'"(packages|name|version)"\s*:', re.I)),
+    ("runtime", "php", "PHP 依赖与框架配置", "/composer.json", re.compile(r'"(require|require-dev)"\s*:\s*\{', re.I)),
+    ("runtime", "php", "PHP 已装组件清单", "/vendor/composer/installed.json", re.compile(r'"packages"\s*:\s*\[', re.I)),
     ("runtime", "php", "Laravel Ignition 调试接口", "/_ignition/health-check", re.compile(r'"can_execute_commands"\s*:', re.I)),
     ("runtime", "python", "Python 依赖清单", "/requirements.txt", re.compile(r"^[a-zA-Z0-9_.-]+(\[[a-zA-Z0-9_,]+\])?\s*(==|>=|<=|~=)\s*[0-9]", re.M)),
     ("runtime", "python", "OpenAPI / FastAPI 接口清单", "/openapi.json", re.compile(r'"openapi"\s*:\s*"[0-9.]+"', re.I)),
@@ -109,10 +111,10 @@ class Reply(tuple):
     exchange = None
 
 
-def _single_request(addr_info, hostname: str, netloc: str, scheme: str, port: int, method: str, path: str):
+def _single_request(addr_info, hostname: str, netloc: str, scheme: str, port: int, method: str, path: str, extra_headers=None):
     trace = Trace(method, path, scheme, netloc)
     try:
-        reply = Reply(_send(trace, addr_info, hostname, netloc, scheme, port, method, path))
+        reply = Reply(_send(trace, addr_info, hostname, netloc, scheme, port, method, path, extra_headers))
     except Exception as exc:
         trace.fail(exc)
         exc.exchange = trace.finish()
@@ -121,7 +123,7 @@ def _single_request(addr_info, hostname: str, netloc: str, scheme: str, port: in
     return reply
 
 
-def _send(trace, addr_info, hostname, netloc, scheme, port, method, path):
+def _send(trace, addr_info, hostname, netloc, scheme, port, method, path, extra_headers=None):
     family, typ, proto, _, addr = addr_info
     with socket.socket(family, typ, proto) as sock:
         sock.settimeout(TIMEOUT)
@@ -137,14 +139,14 @@ def _send(trace, addr_info, hostname, netloc, scheme, port, method, path):
         else:
             conn.sock = sock
         try:
-            headers = probe_identity.headers(netloc)
+            headers = probe_identity.headers(netloc, extra=extra_headers)
             conn.request(method, path, headers=headers)
             trace.request(headers)
             with conn.getresponse() as resp:
                 trace.response(resp)
                 raw = resp.read(MAX_BODY)
-                trace.body(len(raw), MAX_BODY)
                 body = raw.decode("utf-8", errors="replace")
+                trace.body(len(raw), MAX_BODY, body)
                 hdrs = {k.lower(): v for k, v in resp.getheaders()}
                 return resp.status, hdrs, body, tls_ver
         finally:
@@ -172,7 +174,12 @@ class Observer:
         self._totals()
 
     def _stage(self, key):
-        return next(s for s in self.progress["stages"] if s["key"] == key)
+        for s in self.progress["stages"]:
+            if s["key"] == key:
+                return s
+        # 计划外的探测（如 XFF 差分重试）不在预排阶段里：用一次性桶承接，既不崩溃，
+        # 也不进 stages 列表、不计入进度条；请求本身仍会记录到明细。
+        return {"key": key, "label": "附加探测", "total": 0, "done": 0, "ad_hoc": True}
 
     def _totals(self):
         for field in ("total", "done"):
@@ -468,6 +475,177 @@ _SBOM_MANIFEST_PATHS = frozenset(
     {"/composer.json", "/package.json", "/requirements.txt", "/vendor/composer/installed.json"}
 )
 
+# XFF 内网注入差分探测：默认受限（401/403）的端点，注入内网段伪造来源 IP 后若变 2xx，
+# 说明网关/应用信任客户端可伪造的 X-Forwarded-For 等来源 IP 头 → 信任边界被绕过（越权）。
+# 授权白帽：只读 GET、不跟随重定向、不深入内网、命中即报并停。
+_XFF_SPOOF_HEADERS = ("X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP", "X-Client-IP")
+_XFF_PROBE_IPS = ("127.0.0.1", "10.0.0.1", "169.254.169.254")
+_XFF_DENIED = {401, 403}
+_XFF_MAX_PATHS = 6  # 每次扫描最多对多少个被拒路径做 XFF 差分，控制请求量
+
+
+_APP_NOT_FOUND = re.compile(
+    r'"statusCode"\s*:\s*"NOT_FOUND"'
+    r'|"statusCodeValue"\s*:\s*404\b'
+    r'|"error"\s*:\s*"Not Found"'
+    r'|"status"\s*:\s*404\b',
+    re.I,
+)
+
+
+def application_not_found(body: str) -> bool:
+    """True when the body is the app's own 'not found' envelope, even if HTTP is 200."""
+    return bool(body and _APP_NOT_FOUND.search(body))
+
+
+def _same_default_body(body: str, control: str) -> bool:
+    """True when this path returns the same payload as a path that does not exist."""
+    left = (body or "").strip()
+    right = (control or "").strip()
+    if len(left) < 8 or len(right) < 8:
+        return False
+    return left[:256] == right[:256]
+
+
+# 这些路径泄露时，正文本身就是 JSON 文件。其余路径若只回程序自己的 JSON，没有渗透。
+_JSON_FILE_PATHS = frozenset({
+    "/package.json",
+    "/composer.json",
+    "/vendor/composer/installed.json",
+    "/openapi.json",
+    "/v3/api-docs",
+    "/_ignition/health-check",
+    "/actuator",
+    "/actuator/env",
+    "/.docker/config.json",
+    "/version",
+    "/jolokia",
+})
+
+
+def _strip_echo(text, path):
+    """Drop the requested path out of the body so an echoed URI cannot satisfy a signature.
+
+    The filename is removed only as its own token, so /version does not eat gitVersion.
+    """
+    if not text or not path:
+        return text or ""
+    name = path.rsplit("/", 1)[-1]
+    parts = [re.escape(path)]
+    bare = path.lstrip("/")
+    if bare and bare != name:
+        parts.append(re.escape(bare))
+    if len(name) >= 4:
+        parts.append(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])")
+    return re.sub("|".join(parts), "", text, flags=re.I)
+
+
+def _json_shape(text, path=""):
+    """Structure of a JSON body, with the requested path collapsed so echoes compare equal."""
+    raw = (text or "").strip()
+    if not raw or raw[0] not in "{[":
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+
+    def walk(node):
+        if isinstance(node, dict):
+            return tuple(sorted((str(k), walk(v)) for k, v in node.items()))
+        if isinstance(node, list):
+            return ("list", walk(node[0]) if node else None)
+        if isinstance(node, str):
+            if path and (path in node or path.lstrip("/") in node):
+                return "echo"
+            return "str"
+        if node is None or isinstance(node, (bool, int, float)):
+            return type(node).__name__
+        return "other"
+
+    return walk(data)
+
+
+def judge_exposed_body(body, content_type, signature, path, control_body=""):
+    """Score an HTTP 200 by how far the body actually is the sensitive file.
+
+    This gateway answers every URI with HTTP 200 and its own JSON. That is not
+    penetration. A risk requires the body to keep the file this path would leak
+    (Vite client source, package.json dependencies, phpinfo page, OpenAPI
+    document), not merely status 200 or the path echoed inside the app JSON.
+    """
+    text = body or ""
+    ctype = (content_type or "").split(";")[0].lower()
+    is_html = "html" in ctype or text.lstrip().lower().startswith(("<!doctype", "<html"))
+    is_json = "json" in ctype or (not is_html and text.lstrip()[:1] in "{[")
+    shown = f"HTTP 200 ({ctype or 'unknown'})"
+    nbytes = len(text.encode("utf-8", "replace"))
+    if application_not_found(text) or _same_default_body(text, control_body):
+        return (
+            "pass",
+            "HTTP 200（应用默认正文）",
+            "和应用处理未知路径的方式一样，正文没有保留敏感内容，不记为风险",
+        )
+    stripped = _strip_echo(text, path)
+    if _same_default_body(stripped, _strip_echo(control_body or "", NONEXISTENT_PATH)):
+        return (
+            "pass",
+            "HTTP 200（与未知路径同一份正文）",
+            "去掉路径回显后，和未知路径的返回一样，没有拿到目标文件",
+        )
+    shape = _json_shape(text, path)
+    if shape is not None and shape == _json_shape(control_body or "", NONEXISTENT_PATH):
+        return (
+            "pass",
+            "HTTP 200（应用 JSON 信封）",
+            "和未知路径是同一套 JSON 结构，只是把请求路径填进去，没有渗透到目标文件",
+        )
+    matched = bool(signature.search(stripped))
+    # 这个网关对每个地址都回一段很短的 JSON。没有文件特征、且不超过 200 字节，就是那句默认返回。
+    if is_json and nbytes <= 200 and not matched:
+        return (
+            "pass",
+            f"HTTP 200（默认 JSON，{nbytes} 字节）",
+            "正文不超过 200 字节，是程序默认返回的 JSON 句式，不记为风险",
+        )
+    if is_json and path not in _JSON_FILE_PATHS:
+        return (
+            "pass",
+            "HTTP 200（应用 JSON，不是该文件）",
+            "这个路径的真实内容应是页面、脚本或纯文本，后端返回的仍是程序 JSON，没有渗透",
+        )
+    if matched and (not is_html or path.endswith((".html", "/druid/index.html")) or path == "/console"):
+        return ("fail", shown, "正文保留了该路径应有的敏感内容，记为已渗透")
+    if is_json:
+        return ("pass", shown, "HTTP 200 的 JSON 没有该文件应有的结构，不记为渗透")
+    if text.strip():
+        return ("warn", shown, "HTTP 200 但正文没有该路径的敏感特征，不记为高危")
+    return ("pass", shown, "HTTP 200 但正文为空，没有渗透")
+
+
+def _xff_bypass_probe(fetch, path):
+    """对默认 401/403 的路径注入内网段伪造 IP 差分探测；变 2xx 且正文不是默认 404 才算绕过。
+
+    返回 {ip, status, headers(被信任的头)} 或 None。命中后逐头定位，便于运维精确修复。
+    """
+    for ip in _XFF_PROBE_IPS:
+        combo = {h: ip for h in _XFF_SPOOF_HEADERS}
+        try:
+            status, _, body, _ = fetch("xff-bypass", "GET", path, f"XFF 内网注入差分 {ip}", extra_headers=combo)
+        except REQUEST_ERRORS:
+            continue
+        if 200 <= status < 300 and not application_not_found(body):
+            trusted = []
+            for h in _XFF_SPOOF_HEADERS:
+                try:
+                    one = fetch("xff-bypass", "GET", path, f"XFF 头定位 {h}", extra_headers={h: ip})
+                    if 200 <= one[0] < 300 and not application_not_found(one[2]):
+                        trusted.append(h)
+                except REQUEST_ERRORS:
+                    continue
+            return {"ip": ip, "status": status, "headers": trusted or list(_XFF_SPOOF_HEADERS)}
+    return None
+
 
 def run_probe(target: str, layer: str = "all", observer: Observer | None = None) -> dict:
     observer = observer or Observer()
@@ -497,10 +675,10 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
     target_paths = _targets(layer, wanted)
     observer.plan(_stages(layer, wanted, target_paths))
 
-    def fetch(stage, method, path, note):
+    def fetch(stage, method, path, note, extra_headers=None):
         observer.before(stage, method, path, note)
         try:
-            reply = _single_request(addr_info, u.hostname, u.netloc, u.scheme, port, method, path)
+            reply = _single_request(addr_info, u.hostname, u.netloc, u.scheme, port, method, path, extra_headers)
         except REQUEST_ERRORS as exc:
             observer.after(getattr(exc, "exchange", None), error=describe(exc))
             raise
@@ -643,15 +821,14 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
 
     # Sensitive path exposure checks for selected layers
     if target_paths:
-        spa_fallback = False
-        spa_sample = ""
+        control_body = ""
+        xff_checks = 0  # 本次扫描已做的 XFF 差分次数（限 _XFF_MAX_PATHS）
         try:
             fb_status, fb_hdrs, fb_body, _ = fetch(
-                "fallback", "GET", NONEXISTENT_PATH, "对照：识别 SPA 统一回退"
+                "fallback", "GET", NONEXISTENT_PATH, "对照：识别应用默认正文"
             )
-            if fb_status == 200 and "html" in fb_hdrs.get("content-type", "").lower():
-                spa_fallback = True
-                spa_sample = fb_body[:256]
+            if fb_status == 200:
+                control_body = fb_body or ""
             findings.extend(_inspect_debug_trace(NONEXISTENT_PATH, fb_body, wanted, seen_traces))
         except REQUEST_ERRORS:
             pass
@@ -676,36 +853,39 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
                 is_html = "html" in ctype or p_body.lstrip().lower().startswith(("<!doctype", "<html"))
                 if path in _SBOM_MANIFEST_PATHS and not is_html and p_body.strip():
                     sbom_manifests.append({"path": path, "body": p_body[:200000]})
-                matched_sig = bool(signature.search(p_body))
-                if matched_sig and (not is_html or path.endswith((".html", "/druid/index.html")) or path == "/console"):
+                level, actual, detail = judge_exposed_body(
+                    p_body, p_hdrs.get("content-type", ""), signature, path, control_body
+                )
+                findings.append({
+                    "layer": flayer,
+                    "tag": ftag,
+                    "category": cat,
+                    "item": path,
+                    "level": level,
+                    "actual": actual,
+                    "detail": detail,
+                })
+            else:
+                xff_hit = None
+                if p_status in _XFF_DENIED and xff_checks < _XFF_MAX_PATHS:
+                    xff_checks += 1
+                    xff_hit = _xff_bypass_probe(fetch, path)
+                if xff_hit:
                     findings.append({
                         "layer": flayer,
-                        "tag": ftag,
-                        "category": cat,
+                        "tag": "xff-bypass",
+                        "category": "IP 伪造信任越权",
                         "item": path,
                         "level": "fail",
-                        "actual": f"HTTP 200 ({ctype or 'unknown'})",
-                        "detail": "命中敏感文件或管理接口特征，请立即在 Nginx/网关层配置 return 403 拦截",
-                    })
-                elif spa_fallback and is_html and p_body[:256] == spa_sample:
-                    findings.append({
-                        "layer": flayer,
-                        "tag": ftag,
-                        "category": cat,
-                        "item": path,
-                        "level": "warn",
-                        "actual": "HTTP 200 (SPA 回退)",
-                        "detail": "站点对不存在路径统一回退 HTML 200，建议在 Nginx 显式拦截该路径返回 403",
-                    })
-                elif not is_html and len(p_body.strip()) > 0:
-                    findings.append({
-                        "layer": flayer,
-                        "tag": ftag,
-                        "category": cat,
-                        "item": path,
-                        "level": "fail",
-                        "actual": f"HTTP 200 ({ctype or 'raw'})",
-                        "detail": "敏感路径返回非空 200 响应，存在信息泄露风险",
+                        "actual": f"默认 {p_status} → 注入内网 XFF {xff_hit['ip']} 后 {xff_hit['status']}",
+                        "detail": (
+                            f"注入伪造来源 IP（{'、'.join(xff_hit['headers'])} = {xff_hit['ip']}）使该默认 {p_status} "
+                            f"的端点返回 {xff_hit['status']}。网关/应用信任客户端可伪造的来源 IP 头，存在越权绕过。"
+                            "请只信任可信代理链、在边缘剥离并重写外部 X-Forwarded-For / X-Real-IP 等头。"
+                        ),
+                        "baseline_status": p_status,
+                        "xff_ip": xff_hit["ip"],
+                        "xff_headers": xff_hit["headers"],
                     })
                 else:
                     findings.append({
@@ -713,20 +893,10 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
                         "tag": ftag,
                         "category": cat,
                         "item": path,
-                        "level": "warn",
-                        "actual": f"HTTP 200 ({ctype or 'html'})",
-                        "detail": "返回 HTTP 200 但未命中典型敏感正文，建议核实并显式返回 403/404",
+                        "level": "pass",
+                        "actual": f"HTTP {p_status}",
+                        "detail": "已拦截或未开放",
                     })
-            else:
-                findings.append({
-                    "layer": flayer,
-                    "tag": ftag,
-                    "category": cat,
-                    "item": path,
-                    "level": "pass",
-                    "actual": f"HTTP {p_status}",
-                    "detail": "已拦截或未开放",
-                })
 
     totals = _totals(list(findings))
     components = []
@@ -1000,6 +1170,7 @@ def finish(db, scan: dict, result: dict):
             sbom.discover(db, scan.get("project", ""), scan["asset_id"], result["components"])
         except sqlite3.Error:
             pass
+    _alert_xff_bypass(db, scan, result)
     if result["fail"] > 0:
         bad_items = [f"{f['item']}({f['actual']})" for f in result["findings"] if f["level"] == "fail"]
         _, assets = config(db)
@@ -1037,6 +1208,220 @@ def finish(db, scan: dict, result: dict):
             )
 
 
+def _alert_xff_bypass(db, scan, result):
+    """对 XFF 内网注入越权命中单独发高危告警，措辞直给运维可处置。"""
+    hits = [f for f in result.get("findings", []) if f.get("tag") == "xff-bypass"]
+    if not hits:
+        return
+    _, assets = config(db)
+    asset = assets.get(scan["asset_id"], {"project": scan.get("project", ""), "target": scan.get("target", "")})
+    for f in hits[:5]:
+        ev = event(
+            asset,
+            "XFF 伪造越权",
+            f"探测「{scan.get('project') or ''}」期间：{scan.get('target', '')}{f['item']} 默认 {f.get('baseline_status')}，"
+            f"注入内网 XFF {f.get('xff_ip')} 后变为可访问（2xx）。被信任的头：{'、'.join(f.get('xff_headers') or [])}。"
+            "应用/网关信任客户端伪造来源 IP，存在越权绕过，请运维紧急修复 IP 伪造信任策略"
+            "（在边缘剥离并重写外部 X-Forwarded-For / X-Real-IP 等头）。",
+            f"xff-bypass/{scan['asset_id']}/{f['item']}",
+            "firing",
+            "baseline",
+        )
+        ev["severity"] = "critical"
+        enqueue(db, [ev])
+
+
+def calm_small_json(db, scan_id, findings):
+    """A stored HTTP 200 under 200 bytes is the app's default JSON sentence, not a leak.
+
+    Older scans marked every such path as a risk. The request row still has the
+    length, so the report can stop showing those until the next scan.
+    """
+    if not findings or not scan_id:
+        return findings
+    sizes = {}
+    for row in rows(
+        db,
+        "SELECT seq, status, detail FROM scan_requests WHERE kind='baseline' AND scan_id=?",
+        (scan_id,),
+    ):
+        try:
+            exchange = json.loads(row["detail"] or "{}")
+        except (TypeError, ValueError):
+            exchange = {}
+        response = exchange.get("response") if isinstance(exchange, dict) else {}
+        if not isinstance(response, dict):
+            response = {}
+        nbytes = response.get("bytes")
+        ctype = ""
+        for name, value in response.get("headers") or []:
+            if str(name).lower() == "content-type":
+                ctype = str(value)
+                break
+        sizes[row["seq"]] = (
+            row["status"],
+            nbytes if isinstance(nbytes, int) else None,
+            "json" in ctype.lower(),
+            bool(response.get("preview")),
+        )
+    for finding in findings:
+        if not isinstance(finding, dict) or finding.get("level") not in ("fail", "warn"):
+            continue
+        if not str(finding.get("item") or "").startswith("/"):
+            continue
+        status, nbytes, is_json, kept = sizes.get(finding.get("seq"), (None, None, False, False))
+        # A saved preview means this scan already judged the body. Only old rows, which
+        # kept the length but not the text, are rewritten.
+        if kept:
+            continue
+        if status == 200 and is_json and isinstance(nbytes, int) and nbytes <= 200:
+            finding["level"] = "pass"
+            finding["actual"] = f"HTTP 200（默认 JSON，{nbytes} 字节）"
+            finding["detail"] = "正文不超过 200 字节，是程序默认返回的 JSON 句式，不记为风险"
+    return findings
+
+
+def _risk_items(raw, cap=60):
+    """Fail/warn findings only, trimmed for a project report."""
+    try:
+        findings = json.loads(raw or "[]")
+    except (TypeError, json.JSONDecodeError):
+        findings = []
+    if not isinstance(findings, list):
+        findings = []
+    risks = []
+    more = 0
+    for finding in findings:
+        if not isinstance(finding, dict) or finding.get("level") not in ("fail", "warn"):
+            continue
+        if len(risks) >= cap:
+            more += 1
+            continue
+        risks.append(
+            {
+                "level": finding.get("level"),
+                "layer": finding.get("layer") or "",
+                "category": finding.get("category") or "",
+                "item": finding.get("item") or "",
+                "actual": str(finding.get("actual") or "")[:120],
+                "seq": finding.get("seq") or 0,
+            }
+        )
+    return risks, more
+
+
+def project_index(db):
+    """One row per project: how many targets are high, medium, or clean."""
+    latest = rows(
+        db,
+        """SELECT b.project,b.ts,b.passed,b.warn,b.fail
+           FROM baseline_scans b
+           JOIN (
+               SELECT asset_id, MAX(id) id FROM baseline_scans
+               WHERE state='done' GROUP BY asset_id
+           ) latest ON b.id=latest.id""",
+    )
+    running = {
+        (row["project"] or "未分组"): row["n"]
+        for row in rows(
+            db,
+            """SELECT project, COUNT(*) n FROM baseline_scans
+               WHERE state IN ('queued','running') GROUP BY project""",
+        )
+    }
+    boards = {}
+    for item in latest:
+        name = item["project"] or "未分组"
+        board = boards.setdefault(
+            name,
+            {
+                "project": name,
+                "scanned": 0,
+                "high": 0,
+                "medium": 0,
+                "clean": 0,
+                "fail": 0,
+                "warn": 0,
+                "passed": 0,
+                "latest": 0,
+                "running": running.get(name, 0),
+            },
+        )
+        fail, warn = item["fail"] or 0, item["warn"] or 0
+        board["scanned"] += 1
+        board["fail"] += fail
+        board["warn"] += warn
+        board["passed"] += item["passed"] or 0
+        board["latest"] = max(board["latest"], item["ts"] or 0)
+        if fail:
+            board["high"] += 1
+        elif warn:
+            board["medium"] += 1
+        else:
+            board["clean"] += 1
+    for name, count in running.items():
+        boards.setdefault(
+            name,
+            {
+                "project": name,
+                "scanned": 0,
+                "high": 0,
+                "medium": 0,
+                "clean": 0,
+                "fail": 0,
+                "warn": 0,
+                "passed": 0,
+                "latest": 0,
+                "running": count,
+            },
+        )
+    return sorted(boards.values(), key=lambda board: (-(board["latest"] or 0), board["project"]))
+
+
+def project_report(db, project: str):
+    """Latest finished scan of every target in one project, with the risks named."""
+    done = rows(
+        db,
+        """SELECT b.id,b.asset_id,b.project,b.target,b.ts,b.layer,b.summary,b.passed,b.warn,b.fail,b.findings
+           FROM baseline_scans b
+           JOIN (
+               SELECT asset_id, MAX(id) id FROM baseline_scans
+               WHERE state='done' AND project=? GROUP BY asset_id
+           ) latest ON b.id=latest.id""",
+        (project,),
+    )
+    targets = []
+    for item in done:
+        try:
+            stored = json.loads(item.get("findings") or "[]")
+        except (TypeError, ValueError):
+            stored = []
+        if not isinstance(stored, list):
+            stored = []
+        calm_small_json(db, item["id"], stored)
+        item["passed"] = sum(1 for f in stored if isinstance(f, dict) and f.get("level") == "pass")
+        item["warn"] = sum(1 for f in stored if isinstance(f, dict) and f.get("level") == "warn")
+        item["fail"] = sum(1 for f in stored if isinstance(f, dict) and f.get("level") == "fail")
+        risks, more = _risk_items(json.dumps(stored, ensure_ascii=False))
+        item.pop("findings", None)
+        item["risks"] = risks
+        item["risks_more"] = more
+        item["layerLabel"] = LAYER_LABELS.get(item.get("layer") or "all", "全四层基线核查")
+        targets.append(item)
+    targets.sort(key=lambda row: (-(row["fail"] or 0), -(row["warn"] or 0), row["target"] or ""))
+    attempts = rows(
+        db,
+        """SELECT b.asset_id,b.target,b.state,b.ts,b.summary
+           FROM baseline_scans b
+           JOIN (
+               SELECT asset_id, MAX(id) id FROM baseline_scans
+               WHERE project=? GROUP BY asset_id
+           ) latest ON b.id=latest.id""",
+        (project,),
+    )
+    return {"project": project, "targets": targets, "attempts": attempts}
+
+
 def history(db, project: str = "", asset_id: str = "", limit: int = 20):
     where = "WHERE 1"
     args = []
@@ -1053,7 +1438,15 @@ def history(db, project: str = "", asset_id: str = "", limit: int = 20):
         [*args, limit],
     )
     for item in data:
-        item["findings"] = json.loads(item["findings"] or "[]")
+        try:
+            item["findings"] = json.loads(item["findings"] or "[]")
+        except (TypeError, ValueError):
+            item["findings"] = []
+        if isinstance(item["findings"], list):
+            calm_small_json(db, item["id"], item["findings"])
+            item["passed"] = sum(1 for f in item["findings"] if isinstance(f, dict) and f.get("level") == "pass")
+            item["warn"] = sum(1 for f in item["findings"] if isinstance(f, dict) and f.get("level") == "warn")
+            item["fail"] = sum(1 for f in item["findings"] if isinstance(f, dict) and f.get("level") == "fail")
         item["progress"] = json.loads(item["progress"] or "{}")
         item["layerLabel"] = LAYER_LABELS.get(item.get("layer", "all"), "全四层基线核查")
     return data

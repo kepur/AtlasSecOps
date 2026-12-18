@@ -1,8 +1,8 @@
-"""Sanitized, body-free description of one HTTP exchange sent by this console.
+"""Sanitized description of one HTTP exchange sent by this console.
 
-The record is meant to be complete enough to explain what was sent and what came
-back (request line, headers, connection, timing, response headers) while never
-keeping response or request bodies, cookie values, credentials or query values.
+The record keeps the request line, headers, connection, timing, and a short
+preview of an HTTP 200 body so the operator can see what came back. Cookie
+values, credentials, and query values are still removed.
 """
 
 import http.client
@@ -75,7 +75,7 @@ def scrub(value):
     value = re.sub(r"eyJ[\w-]{6,}\.[\w-]+(?:\.[\w-]*)?", HIDDEN, value)
     value = re.sub(r"([?&][^=&\s\"'<>;,]{1,60}=)[^&\s\"'<>;,]*", r"\1" + HIDDEN, value)
     value = re.sub(
-        r"(?i)\b(bearer|basic|token|password|passwd|secret|api[_-]?key|session(?:id)?)\b(\s*[=:]\s*|\s+)[^\s;,\"']{4,}",
+        r"(?i)([A-Za-z0-9_.-]*(?:bearer|basic|token|password|passwd|secret|api[_-]?key|session(?:id)?))(\s*[=:]\s*|\s+)[^\s;,\"']{4,}",
         r"\1\2" + HIDDEN,
         value,
     )
@@ -226,9 +226,13 @@ class Trace:
             "headers": redact_headers(resp.getheaders()),
         }
 
-    def body(self, size, limit):
+    def body(self, size, limit, text=""):
         self.lap("download")
-        self.data["response"].update(bytes=size, truncated=size >= limit)
+        preview = ""
+        response = self.data.get("response") or {}
+        if text and response.get("status") == 200:
+            preview = scrub(text)[:1200]
+        self.data["response"].update(bytes=size, truncated=size >= limit, preview=preview)
 
     def fail(self, exc):
         self.data["error"] = describe(exc)

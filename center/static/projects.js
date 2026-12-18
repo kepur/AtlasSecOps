@@ -317,7 +317,7 @@ function showDomains() {
                 '<div class="rowOps">' +
                   (r.managed
                     ? (canProbe(r) ? link("立即检查", "probeOne", r.id) : "") +
-                      btn("全局扫描", "secStart", r.id, "primary small") +
+                      btn("基础检查", "secStart", r.id, "small") +
                       '<select class="layerPick" aria-label="指定层扫描" data-asset-id="' +
                       esc(r.id) +
                       '"><option value="">按层…</option>' +
@@ -381,7 +381,7 @@ function projectPage() {
     icon(8, 23) +
     projectMenu(currentProject) +
     (canEdit() && selected
-      ? link("项目设置 · 每 " + intervals[selected.interval], "projectSettings")
+      ? link("定期检查 · 每 " + intervals[selected.interval], "secOpenSchedule", currentProject)
       : "") +
     '</div><div class="actions">' +
     badge("共 " + state.projects.length + " 个项目", "blue") +

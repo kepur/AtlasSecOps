@@ -888,7 +888,8 @@ async function deliveryPage() {
   mount(
     $("#content"),
     "14",
-    tabsBar(deliveryTabs, tab, "deliveryTab") +
+    probeSwitch(14) +
+      tabsBar(deliveryTabs, tab, "deliveryTab") +
       keep("deliveryBody", skeleton(5)),
   );
   const root = $("#deliveryBody");

@@ -107,7 +107,7 @@ const desc = {
   3: "告警事件、处理建议、投递记录与通知设置",
   6: "采集方式、服务状态、配置版本与操作审计",
   8: "跟踪公开漏洞、厂商零日预警和项目处置进度",
-  9: "对授权域名执行分层安全扫描，实时查看进度、结论与每一个请求",
+  9: "按项目批量扫描。先看项目报告里哪些目标有高危、中危，再进入目标查看扫描记录和请求明细",
   10: "接口请求记录、客户端地址核验、可信代理与 CDN 地址池",
   13: "授权台账、任务编排、复现验证、边界评估与发布配置",
   14: "项目批量接入、XFF 专项指标、可解释 CVE 匹配、复测处置、请求记录与导出、调度限额、真实探测与容量验收",
@@ -125,14 +125,15 @@ const pageViews = {
   0: ["overview", "events", "access", "traffic", "blocks"],
   3: ["events", "plans", "deliveries", "rules"],
   6: ["sources", "status", "audit", "extras"],
-  9: ["layers", "reports"],
+  9: ["layers", "combo", "sched", "reports"],
   10: ["requests", "xff", "policy", "cdn", "trials", "lab"],
   14: ["onboard", "xff", "intel", "cases", "requests", "ops", "probe", "acceptance"],
 };
 const navGroups = [
   ["监测", [0, 1, 3]],
-  ["安全", [9, 10, 8]],
-  ["平台", [6, 13, 14]],
+  // 接口与防伪造(10)并入交付与探测(14)：导航只留一个入口，页内用分段开关切换。
+  ["安全", [9, 14, 8]],
+  ["平台", [6, 13]],
 ];
 const navIcons = [0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 13, 1, 3];
 const slugs = [
@@ -245,7 +246,23 @@ bind($("#rotate"), async (v) => {
   $("#rotate").reset();
   await enter();
 });
-bind($("#modal"), (v) => submitter?.(v));
+$("#modal").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const form = ev.currentTarget;
+  if (form.dataset.busy) return;
+  form.dataset.busy = "1";
+  const err = form.querySelector(".error");
+  if (err) err.textContent = "";
+  try {
+    await submitter?.(values(form));
+  } catch (e) {
+    const message = e.message || "操作失败";
+    if (err) err.textContent = message;
+    else toast(message);
+  } finally {
+    delete form.dataset.busy;
+  }
+};
 async function enter() {
   me = await api("me");
   $("#auth").hidden = me.rotate;
@@ -542,7 +559,7 @@ function drawNav() {
     0: [state.assets.filter(isDown).length, "red"],
     3: [openAlerts().length, "amber"],
     9: [live.active.filter((r) => r.kind === "baseline").length, "blue"],
-    10: [live.active.filter((r) => r.kind !== "baseline").length, "blue"],
+    14: [live.active.filter((r) => r.kind !== "baseline").length, "blue"],
   };
   patch(
     $("nav"),
@@ -562,7 +579,7 @@ function drawNav() {
                   (count[i]?.[0] ? badge(count[i][0], count[i][1]) : ""),
                 "page",
                 i,
-                i === page ? "active" : "",
+                i === page || (i === 14 && page === 10) ? "active" : "",
               ),
             )
             .join("") +
@@ -573,6 +590,15 @@ function drawNav() {
 }
 // Actions belong to the page title; pages that load data fill them themselves.
 const titleActions = (html) => patch($("#title .actions"), html);
+// 交付与探测(14) 与 接口与防伪造(10) 合并为一个菜单后，页内用这个分段开关互相切换。
+function probeSwitch(active) {
+  return (
+    '<div class="chips subnav" role="tablist">' +
+    btn("交付与探测", "page", 14, active === 14 ? "chosen" : "") +
+    btn("接口与防伪造", "page", 10, active === 10 ? "chosen" : "") +
+    "</div>"
+  );
+}
 function render() {
   const s = state,
     admin = me.role === "admin",
@@ -582,7 +608,8 @@ function render() {
   drawNav();
   patch(
     $("#crumb"),
-    navGroups.find(([, list]) => list.includes(page))[0] +
+    (navGroups.find(([, list]) => list.includes(page)) ||
+      navGroups.find(([, list]) => list.includes(page === 10 ? 14 : page)) || ["安全"])[0] +
       "<i>/</i><b>" +
       pages[page] +
       "</b>",
@@ -1476,7 +1503,7 @@ async function detail(a) {
   );
   if (a.managed)
     footerTools(
-      (canEdit() && a.approved && a.enabled !== false ? btn("立即扫描", "secStart", a.id) : "") +
+      (canEdit() && a.approved && a.enabled !== false ? btn("基础检查", "secStart", a.id) : "") +
         btn("分层扫描", "secOpen", a.id) +
         btn("请求记录", "secRequests", a.id) +
         btn("XFF 核验", "secXffAsset", a.id),
@@ -1693,6 +1720,7 @@ enter().catch((e) => {
 });
 // `view` names a tab of the page. Unknown ones fall back to the page's first view.
 function openPage(next, view) {
+  const prev = page;
   const [target, moved] = pageMoved[next] || [next];
   page = target;
   if (pageViews[page]) {
@@ -1700,7 +1728,11 @@ function openPage(next, view) {
     secTabs[page] = pageViews[page].includes(wanted) ? wanted : pageViews[page][0];
   }
   if (page === 0) assetView = next === 2 ? "cert" : "";
-  if (page === 10) {
+  if (page === 9) {
+    secAsset = secProject = "";
+    Object.assign(scanView, { run: 0, tab: "", level: "" });
+  }
+  if (page === 10 && prev !== 10) {
     secAsset = secProject = "";
     Object.assign(xffQuery, { outcome: "", origin: "", unlinked: "", conflict: "", rid: "", page: 1 });
   }

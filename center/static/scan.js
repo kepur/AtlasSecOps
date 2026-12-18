@@ -13,6 +13,7 @@ const live = {
   stale: null,
 };
 const scanView = { run: 0, tab: "", level: "" };
+const scanSort = { key: "", dir: 1 };
 const scanLogs = new Map();
 const isActive = (r) => ["queued", "running"].includes(r?.state);
 const serverNow = () => Date.now() / 1000 + live.skew;
@@ -259,10 +260,47 @@ const statusBadge = (r) =>
   r.status
     ? badge(r.status, r.status < 300 ? "green" : r.status < 400 ? "blue" : r.status < 500 ? "" : "amber")
     : badge(r.error || "无响应", "red");
+function sortValue(row, key) {
+  if (key === "seq") return row.seq || 0;
+  if (key === "ts") return row.ts || 0;
+  if (key === "req") return (row.method || "") + " " + (row.path || "");
+  if (key === "status") return row.status || 0;
+  if (key === "level") return levelOrder[row.level] ?? 9;
+  if (key === "note") return row.note || "";
+  if (key === "ms") return Number(row.ms) || 0;
+  if (key === "bytes") return Number(row.bytes) || 0;
+  if (key === "type") return row.type || "";
+  return "";
+}
+function sortedRequests(items) {
+  if (!scanSort.key) return items;
+  const dir = scanSort.dir;
+  return [...items].sort((a, b) => {
+    const av = sortValue(a, scanSort.key),
+      bv = sortValue(b, scanSort.key);
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+    return String(av).localeCompare(String(bv), "zh") * dir;
+  });
+}
+function sortHead(label, key) {
+  const mark = scanSort.key === key ? (scanSort.dir > 0 ? " ↑" : " ↓") : "";
+  return btn(label + mark, "scanSort", key, "link");
+}
 function requestTable(kind, id, items) {
+  const rows = sortedRequests(items);
   return table(
-    ["#", "时间", "请求", "响应", "判定", "检查内容", "耗时", "大小", "类型"],
-    items.map((r) => [
+    [
+      sortHead("#", "seq"),
+      sortHead("时间", "ts"),
+      sortHead("请求", "req"),
+      sortHead("响应", "status"),
+      sortHead("判定", "level"),
+      sortHead("检查内容", "note"),
+      sortHead("耗时", "ms"),
+      sortHead("大小", "bytes"),
+      sortHead("类型", "type"),
+    ],
+    rows.map((r) => [
       r.seq,
       clock(r.ts),
       '<span class="method">' +
@@ -365,6 +403,54 @@ function runHistory(runs) {
     }),
   );
 }
+// 报告只给这次扫描的结论：覆盖、高中危数量和风险名称。逐项检查在「检查结论」，每次请求在「请求明细」。
+function scanReport(run) {
+  const log = scanLog("baseline", run.id),
+    findings = run.findings || [],
+    p = run.progress || {},
+    total = p.total || run.requests || log.items.length || 0,
+    done = p.done || run.requests || log.items.length || 0,
+    high = findings.filter((f) => f.level === "fail").length,
+    mid = findings.filter((f) => f.level === "warn").length,
+    pass = findings.filter((f) => f.level === "pass").length,
+    cveHits = (secData?.scannerResults || []).filter(
+      (r) => (!secAsset || r.asset_id === secAsset) && ["suspected", "confirmed"].includes(r.status),
+    ).length,
+    xff = findings.filter((f) => f.tag === "xff-bypass").length;
+  const names = (level) => {
+    const uniq = [...new Set(findings.filter((f) => f.level === level).map((f) => f.item).filter(Boolean))];
+    if (!uniq.length) return "";
+    return uniq.slice(0, 6).map((n) => esc(n)).join("、") + (uniq.length > 6 ? " 等 " + uniq.length + " 项" : "");
+  };
+  const overview = panel(
+    "扫描报告 · 概览　<small>#" + run.id + "　" + tm(run.ts) + "</small>",
+    '<div class="info line"><span>请求覆盖 <b>' +
+      (total ? percent(done, total) : 0) +
+      "%</b>（" +
+      done +
+      (total && total !== done ? " / " + total : "") +
+      " 个请求）" +
+      (p.finished && p.started ? "　·　用时 " + span(p.finished - p.started) : "") +
+      (p.errors ? "　·　" + p.errors + " 个连接异常" : "") +
+      "</span></div>" +
+      '<div class="chips">' +
+      badge("高危 " + high, high ? "red" : "") +
+      badge("中危 " + mid, mid ? "amber" : "") +
+      badge("通过 " + pass, "green") +
+      badge("CVE 命中 " + cveHits, cveHits ? "red" : "") +
+      (xff ? badge("XFF 伪造越权 " + xff, "red") : "") +
+      "</div>" +
+      (high || mid
+        ? "<p>" +
+          (high ? "高危：" + names("fail") + "。" : "") +
+          (mid ? (high ? " " : "") + "中危：" + names("warn") + "。" : "") +
+          "</p>"
+        : "<p>本次没有高危或中危。</p>") +
+      '<p class="note">逐项结论在「检查结论」，每次请求在「请求明细」。</p>',
+    '<div class="wrap">' + esc(run.summary || "") + "</div>",
+  );
+  return overview;
+}
 function scanConsole() {
   const runs = scanRuns(),
     run = currentRun(runs),
@@ -372,7 +458,7 @@ function scanConsole() {
     target = state.assets.find((r) => r.id === secAsset);
   const start =
     canEdit() && !busy
-      ? btn("全局扫描", "secStart", secAsset, "primary")
+      ? btn(secAsset ? "基础检查" : "基础检查（全项目）", "secStart", secAsset, "")
       : "";
   const picks =
     canEdit() && !busy
@@ -391,7 +477,7 @@ function scanConsole() {
       start,
     );
   const active = isActive(run),
-    tab = scanView.tab || (active ? "requests" : "findings"),
+    tab = scanView.tab || (active ? "requests" : "report"),
     p = run.progress || {},
     log = scanLog("baseline", run.id);
   const tools =
@@ -422,6 +508,7 @@ function scanConsole() {
       picks +
       tabsBar(
         [
+          ["report", "报告"],
           ["findings", "检查结论", run.findings?.length || 0],
           ["requests", "请求明细", log.items.length || run.requests || 0],
           ["history", "扫描记录", runs.length],
@@ -432,11 +519,13 @@ function scanConsole() {
       '<div data-key="tab-' +
       tab +
       '">' +
-      (tab === "findings"
-        ? runFindings(run)
-        : tab === "requests"
-          ? runRequests(run)
-          : runHistory(runs)) +
+      (tab === "report"
+        ? scanReport(run)
+        : tab === "findings"
+          ? runFindings(run)
+          : tab === "requests"
+            ? runRequests(run)
+            : runHistory(runs)) +
       "</div>",
     tools,
   );
@@ -546,10 +635,12 @@ function comboPanel(d) {
     cat = combos.catalog || { cve: [], layers: [] },
     history = combos.history || [],
     busy = history.some((r) => ["queued", "running"].includes(r.state)),
-    can = intelEdit() && !!secAsset;
+    can = intelEdit();
   const body =
     deepComboBlock(d) +
-    '<p class="note">一键组合扫描在 L2 授权范围内发送只读检测载荷（SQL/XSS/SSTI/LFI/命令注入、XFF/CDN 伪造等），把每一跳命中写入「报告与复核」队列作为<b>候选证据</b>。结论最高为“可达候选”，<b>必须人工复核后方可确认漏洞</b>；真实串联复现仅限 L3 隔离靶场。</p>' +
+    '<p class="note">一键组合扫描在 L2 授权范围内发送只读检测载荷（SQL/XSS/SSTI/LFI/命令注入、XFF/CDN 伪造等），把每一跳命中写入「复核」队列作为<b>候选证据</b>。结论最高为“可达候选”，<b>必须人工复核后方可确认漏洞</b>；真实串联复现仅限 L3 隔离靶场。' +
+    (secAsset ? "" : "未选择域名时，对<b>本项目全部已授权域名</b>逐个发起。") +
+    "</p>" +
     (can
       ? '<div class="chips layerChips"><span>分层组合</span>' +
         comboButtons(cat.layers, "layer", busy) +
@@ -557,9 +648,7 @@ function comboPanel(d) {
         '<div class="chips layerChips"><span>CVE 组合</span>' +
         comboButtons(cat.cve, "cve", busy) +
         "</div>"
-      : !secAsset
-        ? '<p class="muted">请先选择已登记的域名。</p>'
-        : '<p class="muted">仅管理员或安全分析员可发起组合扫描。</p>') +
+      : '<p class="muted">仅管理员或安全分析员可发起组合扫描。</p>') +
     comboHistory(history);
   return panel(
     "一键组合扫描　<small>CVE 组合 · 分层组合</small>",
@@ -659,6 +748,8 @@ function drawLive() {
     patch(root, scanConsole());
     loadRunLog();
   }
+  const wave = $("#projectWave");
+  if (wave && page === 9 && secProject && !secAsset) patch(wave, projectWave());
   const tasks = $("#taskLive");
   if (tasks) patch(tasks, taskLive(secTabs[10] === "lab" ? "lab" : "trial"));
 }
@@ -756,7 +847,30 @@ function exchangeView(r, x) {
         (x.path || r.path || r.uri || "/"),
     ) +
     "</code></p>" +
-    (r.note ? "<p>" + esc(r.note) + "</p>" : "") +
+    (x.purpose
+      ? factsView(
+          [
+            ["为什么", esc(x.purpose.why || r.note || "—")],
+            ["CVE", esc(x.purpose.cve_id || "—")],
+            [
+              "载荷",
+              esc(
+                [x.purpose.payload_id, x.purpose.payload_file].filter(Boolean).join(" · ") || "—",
+              ),
+            ],
+            ["组合", esc(x.purpose.combo_name || "—")],
+            ["交叉层次", esc(x.purpose.combo_layers || "—")],
+            [
+              "搭配",
+              esc(
+                (x.purpose.combo_cves || []).join("、") || x.purpose.combo_steps || "—",
+              ),
+            ],
+          ].filter(([, v]) => v && v !== "—"),
+        )
+      : r.note
+        ? "<p>" + esc(r.note) + "</p>"
+        : "") +
     factsView([
       ["响应", statusBadge(r) + (resp?.reason ? " " + esc(resp.reason) : "") + (resp?.http ? " <small>HTTP/" + esc(resp.http) + "</small>" : "")],
       ["总耗时", fmt(total, " ms")],
@@ -791,7 +905,17 @@ function exchangeView(r, x) {
         ])
       : "") +
     (x.request?.bytes ? "<p>请求正文 " + size(x.request.bytes) + "，内容不保存。</p>" : "") +
-    '<p class="muted">响应正文、Cookie 值、认证信息和查询参数值不会保存。含义不明的自定义头只记录名称与长度。</p></div>'
+    (resp?.preview
+      ? "<h3>返回正文</h3><pre style=\"white-space:pre-wrap;max-height:240px;overflow:auto\">" +
+        esc(resp.preview) +
+        "</pre>" +
+        (resp.truncated ? '<p class="muted">正文较长，只保留前段。</p>' : "")
+      : r.status === 200 && resp?.bytes != null && resp.bytes <= 200
+        ? '<p class="note">这次只记下长度 ' +
+          resp.bytes +
+          " 字节，没有留下正文。不超过 200 字节，是程序默认的 JSON 句式，不记为风险。再跑一次基础检查后，这里会显示返回内容。</p>"
+        : '<p class="muted">这次没有留下响应正文。再检查一次后，HTTP 200 的返回内容会记在这里（口令、令牌已去掉）。</p>') +
+    "</div>"
   );
 }
 function footerTools(html) {
@@ -820,7 +944,16 @@ async function scanAction(action, id) {
   const [kind, key, seq] = String(id).split("/");
   if (action === "scanTab") scanView.tab = id;
   if (action === "scanLevel") scanView.level = id;
-  if (action === "scanRun") Object.assign(scanView, { run: +id, tab: "findings", level: "" });
+  if (action === "scanSort") {
+    if (scanSort.key === id) scanSort.dir = -scanSort.dir;
+    else {
+      scanSort.key = id;
+      scanSort.dir = ["seq", "ts", "status", "ms", "bytes", "level"].includes(id) ? -1 : 1;
+    }
+    drawLive();
+    return;
+  }
+  if (action === "scanRun") Object.assign(scanView, { run: +id, tab: "report", level: "" });
   if (["scanTab", "scanLevel", "scanRun"].includes(action)) {
     drawLive();
     if (action === "scanRun") followScans();

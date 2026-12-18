@@ -1,22 +1,22 @@
-"""按项目三档定时扫描编排（每小时基线 / 每日 CVE 全量 / 深度跨层组合白帽验证）。
+"""按项目三档定时扫描编排（基础检查 / CVE 全量 / 白帽交叉）。
 
-引擎（baseline / cve_sweep / combo_sweep）与告警都已存在，本模块只做"到点把对应档次
-排进既有队列"并推进下次到期时间；真正的探测由 worker 既有 claim 循环执行。
+到点把对应档次排进既有队列并推进下次到期时间；真正的探测由 worker 执行。
+三档互不叠加：CVE 全量不跑基础检查，白帽交叉不跑 CVE 全量和基础检查。
 
-安全：默认三档全部关闭，须管理员在界面开启后方自动排程；授权由各引擎自身强制
-（baseline 校验 projects.allowed，cve_sweep/combo_sweep 走授权资产）。引擎已有活跃
-任务、或项目无授权资产时静默跳过（仍推进 next_due，不空转）。
+安全：默认三档全部关闭，须管理员在界面开启后方自动排程；授权由各引擎自身强制。
+引擎已有活跃任务、或项目无授权资产时静默跳过（仍推进 next_due，不空转）。
 """
 
 from atlasec.core.db import audit, clean, now
 from atlasec.modules.assets.projects import InputError
 from atlasec.modules.delivery import ops as delivery_ops
-from atlasec.scanners import combo_sweep, cve_sweep
+from atlasec.modules.web_audit import combos
+from atlasec.scanners import cve_sweep
 
 TIERS = ("hourly", "daily", "deep")
-TIER_LABELS = {"hourly": "每小时基线", "daily": "每日 CVE 全量", "deep": "深度跨层组合"}
+TIER_LABELS = {"hourly": "基础检查", "daily": "CVE全量", "deep": "白帽交叉"}
 DEFAULT_INTERVAL = {"hourly": 1, "daily": 24, "deep": 168}
-MIN_INTERVAL = {"hourly": 1, "daily": 6, "deep": 24}
+MIN_INTERVAL = {"hourly": 1, "daily": 1, "deep": 1}  # 自定义周期可缩短至 1h（不强制最短）
 MAX_INTERVAL = {"hourly": 24, "daily": 168, "deep": 720}
 
 
@@ -96,10 +96,10 @@ def _enqueue(db, actor, project, tier, interval_hours):
         return f"基线入队 {cve_sweep._enqueue_baseline(db, actor, assets)} 项"
     if tier == "daily":
         cve_sweep.start(db, actor, {"project": project, "window_hours": interval_hours})
-        return "CVE 全量白帽探测已启动"
+        return "CVE 全量已启动"
     if tier == "deep":
-        combo_sweep.start(db, actor, {"project": project, "window_hours": interval_hours, "depth": 2})
-        return "深度跨层组合已启动"
+        combos.start_whitehat(db, actor, {"project": project, "confirmed": True})
+        return "白帽交叉已排队"
     return "未知档次"
 
 

@@ -97,7 +97,13 @@ def run():
     init()
     with (STATE / "worker.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _run_locked()
+        while True:
+            try:
+                _run_locked()
+                return
+            except Exception:
+                # A locked database used to kill the process and leave sweeps at 0.
+                time.sleep(2)
 
 
 def _run_locked():

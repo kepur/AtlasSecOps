@@ -55,6 +55,21 @@ class CveSweep(unittest.TestCase):
         )
         self.enterContext(patch.object(cve_sweep, "config", lambda db: (1, ASSETS)))
 
+    def test_enrolled_project_skips_component_list(self):
+        with database(True) as db:
+            db.execute("DELETE FROM exposure")
+            cve_sweep.enroll(db, "alice", "p1")
+        with patch.object(cve_sweep.catalog, "approved_cve_ids", lambda: [APPROVED_CVE]):
+            with database() as db:
+                _assets, tasks = cve_sweep.candidates(db, "p1")
+        self.assertEqual([t["cve_id"] for t in tasks], [APPROVED_CVE])
+
+    def test_without_enroll_or_components_schedules_nothing(self):
+        with database(True) as db:
+            db.execute("DELETE FROM exposure")
+            _assets, tasks = cve_sweep.candidates(db, "p1")
+        self.assertEqual(tasks, [])
+
     def test_candidates_only_approved(self):
         with database() as db:
             assets, tasks = cve_sweep.candidates(db, "p1")
@@ -103,6 +118,54 @@ class CveSweep(unittest.TestCase):
         self.assertEqual(t["observed"], 2)
         self.assertEqual(s["state"], "done")  # 唯一任务完成 → 批次完成
         self.assertEqual(s["observed"], 2)
+
+    def test_enrolled_project_authorizes_its_domains(self):
+        calls = []
+        with database(True) as db:
+            db.execute("UPDATE authorizations SET revoked=1 WHERE id='AUTH-S'")
+            cve_sweep.enroll(db, "alice", "p1")
+            cve_sweep.start(db, "admin", {"project": "p1"})
+            task = cve_sweep.claim(db, now())
+            with patch.object(security, "_project_hosts", lambda db, project: {TARGET} if project == "p1" else set()):
+                decision = security.authorize_action(db, "project:p1", "https://" + TARGET + "/", "detect", gate="L2")
+        self.assertTrue(decision["allowed"])
+        self.assertEqual(decision["reason"], "project_authorized")
+        with patch.object(
+            cve_sweep.cve_probe,
+            "execute",
+            lambda db, actor, b, **k: calls.append(b) or {"observed": 0, "state": "not_observed"},
+        ):
+            cve_sweep.run(task)
+        self.assertEqual(calls[0]["authorization_id"], "project:p1")
+
+    def test_combo_submit_uses_project_enrollment(self):
+        from atlasec.modules.web_audit import combos
+
+        asset = {
+            "target": "https://" + TARGET + "/",
+            "project": "p1",
+            "managed": True,
+            "enabled": True,
+        }
+        with database(True) as db:
+            db.execute("UPDATE authorizations SET revoked=1 WHERE id='AUTH-S'")
+            cve_sweep.enroll(db, "alice", "p1")
+            with (
+                patch.object(combos, "_asset", lambda db, asset_id: asset),
+                patch.object(cve_sweep, "config", lambda db: (1, {"a-1": asset})),
+                patch.object(security, "_project_hosts", lambda db, project: {TARGET} if project == "p1" else set()),
+                patch.object(combos.lab, "_planned", lambda profile, kind: 1),
+            ):
+                res = combos.submit(
+                    db,
+                    "alice",
+                    {"kind": "layer", "combo_id": "network", "asset_id": "a-1", "confirmed": True},
+                )
+            row = db.execute(
+                "SELECT authorization_id,state FROM combo_runs WHERE id=?", (res["id"],)
+            ).fetchone()
+        self.assertEqual(row["authorization_id"], "project:p1")
+        self.assertEqual(row["state"], "queued")
 
     def test_run_skips_without_authorization(self):
         with database(True) as db:

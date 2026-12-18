@@ -525,6 +525,11 @@ def all_payloads(root=None, valid_only=False):
     return items
 
 
+def approved_cve_ids(root=None):
+    """CVE ids that already have a human-approved, valid detect payload."""
+    return [row["cve"] for row in summary(root) if row.get("approved")]
+
+
 def summary(root=None):
     key = ("summary", _lib_signature(root))
     cached = _RESULT_CACHE.get(key)

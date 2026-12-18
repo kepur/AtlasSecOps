@@ -718,7 +718,7 @@ class Prober:
                 with conn.getresponse() as response:
                     trace.response(response)
                     raw = response.read(MAX_BODY)
-                    trace.body(len(raw), MAX_BODY)
+                    trace.body(len(raw), MAX_BODY, raw.decode("utf-8", "replace"))
                     headers_out = {}
                     set_cookie = []
                     for k, v in response.getheaders():

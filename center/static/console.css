@@ -210,6 +210,22 @@
   margin: 10px 0 0;
   padding: 0;
 }
+.scanCrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 var(--gap);
+  font-size: 13px;
+}
+.scanCrumbs i {
+  color: #b7c1d2;
+  font-style: normal;
+}
+.scanCrumbs b {
+  font-weight: 600;
+  color: var(--ink);
+}
 .layerBox {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
