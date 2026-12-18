@@ -20,6 +20,8 @@ AtlasSecOps Linux 一键安装脚本
   --user USER      运行用户（默认 atlasec）
   --offline        强制离线安装（使用同级或上一级 wheels/ 目录）
   --no-start       仅安装并初始化，不立即启动服务
+
+离线包内的 runtime/ 是自带的 Python 3.12。有这份运行时时，目标机不需要安装 python3 或 python3-venv。
   -h, --help       显示帮助
 EOF
 }
@@ -58,19 +60,41 @@ if [[ -d "$WHEELS_DIR" ]] && compgen -G "$WHEELS_DIR/*.whl" >/dev/null; then
   OFFLINE=1
 fi
 
-# 选择 Python 3.12 / Python 3.10+
+# 离线包优先使用自带 Python。源码目录直接安装时才回退到系统解释器。
+BUNDLED_PY=0
 PYTHON_BIN=""
-for cand in python3.12 python3.11 python3.10 python3; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-      PYTHON_BIN="$(command -v "$cand")"
-      break
-    fi
+if [[ -x "$SCRIPT_DIR/runtime/bin/python3" ]]; then
+  rm -rf "$PREFIX/runtime.new"
+  mkdir -p "$PREFIX/runtime.new"
+  cp -a "$SCRIPT_DIR/runtime/." "$PREFIX/runtime.new/"
+  rm -rf "$PREFIX/runtime"
+  mv "$PREFIX/runtime.new" "$PREFIX/runtime"
+  PYTHON_BIN="$PREFIX/runtime/bin/python3"
+  BUNDLED_PY=1
+  if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+    echo "自带的 Python 无法在本机运行。离线包需要 glibc 2.17 及以上的 Linux（x86_64 或 arm64），不支持 Alpine 等 musl 系统。请改用 Docker 安装。" >&2
+    exit 1
   fi
-done
+else
+  for cand in python3.12 python3.11 python3.10 python3; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        PYTHON_BIN="$(command -v "$cand")"
+        break
+      fi
+    fi
+  done
+fi
 if [[ -z "$PYTHON_BIN" ]]; then
-  echo "未找到 Python 3.10+（推荐 Python 3.12），请先安装 python3 与 python3-venv" >&2
+  if [[ "$OFFLINE" -eq 1 ]]; then
+    echo "离线包里没有 runtime/，目标机也没有 Python 3.10+。请用当前的 build-bundle.sh 重新打包；新包自带 Python，不需要安装 python3 或 python3-venv。" >&2
+  else
+    echo "未找到 Python 3.10+。源码安装需要 python3 与 python3-venv；发布用的离线包不需要。" >&2
+  fi
   exit 1
+fi
+if [[ "$BUNDLED_PY" -eq 0 && "$OFFLINE" -eq 1 ]]; then
+  echo "警告: 这个离线包没有自带 Python，仍在使用系统解释器 ${PYTHON_BIN}。重新打包后可去掉该依赖。" >&2
 fi
 
 # 创建运行用户
@@ -96,8 +120,18 @@ for extra in migrations cve_poc repro_labs; do
   [[ -d "$SRC_DIR/$extra" ]] && cp -R "$SRC_DIR/$extra" "$PREFIX/app/$extra"
 done
 
-# 初始化独立 venv 并安装依赖
+# 初始化独立 venv 并安装依赖。自带 Python 升级后，旧 venv 若仍指向系统解释器则重建。
+NEED_VENV=0
 if [[ ! -x "$PREFIX/app/.venv/bin/python" ]]; then
+  NEED_VENV=1
+elif [[ "$BUNDLED_PY" -eq 1 ]]; then
+  VENV_HOME="$(awk -F' = ' '/^home / {print $2; exit}' "$PREFIX/app/.venv/pyvenv.cfg" 2>/dev/null || true)"
+  if [[ "$VENV_HOME" != "$PREFIX/runtime/bin" ]]; then
+    NEED_VENV=1
+  fi
+fi
+if [[ "$NEED_VENV" -eq 1 ]]; then
+  rm -rf "$PREFIX/app/.venv"
   "$PYTHON_BIN" -m venv "$PREFIX/app/.venv"
 fi
 PIP="$PREFIX/app/.venv/bin/pip"
@@ -153,6 +187,7 @@ fi
 
 chown -R "$RUN_USER:$RUN_USER" "$PREFIX/data" "$PREFIX/run" "$PREFIX/logs" "$PREFIX/conf"
 chown -R root:root "$PREFIX/app" "$PREFIX/bin"
+[[ -d "$PREFIX/runtime" ]] && chown -R root:root "$PREFIX/runtime"
 chmod 0750 "$PREFIX/conf"
 chmod 0640 "$PREFIX/conf/atlasec.conf"
 chgrp "$RUN_USER" "$PREFIX/conf/atlasec.conf" || true
@@ -183,6 +218,11 @@ echo ""
 echo "=================================================="
 echo " AtlasSecOps 安装完成"
 echo " 安装目录: $PREFIX"
+if [[ "$BUNDLED_PY" -eq 1 ]]; then
+  echo " Python:    安装包自带 $("$PYTHON_BIN" -V 2>&1)，不依赖系统 Python"
+else
+  echo " Python:    系统解释器 $PYTHON_BIN"
+fi
 echo " 配置文件: $PREFIX/conf/atlasec.conf"
 echo " 管理命令: atlasec -t | atlasec -s reload | atlasec status"
 if [[ "$HAS_SYSTEMD" -eq 1 ]]; then

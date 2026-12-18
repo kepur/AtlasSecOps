@@ -26,25 +26,27 @@
 
 #### 方式一：Linux 离线一键安装包（推荐，通用各发行版，支持纯内网）
 
-从 [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) 下载对应架构的离线压缩包及校验文件（以 `v1.0.0`、`x86_64` 为例）：
+从 [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) 下载对应架构的离线压缩包及校验文件（以 `v1.0.1`、`x86_64` 为例）：
 
 ```bash
 # 1. 下载离线包与 SHA256 校验文件（内网环境可直接上传至目标机）
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.0/atlasec-linux-x86_64.tar.gz
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.0/atlasec-linux-x86_64.tar.gz.sha256
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz.sha256
 
 # 2. 校验完整性并解压
 sha256sum -c atlasec-linux-x86_64.tar.gz.sha256
 tar -xzf atlasec-linux-x86_64.tar.gz
 cd atlasec-linux-x86_64
 
-# 3. 一键离线安装（需目标机具备 Python 3.10+ 与 python3-venv）
+# 3. 一键离线安装（目标机不需要预装 Python）
 sudo ./install.sh --offline
 ```
 
+目标机不需要安装 `python3` 或 `python3-venv`，也不需要联网。离线包自带 Python 3.12，装到 `/opt/atlasec/runtime`。需要 glibc 2.17 及以上的 Linux（Ubuntu、Debian、RHEL、CentOS、Rocky、麒麟等）。Alpine 等 musl 系统不支持这个包，请改用下面的 Docker 方式。已经打好、包内没有 `runtime/` 的旧包仍会要求系统 Python，需要用当前脚本重新打包。
+
 安装脚本会自动完成：
 1. 创建运行用户 `atlasec` 及标准目录 `/opt/atlasec/{app,bin,conf,data,run,logs}`；
-2. 在 `/opt/atlasec/app/.venv` 内纯离线安装内置 `wheels/` 依赖；
+2. 使用包内 Python 在 `/opt/atlasec/app/.venv` 纯离线安装内置 `wheels/` 依赖；
 3. 首次安装自动生成 `/opt/atlasec/conf/atlasec.conf` 与 `/opt/atlasec/conf/allow.txt`（后续覆盖升级不会覆盖已有配置与数据库）；
 4. 注册 `systemd` 服务 `/etc/systemd/system/atlasec.service` 并创建全局命令软链 `/usr/local/bin/atlasec`、`/usr/bin/atlasec`；
 5. 自动初始化管理员账号 `ainerops`（随机初始密码会打印在终端，首次登录需修改）并启动服务。
@@ -68,6 +70,7 @@ docker compose -f compose.yaml -f compose.connected.yaml up --build -d
 ```bash
 cd center
 # 构建 x86_64 离线包（输出到 center/dist/atlasec-linux-x86_64.tar.gz）
+# 构建机需要能访问 GitHub 与 Docker Hub，用来下载自带的 Python 3.12 和依赖 wheel
 ./deploy/build-bundle.sh --arch x86_64
 
 # 构建 ARM64 离线包
@@ -116,25 +119,27 @@ systemctl restart atlasec  # 通过 systemd 重启服务
 
 #### Option 1: Linux Offline One-Click Bundle (Recommended, Air-Gapped Ready)
 
-Download the release tarball and checksum for your architecture from [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) (example: `v1.0.0`, `x86_64`):
+Download the release tarball and checksum for your architecture from [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) (example: `v1.0.1`, `x86_64`):
 
 ```bash
 # 1. Download tarball & SHA256 checksum (or copy to an air-gapped server)
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.0/atlasec-linux-x86_64.tar.gz
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.0/atlasec-linux-x86_64.tar.gz.sha256
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz.sha256
 
 # 2. Verify integrity & extract
 sha256sum -c atlasec-linux-x86_64.tar.gz.sha256
 tar -xzf atlasec-linux-x86_64.tar.gz
 cd atlasec-linux-x86_64
 
-# 3. Run offline installer (requires Python 3.10+ and python3-venv)
+# 3. Run offline installer (the target does not need Python preinstalled)
 sudo ./install.sh --offline
 ```
 
+The target host does not need `python3`, `python3-venv`, or network access. The bundle ships Python 3.12 and installs it to `/opt/atlasec/runtime`. It needs glibc 2.17 or newer (Ubuntu, Debian, RHEL, CentOS, Rocky, Kylin, and similar). Alpine and other musl systems are not supported by this tarball; use Docker instead. Bundles built before `runtime/` was included still require a system Python and must be rebuilt.
+
 What `install.sh` does automatically:
 1. Creates the `atlasec` service user and `/opt/atlasec/{app,bin,conf,data,run,logs}` directory layout.
-2. Installs bundled Python wheels offline into `/opt/atlasec/app/.venv`.
+2. Creates `/opt/atlasec/app/.venv` from the bundled Python and installs the shipped wheels offline.
 3. Generates default `/opt/atlasec/conf/atlasec.conf` and `allow.txt` on first install (preserved during upgrades).
 4. Registers `/etc/systemd/system/atlasec.service` and symlinks `/usr/local/bin/atlasec` and `/usr/bin/atlasec`.
 5. Initializes admin user `ainerops` (prints a random initial password on first run; rotation required on first login) and starts the service on `http://127.0.0.1:4186`.
@@ -154,6 +159,7 @@ The Web console listens on `http://127.0.0.1:4186` and the Prometheus Exporter l
 
 ```bash
 cd center
+# The build machine needs GitHub and Docker Hub access to fetch the bundled Python 3.12 and wheels.
 ./deploy/build-bundle.sh --arch x86_64   # or --arch arm64
 ```
 
