@@ -382,7 +382,8 @@ function runRequests(run) {
 }
 function runHistory(runs) {
   const current = currentRun(runs);
-  return table(
+  return (
+    table(
     ["编号", "时间", "范围", "状态", "风险 / 警告 / 通过", "请求数", "用时", "摘要", "操作"],
     runs.map((r) => {
       const p = r.progress || {};
@@ -401,6 +402,7 @@ function runHistory(runs) {
             : ""),
       ];
     }),
+  )
   );
 }
 // 报告只给这次扫描的结论：覆盖、高中危数量和风险名称。逐项检查在「检查结论」，每次请求在「请求明细」。
@@ -981,6 +983,32 @@ async function scanAction(action, id) {
             esc(key) +
             '&amp;format=jsonl">导出 JSONL</a>'
         : "",
+    );
+    return;
+  }
+  if (action === "scanClear" && canEdit()) {
+    const [scope, key] = String(id).split("/");
+    const whole = scope !== "asset";
+    modal(
+      "清除历史扫描记录",
+      "<p>删除" +
+        (whole ? "项目 <b>" + esc(key || secProject) + "</b> " : "当前目标 ") +
+        "已完成、已停止或失败的基础检查，以及这些扫描的请求明细。排队中和正在执行的扫描会保留。项目报告会按剩下的记录重算。</p>" +
+        '<label class="check"><input name="confirm" type="checkbox" required>我确认这些历史记录可以删除。</label>',
+      "清除",
+      async (v) => {
+        if (!v.confirm) throw Error("请先确认");
+        const res = await api(
+          "baseline-scan",
+          whole
+            ? { clear: true, project: key || secProject }
+            : { clear: true, asset_id: key },
+        );
+        dlg.close();
+        scanView.run = 0;
+        toast("已清除 " + (res.deleted || 0) + " 次扫描记录");
+        securityPage();
+      },
     );
     return;
   }

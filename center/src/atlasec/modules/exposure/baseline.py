@@ -994,6 +994,59 @@ def cancel(db, actor: str, key: int) -> dict:
     return {"ok": True}
 
 
+def clear_history(db, actor: str, project: str = "", asset_id: str = "") -> dict:
+    """Delete finished baseline scans and their request rows. Leave queued or running scans."""
+    project = str(project or "").strip()
+    asset_id = str(asset_id or "").strip()
+    if not project and not asset_id:
+        raise InputError("请指定项目或目标")
+    where = "state NOT IN ('queued','running')"
+    args = []
+    if project:
+        where += " AND project=?"
+        args.append(project)
+    if asset_id:
+        where += " AND asset_id=?"
+        args.append(asset_id)
+    found = db.execute(
+        f"SELECT id, asset_id, project, target FROM baseline_scans WHERE {where}",
+        args,
+    ).fetchall()
+    ids = [row["id"] for row in found]
+    if not ids:
+        return {"deleted": 0, "requests": 0}
+    requests = 0
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        marks = ",".join("?" * len(chunk))
+        requests += db.execute(
+            f"DELETE FROM scan_requests WHERE kind='baseline' AND scan_id IN ({marks})",
+            chunk,
+        ).rowcount
+        db.execute(f"DELETE FROM baseline_scans WHERE id IN ({marks})", chunk)
+    seen = set()
+    for row in found:
+        if row["asset_id"] in seen:
+            continue
+        seen.add(row["asset_id"])
+        enqueue(
+            db,
+            [
+                event(
+                    {"project": row["project"], "target": row["target"], "env": ""},
+                    "暴露面基线",
+                    "历史基线扫描记录已清除",
+                    f"baseline/{row['asset_id']}",
+                    "resolved",
+                    "baseline",
+                )
+            ],
+        )
+    scope = asset_id or project
+    audit(db, actor, f"清除历史扫描记录 {scope} · {len(ids)} 次")
+    return {"deleted": len(ids), "requests": requests}
+
+
 def recover(db) -> int:
     """A scan cannot survive its worker. Close leftovers so the domain is usable again."""
     stale = db.execute("SELECT id,layer,progress FROM baseline_scans WHERE state='running'").fetchall()
@@ -1171,6 +1224,13 @@ def finish(db, scan: dict, result: dict):
         except sqlite3.Error:
             pass
     _alert_xff_bypass(db, scan, result)
+    if result.get("state") == "done":
+        try:
+            from atlasec.modules.exposure import alert_rules
+
+            alert_rules.notify(db, "baseline", scan["id"], scan.get("project", ""), scan.get("target", ""))
+        except Exception:  # noqa: BLE001 - alerting must not fail a finished scan
+            pass
     if result["fail"] > 0:
         bad_items = [f"{f['item']}({f['actual']})" for f in result["findings"] if f["level"] == "fail"]
         _, assets = config(db)

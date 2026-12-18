@@ -156,6 +156,8 @@ def recent(
     direction="desc",
     q="",
     offset=0,
+    scan_kind="",
+    scan_id=0,
 ):
     """Requests of every scan in scope, for the shared request log.
 
@@ -171,8 +173,11 @@ def recent(
         end,
         asset_json,
     ]
+    if scan_kind in KINDS and scan_id:
+        where += " AND kind=? AND scan_id=?"
+        args.extend([scan_kind, int(scan_id)])
     kinds = MARKS.get(mark)
-    if kinds:
+    if kinds and not (scan_kind and scan_id):
         where += " AND kind IN (" + ",".join("?" * len(kinds)) + ")"
         args.extend(kinds)
     if mark == "latest":
@@ -195,6 +200,7 @@ def recent(
         where += " AND (path LIKE ? OR note LIKE ? OR verdict LIKE ?)"
         like = "%" + needle + "%"
         args.extend([like, like, like])
+    total = db.execute(f"SELECT COUNT(*) FROM scan_requests WHERE {where}", args).fetchone()[0]
     use_offset = bool(offset) or sort not in ("", "ts") or direction == "asc" or bool(needle) or bool(status) or bool(level)
     if before and not use_offset:
         where += " AND id<?"
@@ -230,6 +236,7 @@ def recent(
         "before": page[-1]["id"] if len(data) > limit else 0,
         "more": len(data) > limit,
         "offset": skip,
+        "total": total,
     }
 
 

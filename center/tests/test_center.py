@@ -212,6 +212,98 @@ class Center(unittest.TestCase):
             self.assertEqual(self.post("channels", {"channels": []}).status_code, 403)
             self.assertEqual(self.state()["audit"], [])
 
+    def test_directory_login_config(self):
+        self.assertEqual(
+            self.post("identity", {"ldap": {"enabled": True, "host": "ldap.example.org", "user_filter": "(uid=*)"}}).status_code,
+            400,
+        )
+        saved = self.post(
+            "identity",
+            {
+                "local_login": True,
+                "ldap": {
+                    "enabled": True,
+                    "host": "ldap.example.org",
+                    "port": 636,
+                    "tls": "ldaps",
+                    "verify": True,
+                    "bind_dn": "cn=svc,dc=example,dc=org",
+                    "bind_password": "s3cret-bind",
+                    "base_dn": "dc=example,dc=org",
+                    "user_filter": "(uid={username})",
+                    "group_attr": "memberOf",
+                    "groups": {"atlas-operators": "operator"},
+                },
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertNotIn("s3cret-bind", saved.get_data(as_text=True))
+        self.assertTrue(saved.json["ldap"]["has_bind_password"])
+        self.assertNotIn("s3cret-bind", self.client.get("/api/state").get_data(as_text=True))
+        self.client.delete_cookie("atlas")
+        options = self.client.get("/api/login-options")
+        self.assertEqual(options.status_code, 200, options.data)
+        self.assertTrue(options.json["ldap"])
+        self.assertFalse(options.json["sso"])
+        self.client.set_cookie("atlas", "test")
+        with patch(
+            "atlasec.modules.auth.directory.lookup",
+            return_value=("alice", "uid=alice,dc=example,dc=org", ["cn=other,dc=example,dc=org"], "Alice"),
+        ):
+            self.assertEqual(self.post("login", {"username": "alice", "password": "pw"}).status_code, 403)
+        with patch(
+            "atlasec.modules.auth.directory.lookup",
+            return_value=("alice", "uid=alice,dc=example,dc=org", ["cn=atlas-operators,dc=example,dc=org"], "Alice"),
+        ):
+            ok = self.post("login", {"username": "alice", "password": "pw"})
+        self.assertEqual(ok.status_code, 200, ok.data)
+        me = self.client.get("/api/me").get_json()
+        self.assertEqual(me["actor"], "ldap/alice")
+        self.assertEqual(me["role"], "operator")
+
+    def test_sso_config_rejects_private_key(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        private = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode()
+        self.assertEqual(
+            self.post(
+                "identity",
+                {"sso": {"enabled": True, "issuer": "company", "audience": "atlas", "public_key": private}},
+            ).status_code,
+            400,
+        )
+        public = key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode()
+        saved = self.post(
+            "identity",
+            {
+                "sso": {"enabled": True, "issuer": "company", "audience": "atlas", "public_key": public},
+                "ldap": {"enabled": False, "groups": {"read": "viewer"}},
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertTrue(saved.json["sso"]["has_public_key"])
+        self.assertNotIn("BEGIN PUBLIC KEY", saved.get_data(as_text=True))
+        token = jwt.encode(
+            {"iss": "company", "aud": "atlas", "groups": ["read"], "exp": now() + 120, "iat": now(), "sub": "staff"},
+            key,
+            algorithm="RS256",
+        )
+        result = self.client.post("/api/sso", json={}, headers={**HEAD, "X-Atlas-Assertion": token})
+        self.assertEqual(result.status_code, 200, result.data)
+        with database(True) as db:
+            db.execute(
+                "INSERT INTO sessions VALUES(?,?,?,?)",
+                (store.digest("viewer"), "view", "viewer", now() + 300),
+            )
+        self.client.set_cookie("atlas", "viewer")
+        self.assertEqual(self.post("identity", {"local_login": False}).status_code, 403)
+
     def test_yaml_versions(self):
         text = "scrape_configs:\n- job_name: blackbox\n  static_configs:\n  - targets: ['example.org:80','example.org:80']\n    labels: {group: tcp-port, idc: DC01}"
         self.publish(text=text)

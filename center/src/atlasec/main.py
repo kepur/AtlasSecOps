@@ -12,6 +12,7 @@ from flask import Flask, abort, g, jsonify, request, stream_with_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import atlasec.modules.monitors.access_audit as access_audit
+import atlasec.modules.exposure.alert_rules as alert_rules
 import atlasec.modules.exposure.baseline as baseline_audit
 import atlasec.modules.cdn_xff.catalog as cdn_nodes
 import atlasec.modules.cdn_xff.pools as cdn_pools
@@ -74,7 +75,7 @@ from atlasec.core.db import (
 # v3 platform modules
 from atlasec.core import security as core_security
 from atlasec.modules.api_lab import diff as api_lab_diff
-from atlasec.modules.auth import connectors as auth_connectors, rbac as auth_rbac
+from atlasec.modules.auth import connectors as auth_connectors, directory as auth_directory, rbac as auth_rbac
 from atlasec.modules.ai_assist import audit as ai_audit, config as ai_config
 from atlasec.modules.ai_assist import provider as ai_provider, tasks as ai_tasks
 from atlasec.modules.campaigns import engine as campaigns_engine
@@ -205,7 +206,7 @@ def authorize():
         request.headers.get("X-Atlas") != "1" or not request.is_json
     ):
         abort(403)
-    if path in ("/api/login", "/api/sso"):
+    if path in ("/api/login", "/api/sso") or (path == "/api/login-options" and request.method == "GET"):
         return
     g.sid = digest(request.cookies.get("atlas", ""))
     with database() as db:
@@ -350,12 +351,18 @@ def sign_in(user, role, ttl=28800):
     return res
 
 
+@app.get("/api/login-options")
+def login_options():
+    with database() as db:
+        return jsonify(auth_directory.options(db))
+
+
 @app.post("/api/login")
 def login():
-    if os.getenv("LOCAL_LOGIN", "1") != "1":
-        abort(403)
     b = body()
     ip = request.remote_addr
+    username = b.get("username")
+    password = b.get("password")
     with database(True) as db:
         db.execute("DELETE FROM attempts WHERE ts<?", (now() - 300,))
         if (
@@ -364,45 +371,61 @@ def login():
         ):
             abort(429)
         db.execute("INSERT INTO attempts VALUES(?,?)", (ip, now()))
+        cfg = auth_directory.load(db)
         hashed = get(db, "admin", "")
-    password = b.get("password")
-    if not hashed:
-        return jsonify(error="尚未初始化本地管理员"), 503
-    if (
-        b.get("username") != "ainerops"
-        or not isinstance(password, str)
-        or len(password) > 256
-        or not check_password_hash(hashed, password)
-    ):
-        with database(True) as db:
-            audit(db, "local", "登录失败")
-        abort(401)
-    with database(True) as db:
-        if hashed != get(db, "admin"):
+    local_on = os.getenv("LOCAL_LOGIN", "1") == "1" and cfg["local_login"]
+    if local_on and username == "ainerops":
+        if not hashed:
+            return jsonify(error="尚未初始化本地管理员"), 503
+        if (
+            not isinstance(password, str)
+            or len(password) > 256
+            or not check_password_hash(hashed, password)
+        ):
+            with database(True) as db:
+                audit(db, "local", "登录失败")
             abort(401)
-        db.execute("DELETE FROM attempts WHERE ip=?", (ip,))
-    return sign_in("ainerops", "admin")
+        with database(True) as db:
+            if hashed != get(db, "admin"):
+                abort(401)
+            db.execute("DELETE FROM attempts WHERE ip=?", (ip,))
+        return sign_in("ainerops", "admin")
+    if cfg["ldap"]["enabled"]:
+        try:
+            with database() as db:
+                user, role = auth_directory.authenticate(db, username, password)
+        except auth_directory.Denied as exc:
+            with database(True) as db:
+                audit(db, "ldap", "目录登录被拒绝" if exc.forbidden else "目录登录失败")
+            abort(403 if exc.forbidden else 401)
+        with database(True) as db:
+            db.execute("DELETE FROM attempts WHERE ip=?", (ip,))
+        return sign_in("ldap/" + str(user)[:64], role)
+    if not local_on:
+        abort(403)
+    with database(True) as db:
+        audit(db, "local", "登录失败")
+    abort(401)
 
 
 @app.post("/api/sso")
 def sso():
     # Signed short-lived assertion from an existing corporate authentication proxy.
-    if not os.getenv("SSO_KEY_FILE"):
+    with database() as db:
+        ready = auth_directory.material(db)
+    if not ready:
         return jsonify(error="尚未配置企业身份代理"), 403
     try:
         claims = jwt.decode(
             request.headers.get("X-Atlas-Assertion", ""),
-            Path(os.environ["SSO_KEY_FILE"]).read_bytes(),
+            ready["key"],
             algorithms=["RS256"],
-            issuer=os.environ["SSO_ISSUER"],
-            audience=os.environ["SSO_AUDIENCE"],
+            issuer=ready["issuer"],
+            audience=ready["audience"],
             options={"require": ["exp", "iat", "sub", "groups", "iss", "aud"]},
         )
-        mapping = json.loads(os.environ["SSO_GROUPS"])
-        if (
-            not isinstance(claims["groups"], list)
-            or claims["exp"] - claims["iat"] > 900
-        ):
+        mapping = ready["groups"]
+        if not isinstance(mapping, dict) or not isinstance(claims["groups"], list) or claims["exp"] - claims["iat"] > 900:
             abort(403)
         roles = {mapping.get(k) for k in claims["groups"]}
         role = next(
@@ -415,6 +438,22 @@ def sso():
     return sign_in(
         "sso/" + clean(claims["sub"]), role, min(900, int(claims["exp"]) - now())
     )
+
+
+@app.post("/api/identity")
+def identity_save():
+    if g.role != "admin":
+        abort(403)
+    with database(True) as db:
+        return jsonify(auth_directory.save(db, g.actor, body()))
+
+
+@app.post("/api/identity/test")
+def identity_test():
+    if g.role != "admin":
+        abort(403)
+    with database() as db:
+        return jsonify(auth_directory.probe(db, body()))
 
 
 @app.get("/api/me")
@@ -515,7 +554,16 @@ def request_history():
     args = request.args
     end = now()
     since, until = int(args.get("since") or 0), int(args.get("until") or 0)
-    if since or until:
+    pinned_kind = args.get("kind", "") if args.get("kind", "") in scan_log.KINDS else ""
+    try:
+        pinned_id = int(args.get("scan") or 0)
+    except ValueError:
+        abort(400)
+    pinned = bool(pinned_kind and pinned_id and "hours" not in args and not since and not until)
+    if pinned:
+        start, end = 0, now()
+        hours = 0
+    elif since or until:
         end = min(until or end, end)
         start = since or end - 604800
         if start >= end:
@@ -556,6 +604,8 @@ def request_history():
                 q=args.get("q", ""),
                 offset=max(0, int(args.get("offset") or 0)),
                 size=min(100, max(1, int(args.get("size") or 40))),
+                scan_kind=pinned_kind,
+                scan_id=pinned_id,
             )
         else:
             data = journal.page(db, *scope, before, every=view == "all")
@@ -627,6 +677,8 @@ def security():
             coverage=layers.scope(db, project, key),
             layerCoverage=layers.layer_coverage(db, payload_summary, draft_cves, project),
             cveSweep=cve_sweep.latest(db, project) if project else None,
+            alertRules=alert_rules.load(db),
+            scanRuns=alert_rules.recent_runs(db, project) if project else [],
             comboSweep=combo_sweep.latest(db, project) if project else None,
             scanSchedule=scheduler.get(db, project) if project else None,
             probeEnrolled=cve_sweep.is_enrolled(db, project) if project else False,
@@ -670,6 +722,22 @@ def security():
 def run_baseline_scan():
     b = body()
     with database(True) as db:
+        if isinstance(b.get("rules"), dict):
+            return jsonify(alert_rules.save(db, g.actor, b["rules"]))
+        if b.get("clear") is True:
+            return jsonify(
+                alert_rules.clear_selected(
+                    db,
+                    g.actor,
+                    b.get("project", ""),
+                    b.get("asset_id", ""),
+                    b.get("since") or 0,
+                    b.get("until") or 0,
+                    b.get("scan_id") or 0,
+                    b.get("kind") or "",
+                    b.get("scans") if isinstance(b.get("scans"), list) else None,
+                )
+            )
         if "cancel" in b:
             return jsonify(baseline_audit.cancel(db, g.actor, int(b["cancel"])))
         if "ids" in b:
@@ -1501,6 +1569,7 @@ def state():
             audit=rows(db, "SELECT * FROM audit ORDER BY id DESC LIMIT 100")
             if g.role == "admin"
             else [],
+            identity=auth_directory.public(db) if g.role == "admin" else None,
         )
 
 

@@ -569,6 +569,15 @@ def execute(task):
                 "UPDATE combo_runs SET state=?,summary=?,reason=?,sent=?,conclusion=?,result=?,finished=? WHERE id=?",
                 (state, summary, reason, sent, conclusion, dump(result), now(), run_id),
             )
+        if state == "done":
+            try:
+                from atlasec.modules.exposure import alert_rules
+
+                alert_rules.notify(
+                    db, "combo", run_id, task.get("project", ""), task.get("target", "")
+                )
+            except Exception:  # noqa: BLE001 - alerting must not fail a finished combo
+                pass
         if state == "done" and (risk or observed):
             from atlasec.modules.notify import notifications
 

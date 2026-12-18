@@ -108,6 +108,13 @@ function mount(el, view, html) {
   el.dataset.view = view;
   el.innerHTML = html;
   document.documentElement.scrollTop = 0;
+  const dir = el.id === "content" ? document.documentElement.dataset.slide : "";
+  if (dir) {
+    delete document.documentElement.dataset.slide;
+    el.classList.remove("slideNext", "slidePrev");
+    void el.offsetWidth;
+    el.classList.add(dir === "prev" ? "slidePrev" : "slideNext");
+  }
 }
 const skeleton = (n = 4) =>
   '<div class="skeleton" aria-hidden="true">' + "<i></i>".repeat(n) + "</div>";

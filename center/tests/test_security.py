@@ -592,3 +592,96 @@ map $http_x_forwarded_for $reject_fake_private_xff {
         self.assertEqual(len(report["targets"]), 1)
         self.assertEqual(report["targets"][0]["fail"], 1)
         self.assertEqual({r["item"] for r in report["targets"][0]["risks"]}, {".env 泄露", "缺少 CSP"})
+
+    def test_clear_baseline_history_keeps_running(self):
+        with database(True) as db:
+            done = db.execute(
+                """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), self.key, "甲", "https://stage.example.org/", "admin", "all", "done", "旧记录", 1, 0, 1, "[]"),
+            ).lastrowid
+            db.execute(
+                """INSERT INTO scan_requests(ts,kind,scan_id,seq,asset_id,method,path,stage,note,status,ms,level,verdict,error,detail)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), "baseline", done, 1, self.key, "GET", "/.env", "paths", "环境", 200, 10, "fail", "", "", "{}"),
+            )
+            db.execute(
+                """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), self.key, "甲", "https://stage.example.org/", "admin", "all", "running", "进行中", 0, 0, 0, "[]"),
+            )
+            kept = db.execute(
+                """INSERT INTO baseline_scans(ts,asset_id,project,target,actor,layer,state,summary,passed,warn,fail,findings)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now() + 86400, self.key, "甲", "https://stage.example.org/", "admin", "all", "done", "另一天", 1, 0, 0, "[]"),
+            ).lastrowid
+            db.execute(
+                """INSERT INTO scan_requests(ts,kind,scan_id,seq,asset_id,method,path,stage,note,status,ms,level,verdict,error,detail)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now() + 86400, "baseline", kept, 1, self.key, "GET", "/health", "paths", "", 200, 10, "pass", "", "", "{}"),
+            )
+        denied = self.post("baseline-scan", {"clear": True})
+        self.assertEqual(denied.status_code, 400, denied.data)
+        wiped = self.post("baseline-scan", {"clear": True, "project": "甲"})
+        self.assertEqual(wiped.status_code, 400, wiped.data)
+        cleared = self.post(
+            "baseline-scan",
+            {"clear": True, "project": "甲", "kind": "baseline", "scan_id": done},
+        )
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        self.assertEqual(cleared.json["deleted"], 1)
+        self.assertEqual(cleared.json["requests"], 1)
+        with database() as db:
+            left = db.execute("SELECT id,state FROM baseline_scans WHERE project='甲' ORDER BY id").fetchall()
+            reqs = db.execute("SELECT scan_id FROM scan_requests WHERE kind='baseline'").fetchall()
+        self.assertEqual([row["state"] for row in left], ["running", "done"])
+        self.assertEqual([row["scan_id"] for row in reqs], [kept])
+        ranged = self.post(
+            "baseline-scan",
+            {"clear": True, "project": "甲", "kind": "baseline", "since": now() + 80000, "until": now() + 90000},
+        )
+        self.assertEqual(ranged.status_code, 200, ranged.data)
+        self.assertEqual(ranged.json["deleted"], 1)
+        self.assertEqual(ranged.json["requests"], 1)
+        saved = self.post(
+            "baseline-scan",
+            {
+                "rules": {
+                    "baseline": {"enabled": True, "except_status": "403, 444"},
+                    "whitehat": {"enabled": True, "status": 200, "min_bytes": 200},
+                    "combo": {"enabled": False, "status": 200, "min_bytes": 500},
+                }
+            },
+        )
+        self.assertEqual(saved.status_code, 200, saved.data)
+        self.assertEqual(saved.json["baseline"]["rules"][0]["op"], "not_in")
+        self.assertEqual(saved.json["baseline"]["rules"][0]["value"], "403,444")
+        self.assertEqual(saved.json["whitehat"]["match"], "all")
+        self.assertEqual(len(saved.json["whitehat"]["rules"]), 2)
+        self.assertFalse(saved.json["combo"]["enabled"])
+        self.assertEqual(
+            self.post("baseline-scan", {"rules": {"baseline": {"except_status": [99]}}}).status_code,
+            400,
+        )
+        with database(True) as db:
+            from atlasec.modules.exposure import alert_rules
+
+            db.execute(
+                """INSERT INTO scan_requests(ts,kind,scan_id,seq,asset_id,method,path,stage,note,status,ms,level,verdict,error,detail)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), "whitehat", 9, 1, self.key, "GET", "/secret", "cve", "", 200, 3, "", "", "", '{"response":{"bytes":61}}'),
+            )
+            db.execute(
+                """INSERT INTO scan_requests(ts,kind,scan_id,seq,asset_id,method,path,stage,note,status,ms,level,verdict,error,detail)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), "whitehat", 9, 2, self.key, "GET", "/dump", "cve", "", 200, 3, "", "", "", '{"response":{"bytes":480}}'),
+            )
+            db.execute(
+                """INSERT INTO scan_requests(ts,kind,scan_id,seq,asset_id,method,path,stage,note,status,ms,level,verdict,error,detail)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (now(), "baseline", 8, 1, self.key, "GET", "/ok", "paths", "", 403, 3, "", "", "", "{}"),
+            )
+            self.assertEqual(alert_rules.notify(db, "whitehat", 9, "甲", "https://stage.example.org/"), 1)
+            self.assertEqual(alert_rules.notify(db, "whitehat", 9, "甲", "https://stage.example.org/"), 0)
+            self.assertEqual(alert_rules.notify(db, "baseline", 8, "甲", "https://stage.example.org/"), 0)
+            self.assertEqual(alert_rules.notify(db, "combo", 9, "甲", "https://stage.example.org/"), 0)

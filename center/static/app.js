@@ -121,11 +121,11 @@ const pageMoved = {
   12: [10, "lab"],
 };
 // The first view of each page is the one it opens with.
-const pageViews = {
+var pageViews = {
   0: ["overview", "events", "access", "traffic", "blocks"],
   3: ["events", "plans", "deliveries", "rules"],
-  6: ["sources", "status", "audit", "extras"],
-  9: ["layers", "combo", "sched", "reports"],
+  6: ["sources", "status", "audit", "extras", "identity"],
+  9: ["layers", "domains", "tiers", "combo", "sched", "reports"],
   10: ["requests", "xff", "policy", "cdn", "trials", "lab"],
   14: ["onboard", "xff", "intel", "cases", "requests", "ops", "probe", "acceptance"],
 };
@@ -681,6 +681,7 @@ const systemTabs = (s, admin) => [
   ["status", "服务状态"],
   ["audit", "操作审计", admin ? undefined : 0],
   ["extras", "可选接入"],
+  ["identity", "登录", admin ? undefined : 0],
 ];
 function alertBody(s, view, admin) {
   if (view === "events") {
@@ -929,6 +930,7 @@ function systemBody(s, view, admin, running) {
   let html = "";
   if (view === "sources") return sourcePanel(s);
   if (view === "extras") return extrasPanel(s);
+  if (view === "identity") return identityPanel(s, admin);
   if (view === "audit")
     return panel(
       "操作审计",
@@ -1009,6 +1011,109 @@ function systemBody(s, view, admin, running) {
   return html;
 }
 // Everything that needs outside data is listed here, so pages only show what works.
+function identityPayload() {
+  const lines = $("#idGroups")?.value || "";
+  const password = $("#idPass")?.value || "";
+  const key = $("#idKey")?.value || "";
+  const ldap = {
+    enabled: !!$("#idLdap")?.checked,
+    host: $("#idHost")?.value.trim() || "",
+    port: +$("#idPort")?.value || 636,
+    tls: $("#idTls")?.value || "ldaps",
+    verify: !!$("#idVerify")?.checked,
+    bind_dn: $("#idBind")?.value.trim() || "",
+    base_dn: $("#idBase")?.value.trim() || "",
+    user_filter: $("#idFilter")?.value.trim() || "(uid={username})",
+    group_attr: $("#idAttr")?.value.trim() || "memberOf",
+    group_lines: lines,
+  };
+  if (password) ldap.bind_password = password;
+  const sso = {
+    enabled: !!$("#idSso")?.checked,
+    issuer: $("#idIssuer")?.value.trim() || "",
+    audience: $("#idAud")?.value.trim() || "",
+  };
+  if (key.trim()) sso.public_key = key.trim();
+  return { local_login: !!$("#idLocal")?.checked, ldap, sso };
+}
+function identityPanel(s, admin) {
+  if (!admin) return panel("登录配置", '<p class="note">只有管理员可以配置登录。</p>');
+  const idn = s.identity || {};
+  const ldap = idn.ldap || {};
+  const sso = idn.sso || {};
+  const lines = Object.entries(ldap.groups || {})
+    .map(([name, role]) => name + "=" + role)
+    .join("\n");
+  const box = (id, on, label) =>
+    '<label class="check"><input id="' + id + '" type="checkbox"' + (on ? " checked" : "") + ">" + label + "</label>";
+  return panel(
+    "登录配置",
+    '<p class="note">目录账号用登录框的用户名和密码，这不是跨应用单点登录。企业 SSO 由认证代理在请求里带上签名断言；这里保存验签公钥、issuer、audience 和组映射，不会弹出公司登录页。</p>' +
+      '<div class="grid">' +
+      '<div class="full">' +
+      box("idLocal", idn.local_login !== false, "允许本地应急账号 ainerops") +
+      (idn.local_env === false ? " " + badge("进程已关闭本地登录", "amber") : "") +
+      "</div>" +
+      '<div class="full"><h3>目录登录 LDAP / AD</h3></div>' +
+      '<div class="full">' +
+      box("idLdap", ldap.enabled, "开启目录登录") +
+      " " +
+      box("idVerify", ldap.verify !== false, "校验 TLS 证书") +
+      "</div>" +
+      '<label>主机<input id="idHost" value="' +
+      esc(ldap.host || "") +
+      '" placeholder="ldap.example.com"></label>' +
+      '<label>端口<input id="idPort" type="number" min="1" max="65535" value="' +
+      esc(ldap.port || 636) +
+      '"></label>' +
+      '<label>连接<select id="idTls"><option value="ldaps"' +
+      (ldap.tls !== "starttls" ? " selected" : "") +
+      '>LDAPS</option><option value="starttls"' +
+      (ldap.tls === "starttls" ? " selected" : "") +
+      ">StartTLS</option></select></label>" +
+      '<label>组属性<input id="idAttr" value="' +
+      esc(ldap.group_attr || "memberOf") +
+      '"></label>' +
+      '<label class="full">Bind DN<input id="idBind" value="' +
+      esc(ldap.bind_dn || "") +
+      '" placeholder="cn=atlas,ou=services,dc=example,dc=com"></label>' +
+      '<label class="full">Bind 密码<input id="idPass" type="password" autocomplete="new-password" placeholder="' +
+      (ldap.has_bind_password ? "已保存，留空则不修改" : "专用只读账号密码") +
+      '"></label>' +
+      '<label class="full">Base DN<input id="idBase" value="' +
+      esc(ldap.base_dn || "") +
+      '" placeholder="dc=example,dc=com"></label>' +
+      '<label class="full">用户过滤器<input id="idFilter" value="' +
+      esc(ldap.user_filter || "(uid={username})") +
+      '"></label>' +
+      '<label class="full">组映射<textarea id="idGroups" rows="5">' +
+      esc(lines) +
+      "</textarea><small>一行一个，例如 atlas-admins=admin。未列出的组不能登录。</small></label>" +
+      '<div class="full"><h3>企业 SSO</h3><p class="muted">' +
+      (sso.env_configured
+        ? "进程环境已配置认证代理（" + esc(sso.env_issuer || "issuer") + " / " + esc(sso.env_audience || "audience") + "）。页面里再开启时，以这里保存的公钥为准。"
+        : "进程环境还没有 SSO_KEY_FILE。可以在下面保存公钥，或由部署注入环境变量。") +
+      (sso.has_public_key ? " 已保存一把公钥。" : "") +
+      "</p></div>" +
+      '<div class="full">' +
+      box("idSso", sso.enabled, "用下面的公钥校验企业断言") +
+      "</div>" +
+      '<label>Issuer<input id="idIssuer" value="' +
+      esc(sso.issuer || "") +
+      '"></label>' +
+      '<label>Audience<input id="idAud" value="' +
+      esc(sso.audience || "") +
+      '"></label>' +
+      '<label class="full">RSA 公钥<textarea id="idKey" rows="4" placeholder="' +
+      (sso.has_public_key ? "已保存，留空则不修改" : "-----BEGIN PUBLIC KEY-----") +
+      '"></textarea></label>' +
+      "</div>" +
+      '<div class="tierFoot">' +
+      btn("测试目录连接", "identityTest") +
+      btn("保存登录配置", "identitySave", "", "primary") +
+      "</div>",
+  );
+}
 function extrasPanel(s) {
   const admin = me.role === "admin",
     row = (name, on, note, use, ops) => [
@@ -1549,6 +1654,15 @@ document.addEventListener("click", async (e) => {
       await api("sso", {});
       await enter();
     }
+    if (action === "identitySave" && me.role === "admin") {
+      await api("identity", identityPayload());
+      await reload();
+      toast("登录配置已保存");
+    }
+    if (action === "identityTest" && me.role === "admin") {
+      await api("identity/test", identityPayload());
+      toast("目录连接成功");
+    }
     if (action === "logout") {
       await api("logout", {});
       location.reload();
@@ -1715,12 +1829,31 @@ document.addEventListener("click", async (e) => {
     toast(err.message);
   }
 });
-enter().catch((e) => {
-  if (!e.message.includes("会话")) toast(e.message);
-});
+async function loginOptions() {
+  try {
+    const opt = await fetch("/api/login-options").then((r) => r.json());
+    const hint = $("#loginHint");
+    const sso = document.querySelector('#auth [data-do="sso"]');
+    if (hint)
+      hint.textContent = opt.ldap
+        ? "本地应急账号或目录账号登录"
+        : opt.sso
+          ? "使用管理员账号或企业身份登录"
+          : "使用管理员账号登录";
+    if (sso) sso.hidden = !opt.sso;
+  } catch {
+    /* the login form still works without the options call */
+  }
+}
+enter()
+  .catch((e) => {
+    if (!e.message.includes("会话")) toast(e.message);
+  })
+  .finally(loginOptions);
 // `view` names a tab of the page. Unknown ones fall back to the page's first view.
 function openPage(next, view) {
   const prev = page;
+  const shown = $("#content")?.dataset.view;
   const [target, moved] = pageMoved[next] || [next];
   page = target;
   if (pageViews[page]) {
@@ -1737,6 +1870,12 @@ function openPage(next, view) {
     Object.assign(xffQuery, { outcome: "", origin: "", unlinked: "", conflict: "", rid: "", page: 1 });
   }
   if (page === 1) domainQuery = "";
+  if (shown && prev !== page) {
+    const order = navGroups.flatMap(([, list]) => list);
+    const from = order.indexOf(prev === 10 ? 14 : prev);
+    const to = order.indexOf(page === 10 ? 14 : page);
+    document.documentElement.dataset.slide = to < from ? "prev" : "next";
+  }
   $("#shell").classList.remove("menuOpen");
 }
 const pageHash = () =>

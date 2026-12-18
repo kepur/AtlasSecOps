@@ -276,12 +276,12 @@ def run(task):
     observed, state, err, run_id = 0, "done", "", 0
     try:
         with database(True) as db:
+            lane = "whitehat"
             auth_id = _auto_auth(db, task["project"], task["target"])
             if not auth_id:
                 state, err = "skipped", "无有效授权"
             else:
                 try:
-                    lane = "whitehat"
                     sweep = db.execute(
                         "SELECT summary FROM cve_sweeps WHERE id=?", (task["sweep_id"],)
                     ).fetchone()
@@ -318,6 +318,19 @@ def run(task):
                 (state, observed, err, now(), run_id, task_id),
             )
             _refresh(db, task["sweep_id"])
+            if state == "done" and lane in ("whitehat", "combo", "cve_global"):
+                try:
+                    from atlasec.modules.exposure import alert_rules
+
+                    alert_rules.notify(
+                        db,
+                        {"whitehat": "whitehat", "combo": "combo", "cve_global": "cve_global"}.get(lane, "whitehat"),
+                        task["sweep_id"],
+                        task.get("project", ""),
+                        task.get("target", ""),
+                    )
+                except Exception:  # noqa: BLE001 - alerting must not fail the sweep
+                    pass
     except Exception:  # noqa: BLE001 - never crash the worker loop
         pass
     return {"id": task_id, "state": state, "observed": observed}
