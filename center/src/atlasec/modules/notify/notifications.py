@@ -9,7 +9,6 @@ import requests
 from atlasec.core.db import clean, config, database, digest, dimensions, dump, get, now
 
 CHANNELS = ("whatsapp", "telegram")
-LEGACY = {"0": [], "1": ["telegram"], "2": ["whatsapp"], "4": ["whatsapp"]}
 TZ = timezone(timedelta(hours=8))
 HTTPS_URL_RE = re.compile(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~/-]*)?")
 HTTPS_ORIGIN_RE = re.compile(r"https://[a-zA-Z0-9.-]+(:[0-9]+)?")
@@ -148,11 +147,17 @@ def validate_channel_config(payload, existing):
 
 def webhook_config(db):
     saved = get(db, "webhook_config") or {}
+    try:
+        port = int(saved.get("listen_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not 1024 <= port <= 65535 or port == 4186:
+        port = 0
     return {
         "enabled": saved.get("enabled", True) is True,
         "token": str(saved.get("token") or ""),
-        "legacy_enabled": saved.get("legacy_enabled", False) is True,
-        "legacy_token": str(saved.get("legacy_token") or ""),
+        "anonymous": saved.get("anonymous") is True,
+        "listen_port": port,
     }
 
 
@@ -161,15 +166,9 @@ def effective_webhook_token(db):
     return cfg["token"] or os.getenv("WEBHOOK_TOKEN", "")
 
 
-def effective_legacy_token(db):
-    cfg = webhook_config(db)
-    return cfg["legacy_token"] or os.getenv("CONTROL_TOKEN", "")
-
-
 def public_webhook_config(db, admin):
     cfg = webhook_config(db)
     tok = cfg["token"] or os.getenv("WEBHOOK_TOKEN", "")
-    ltok = cfg["legacy_token"] or os.getenv("CONTROL_TOKEN", "")
     if not admin:
         return {"enabled": cfg["enabled"], "configured": bool(tok)}
     return {
@@ -178,10 +177,8 @@ def public_webhook_config(db, admin):
         "has_token": bool(tok),
         "token_masked": mask_secret(tok),
         "source": "db" if cfg["token"] else ("env" if os.getenv("WEBHOOK_TOKEN") else "none"),
-        "legacy_enabled": cfg["legacy_enabled"] or os.getenv("ENABLE_LEGACY") == "1",
-        "legacy_db_enabled": cfg["legacy_enabled"],
-        "has_legacy_token": bool(ltok),
-        "legacy_token_masked": mask_secret(ltok),
+        "anonymous": cfg["anonymous"],
+        "listen_port": cfg["listen_port"],
     }
 
 
@@ -192,12 +189,25 @@ def validate_webhook_config(payload, existing):
     generated = {}
     if "enabled" in payload:
         updated["enabled"] = payload["enabled"] is True
-    if "legacy_enabled" in payload:
-        updated["legacy_enabled"] = payload["legacy_enabled"] is True
+    if "anonymous" in payload:
+        updated["anonymous"] = payload["anonymous"] is True
+    if "listen_port" in payload:
+        raw = payload.get("listen_port")
+        if raw in ("", None, 0, "0"):
+            updated["listen_port"] = 0
+        else:
+            try:
+                port = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError("监听端口需要数字")
+            if not 1024 <= port <= 65535 or port == 4186:
+                raise ValueError("监听端口用 1024–65535。4186 是控制台端口，留空即可")
+            updated["listen_port"] = port
+    updated.pop("legacy_enabled", None)
+    updated.pop("legacy_token", None)
 
     for key, gen_key, clr_key, label in (
         ("token", "generate_token", "clear_token", "Webhook Token"),
-        ("legacy_token", "generate_legacy_token", "clear_legacy_token", "旧接口 Control Token"),
     ):
         if payload.get(gen_key) is True:
             val = secrets.token_urlsafe(32)

@@ -48,6 +48,12 @@ done
 cp "$SCRIPT_DIR/allow.txt" "$SCRIPT_DIR/atlasec.conf.example" "$SCRIPT_DIR/atlasec.service" "$SCRIPT_DIR/lab-probes.example.json" "$SCRIPT_DIR/test-routes.example.json" "$PKG_ROOT/app/deploy/"
 cp "$SCRIPT_DIR/install.sh" "$PKG_ROOT/install.sh"
 chmod 0755 "$PKG_ROOT/install.sh"
+find "$PKG_ROOT/app" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+find "$PKG_ROOT/app" -type f -name '*.pyc' -delete 2>/dev/null || true
+
+VERSION_STR="${ATLASEC_VERSION:-$(git -C "$CENTER_DIR/.." rev-parse --short HEAD 2>/dev/null || date -u +%Y%m%d%H%M)}"
+printf '%s\n' "$VERSION_STR" > "$PKG_ROOT/VERSION"
+cp "$PKG_ROOT/VERSION" "$PKG_ROOT/app/VERSION"
 
 if [[ "$USE_LOCAL" -eq 1 ]]; then
   pip3 download -r "$CENTER_DIR/requirements.txt" -d "$PKG_ROOT/wheels"
@@ -61,5 +67,11 @@ fi
 
 TARBALL="$OUT_DIR/${PKG_NAME}.tar.gz"
 tar -C "$STAGE" -czf "$TARBALL" "$PKG_NAME"
-echo "已生成离线安装包: $TARBALL"
+if command -v shasum >/dev/null 2>&1; then
+  (cd "$OUT_DIR" && shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+elif command -v sha256sum >/dev/null 2>&1; then
+  (cd "$OUT_DIR" && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+fi
+echo "已生成离线安装包: $TARBALL (版本: $VERSION_STR)"
+echo "校验文件: ${TARBALL}.sha256"
 echo "部署方法: tar -xzf ${PKG_NAME}.tar.gz && cd ${PKG_NAME} && sudo ./install.sh --offline"

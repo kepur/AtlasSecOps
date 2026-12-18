@@ -89,6 +89,7 @@ install -d -m 0700 "$PREFIX/data"
 # 同步应用代码（不触碰用户数据与已有配置）
 rm -rf "$PREFIX/app/static" "$PREFIX/app/src" "$PREFIX/app/migrations" "$PREFIX/app/cve_poc" "$PREFIX/app/repro_labs"
 cp "$SRC_DIR"/*.py "$SRC_DIR/schema.sql" "$SRC_DIR/requirements.txt" "$PREFIX/app/"
+[[ -f "$SRC_DIR/VERSION" ]] && cp "$SRC_DIR/VERSION" "$PREFIX/app/VERSION"
 cp -R "$SRC_DIR/static" "$PREFIX/app/static"
 cp -R "$SRC_DIR/src" "$PREFIX/app/src"
 for extra in migrations cve_poc repro_labs; do
@@ -171,9 +172,10 @@ su -s /bin/bash "$RUN_USER" -c "$PREFIX/bin/atlasec -p '$PREFIX' -t"
 
 if [[ "$START_SERVICE" -eq 1 ]]; then
   if [[ "$HAS_SYSTEMD" -eq 1 ]] && systemctl status >/dev/null 2>&1; then
-    systemctl enable --now atlasec
+    systemctl enable atlasec
+    systemctl restart atlasec
   else
-    su -s /bin/bash "$RUN_USER" -c "$PREFIX/bin/atlasec -p '$PREFIX' start"
+    su -s /bin/bash "$RUN_USER" -c "$PREFIX/bin/atlasec -p '$PREFIX' -s reload 2>/dev/null || $PREFIX/bin/atlasec -p '$PREFIX' start"
   fi
 fi
 

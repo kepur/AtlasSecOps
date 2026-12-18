@@ -54,7 +54,9 @@ services:
       ACCESS_APP_TOKEN: "${ACCESS_APP_TOKEN:-}"
       EDGE_TOKEN: "${EDGE_TOKEN:-}"
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
-    ports: ["127.0.0.1:4186:4186"]
+    ports:
+      - "127.0.0.1:4186:4186"
+      - "127.0.0.1:4187:4187"
     healthcheck:
       test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:4186/',timeout=3).close()"]
       interval: 10s

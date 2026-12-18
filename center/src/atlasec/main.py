@@ -1,5 +1,4 @@
 import hmac
-import ipaddress
 import json
 import os
 import secrets
@@ -33,13 +32,11 @@ import atlasec.scanners.importer as scanner_results
 import atlasec.modules.assets.sources as sources
 import atlasec.modules.waf_nginx.xff as xff_evidence
 from atlasec.modules.notify.notifications import (
-    LEGACY,
     CHANNELS,
     defaults as channel_defaults,
     supported,
     channel_config,
     channels,
-    effective_legacy_token,
     effective_webhook_token,
     enqueue,
     public_channel_config,
@@ -138,7 +135,6 @@ MACHINE = {
     **access_audit.TOKENS,
     "/webhook": "WEBHOOK_TOKEN",
     "/ingest/telemetry": "TELEMETRY_TOKEN",
-    "/set-channel": "CONTROL_TOKEN",
     "/ingest/findings": "FINDINGS_TOKEN",
     "/metrics": "METRICS_TOKEN",
     "/ingest/edge": "EDGE_TOKEN",
@@ -181,17 +177,31 @@ def headers(response):
 
 
 @app.before_request
+def boot_webhook_port():
+    if _webhook_bind["booted"]:
+        return
+    _webhook_bind["booted"] = True
+    try:
+        with database() as db:
+            apply_webhook_listener(webhook_config(db).get("listen_port") or 0)
+    except Exception:
+        _webhook_bind["booted"] = False
+
+
+@app.before_request
 def authorize():
     path = request.path
+    if path == "/set-channel":
+        abort(404)
     if path in MACHINE:
         if path == "/webhook":
             with database() as db:
-                if not webhook_config(db)["enabled"]:
+                cfg = webhook_config(db)
+                if not cfg["enabled"]:
                     abort(403)
+                if cfg["anonymous"]:
+                    return
                 key = effective_webhook_token(db)
-        elif path == "/set-channel":
-            with database() as db:
-                key = effective_legacy_token(db)
         else:
             key = os.getenv(MACHINE[path])
         if not key or not hmac.compare_digest(
@@ -491,6 +501,73 @@ def logout():
     return res
 
 
+_webhook_bind = {"server": None, "port": 0, "lock": __import__("threading").Lock(), "booted": False}
+
+
+def apply_webhook_listener(port):
+    """Bind an extra port for POST /webhook. 0 keeps only the console port."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    port = int(port or 0)
+    with _webhook_bind["lock"]:
+        if _webhook_bind["port"] == port and (port == 0 or _webhook_bind["server"]):
+            return
+        old = _webhook_bind["server"]
+        _webhook_bind["server"] = None
+        _webhook_bind["port"] = 0
+        if old:
+            old.shutdown()
+            old.server_close()
+        if not port:
+            return
+
+        class Relay(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                path = self.path.split("?", 1)[0]
+                if path != "/webhook":
+                    self._send(404, b"not found")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = 0
+                if not 1 <= length <= 1_000_000:
+                    self._send(400, b"bad request")
+                    return
+                raw = self.rfile.read(length)
+                headers = {}
+                auth = self.headers.get("Authorization")
+                if auth:
+                    headers["Authorization"] = auth
+                resp = app.test_client().post("/webhook", data=raw, headers=headers, content_type="application/json")
+                self._send(resp.status_code, resp.data or b"")
+
+            def do_GET(self):
+                self._send(404, b"not found")
+
+            def _send(self, status, body):
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                return
+
+        try:
+            server = ThreadingHTTPServer(("0.0.0.0", port), Relay)
+        except OSError as exc:
+            raise ValueError("端口无法监听：" + (exc.strerror or str(exc))) from exc
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, name="webhook-listen", daemon=True).start()
+        _webhook_bind["server"] = server
+        _webhook_bind["port"] = port
+
+
 @app.post("/webhook")
 def webhook():
     try:
@@ -499,27 +576,6 @@ def webhook():
     except (TypeError, AttributeError, KeyError, OverflowError, ValueError):
         abort(400)
     return "done"
-
-
-@app.get("/set-channel")
-def legacy():
-    code = request.args.get("channel_id", "")
-    with database() as db:
-        legacy_on = (
-            webhook_config(db)["legacy_enabled"] or os.getenv("ENABLE_LEGACY") == "1"
-        )
-    if not legacy_on or not ipaddress.ip_address(request.remote_addr).is_private:
-        abort(403)
-    if code not in LEGACY:
-        abort(400)
-    with database(True) as db:
-        put(db, "channels", LEGACY[code])
-        audit(db, "legacy", "变更默认渠道 " + code)
-    return (
-        "success stop alert"
-        if code == "0"
-        else "success start " + LEGACY[code][0] + " alert"
-    )
 
 
 @app.post("/ingest/access/client")
@@ -1754,6 +1810,12 @@ def update_webhook_config():
         except (ValueError, TypeError) as exc:
             return jsonify(error=str(exc)), 400
         put(db, "webhook_config", updated)
+        try:
+            apply_webhook_listener(updated.get("listen_port") or 0)
+        except ValueError as exc:
+            updated["listen_port"] = existing.get("listen_port") or 0
+            put(db, "webhook_config", updated)
+            return jsonify(error=str(exc)), 400
         audit(
             db,
             g.actor,
@@ -2322,14 +2384,25 @@ def cve_poc_import_nuclei():
         cve_ids = [c.strip() for c in cve_ids.split(",") if c.strip()]
     try:
         with database(True) as db:
-            result = cve_template_importer.import_nuclei(
-                db,
-                g.actor,
-                str(b.get("source_dir") or "").strip() or None,
-                cve_ids=cve_ids,
-                limit=b.get("limit"),
-                dry_run=bool(b.get("dry_run")),
-            )
+            content = b.get("content")
+            if isinstance(content, str) and content.strip():
+                result = cve_template_importer.import_uploaded(
+                    db,
+                    g.actor,
+                    content,
+                    cve_ids=cve_ids,
+                    limit=b.get("limit"),
+                    dry_run=bool(b.get("dry_run")),
+                )
+            else:
+                result = cve_template_importer.import_nuclei(
+                    db,
+                    g.actor,
+                    str(b.get("source_dir") or "").strip() or None,
+                    cve_ids=cve_ids,
+                    limit=b.get("limit"),
+                    dry_run=bool(b.get("dry_run")),
+                )
         return jsonify(result)
     except (ValueError, TypeError) as exc:
         return v3_fail(exc)

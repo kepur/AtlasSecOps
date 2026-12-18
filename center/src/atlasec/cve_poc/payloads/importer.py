@@ -222,6 +222,28 @@ def import_nuclei(db, actor, source_dir=None, cve_ids=None, limit=None, dry_run=
     return result
 
 
+def import_uploaded(db, actor, content, cve_ids=None, limit=None, dry_run=False):
+    """Store pasted or uploaded Nuclei YAML as drafts. Same review gate as a directory import."""
+    import tempfile
+
+    if not isinstance(content, str) or not content.strip():
+        raise ImportError_("请上传模板内容")
+    if len(content.encode()) > 1_000_000:
+        raise ImportError_("上传内容不能超过 1 MB")
+    parts = [part.strip() for part in content.split("\n---\n") if part.strip()]
+    if not 1 <= len(parts) <= 50:
+        raise ImportError_("一次上传 1–50 个模板，多个模板用单独一行 --- 分隔")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for index, part in enumerate(parts):
+            (root / f"upload-{index}.yaml").write_text(part + "\n", encoding="utf-8")
+        result = import_nuclei(
+            db, actor, source_dir=str(root), cve_ids=cve_ids, limit=limit, dry_run=dry_run
+        )
+    result["source"] = "upload"
+    return result
+
+
 def _draft_dict(row):
     try:
         payload = json.loads(row["payload"] or "{}")

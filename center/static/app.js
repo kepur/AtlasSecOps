@@ -846,7 +846,7 @@ function alertBody(s, view, admin) {
         "</div></div></div></div>",
     );
     const wh = s.webhookConfig || {};
-    const endpoint = location.origin + "/webhook";
+    const endpoint = webhookEndpoint(wh);
     const srcLabel =
       wh.source === "db"
         ? "数据库"
@@ -861,26 +861,16 @@ function alertBody(s, view, admin) {
         '<div class="actions">' +
         badge(wh.enabled ? "入站已启用" : "入站已停用", wh.enabled ? "green" : "amber") +
         badge(
-          wh.has_token ? "Token 已配置（" + srcLabel + "）" : "未配置 Token",
-          wh.has_token ? "green" : "amber",
+          wh.anonymous ? "无认证" : wh.has_token ? "Token 已配置（" + srcLabel + "）" : "未配置 Token",
+          wh.anonymous || wh.has_token ? "green" : "amber",
         ) +
-        (wh.legacy_enabled ? badge("兼容 /set-channel", "blue") : "") +
+        (wh.listen_port ? badge("额外端口 " + wh.listen_port, "blue") : "") +
         "</div>" +
         (admin
           ? "<p>当前 Bearer Token：<code>" +
             esc(wh.has_token ? wh.token_masked : "未设置") +
-            "</code>" +
-            (wh.legacy_enabled
-              ? "　·　旧接口 Control Token：<code>" +
-                esc(wh.has_legacy_token ? wh.legacy_token_masked : "未设置") +
-                "</code>"
-              : "") +
-            "</p><pre>" +
-            esc(
-              "receivers:\n  - name: atlas-secops\n    webhook_configs:\n      - url: '" +
-                endpoint +
-                "'\n        send_resolved: true\n        http_config:\n          authorization:\n            type: Bearer\n            credentials: '<YOUR_WEBHOOK_TOKEN>'",
-            ) +
+            "</code></p><p>路由是 <code>POST /webhook</code>，成功时正文为 <code>done</code>。无认证时 Alertmanager 可以不带 Token 直接 POST。改默认渠道请用上面的默认渠道，不再提供 GET /set-channel。</p><pre>" +
+            esc(webhookSnippet(endpoint, wh, "<YOUR_WEBHOOK_TOKEN>")) +
             "</pre>"
           : "") +
         "</div>",
@@ -1298,13 +1288,38 @@ function probePicker() {
     },
   );
 }
+function webhookEndpoint(wh) {
+  if (wh && wh.listen_port) {
+    return location.protocol + "//" + location.hostname + ":" + wh.listen_port + "/webhook";
+  }
+  return location.origin + "/webhook";
+}
+function webhookSnippet(endpoint, wh, token) {
+  const head =
+    "receivers:\n  - name: atlas-secops\n    webhook_configs:\n      - url: '" +
+    endpoint +
+    "'\n        send_resolved: true";
+  if (wh && wh.anonymous) return head;
+  return (
+    head +
+    "\n        http_config:\n          authorization:\n            type: Bearer\n            credentials: '" +
+    token +
+    "'"
+  );
+}
 function configWebhook() {
   const wh = state.webhookConfig || { enabled: true };
   modal(
     "配置入站 Webhook",
     '<div class="grid"><label class="full check"><input type="checkbox" name="enabled" ' +
       (wh.enabled !== false ? "checked" : "") +
-      '>启用 POST /webhook 入站告警接收</label><label class="full">入站 Webhook Bearer Token<input type="password" name="token" maxlength="256" autocomplete="new-password" placeholder="' +
+      '>启用 POST /webhook 入站告警接收</label><label class="full check"><input type="checkbox" name="anonymous" ' +
+      (wh.anonymous ? "checked" : "") +
+      '>允许无认证（旧 Alertmanager 直接 POST，不带 Token）</label><label class="full">额外监听端口<input name="listen_port" inputmode="numeric" placeholder="留空＝只用控制台 ' +
+      esc(location.port || "4186") +
+      '" value="' +
+      (wh.listen_port ? esc(wh.listen_port) : "") +
+      '"></label><p class="full">本机已映射 4187。留空则跟控制台同端口。填其它端口只会在容器内监听，宿主机还要另做端口映射。</p><label class="full">入站 Webhook Bearer Token<input type="password" name="token" maxlength="256" autocomplete="new-password" placeholder="' +
       esc(
         wh.has_token
           ? "已配置（" + wh.token_masked + "），留空保持不变"
@@ -1314,28 +1329,15 @@ function configWebhook() {
       (wh.source === "db"
         ? '<label class="full check"><input type="checkbox" name="clear_token">清除数据库中的 Webhook Token</label>'
         : "") +
-      '<label class="full check"><input type="checkbox" name="legacy_enabled" ' +
-      (wh.legacy_db_enabled ? "checked" : "") +
-      '>兼容旧 GET /set-channel 接口（仅允许私网直连）</label><label class="full">旧接口 Control Token（可选）<input type="password" name="legacy_token" maxlength="256" autocomplete="new-password" placeholder="' +
-      esc(
-        wh.has_legacy_token
-          ? "已配置（" + wh.legacy_token_masked + "），留空保持不变"
-          : "仅启用旧接口时需要，12–256 位",
-      ) +
-      '"></label>' +
-      (wh.has_legacy_token
-        ? '<label class="full check"><input type="checkbox" name="clear_legacy_token">清除数据库中的 Control Token</label>'
-        : "") +
       '<p class="full">令牌保存在本地数据库中，优先级高于环境变量。保存后立即对 POST /webhook 生效。</p></div>',
     "保存配置",
     (v) =>
       save("webhook-config", {
         enabled: !!v.enabled,
+        anonymous: !!v.anonymous,
+        listen_port: v.listen_port,
         token: v.token,
         clear_token: !!v.clear_token,
-        legacy_enabled: !!v.legacy_enabled,
-        legacy_token: v.legacy_token,
-        clear_legacy_token: !!v.clear_legacy_token,
       }),
   );
 }
@@ -1346,19 +1348,13 @@ async function rotateWebhook() {
   });
   await reload();
   const tok = res.generated?.token || "";
-  const endpoint = location.origin + "/webhook";
+  const endpoint = webhookEndpoint(state.webhookConfig || {});
   modal(
     "已生成新的 Webhook Token",
     '<p>请立即复制保存，关闭后页面不再显示明文（后续仅展示脱敏掩码）：</p><pre>' +
       esc(tok) +
       "</pre><p>Alertmanager 配置示例：</p><pre>" +
-      esc(
-        "webhook_configs:\n  - url: '" +
-          endpoint +
-          "'\n    send_resolved: true\n    http_config:\n      authorization:\n        type: Bearer\n        credentials: '" +
-          tok +
-          "'",
-      ) +
+      esc(webhookSnippet(endpoint, state.webhookConfig || {}, tok)) +
       "</pre>",
   );
 }

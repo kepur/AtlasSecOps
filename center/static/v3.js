@@ -1071,11 +1071,19 @@ async function v3Action(action, id) {
   if (action === "v3CveImportOpen" && ["admin", "security_analyst"].includes(role)) {
     modal(
       "导入 Nuclei 模板（只读检测模板 → 草稿 → 人工复核）",
-      '<div class="grid"><label class="full">模板目录（默认 state/nuclei-templates/http/cves）<input name="source_dir" placeholder="例如 /opt/nuclei-templates/http/cves"></label><label>最多导入条数<input name="limit" type="number" min="1" value="200"></label><label>仅预览（不写库）<select name="dry_run"><option value="false">否</option><option value="true">是</option></select></label><label class="full">仅指定 CVE（逗号分隔，可空）<input name="cve_ids" placeholder="CVE-2021-41773,CVE-2000-0760"></label></div><p class="note">只翻译只读 GET/HEAD/OPTIONS 且无 interactsh/OOB、无攻击载荷列表的模板；非只读/含利用步骤的模板会被跳过并计数，不会自动生成替代脚本。导入后需人工复核 + 靶场回归才上线。</p>',
+      '<div class="grid"><label class="full">模板目录（默认 state/nuclei-templates/http/cves）<input name="source_dir" placeholder="例如 /opt/nuclei-templates/http/cves"></label><label class="full">或上传模板<input id="cveUpload" type="file" accept=".yml,.yaml,.txt" multiple></label><label>最多导入条数<input name="limit" type="number" min="1" value="200"></label><label>仅预览（不写库）<select name="dry_run"><option value="false">否</option><option value="true">是</option></select></label><label class="full">仅指定 CVE（逗号分隔，可空）<input name="cve_ids" placeholder="CVE-2021-41773,CVE-2000-0760"></label></div><p class="note">目录导入和上传都会先存成草稿，不会直接变成可执行载荷。只翻译只读 GET/HEAD/OPTIONS 且无 interactsh/OOB、无攻击载荷列表的模板。上传多个文件，或在一个文件里用单独一行 --- 分隔。</p>',
       "开始导入",
       async (v) => {
+        const files = [...($("#cveUpload")?.files || [])];
+        let content = "";
+        if (files.length) {
+          const parts = [];
+          for (const file of files) parts.push(await file.text());
+          content = parts.join("\n---\n");
+        }
         const payload = {
-          source_dir: v.source_dir.trim(),
+          source_dir: content ? "" : v.source_dir.trim(),
+          content,
           limit: +v.limit || undefined,
           dry_run: v.dry_run === "true",
           cve_ids: v3Lines(v.cve_ids),

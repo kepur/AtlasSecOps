@@ -333,18 +333,16 @@ class Center(unittest.TestCase):
         self.assertEqual(self.client.post("/webhook", json={}).status_code, 401)
         self.assertEqual(self.webhook(ALERT, {}).status_code, 400)
         self.assertFalse(self.state()["events"])
-        h = {"Authorization": "Bearer control"}
+        before = self.state()["channels"]
+        self.assertEqual(self.client.get("/set-channel?channel_id=4").status_code, 404)
         self.assertEqual(
-            self.client.get("/set-channel?channel_id=2", headers=h).status_code, 403
+            app.test_client().get(
+                "/set-channel?channel_id=0",
+                headers={"Authorization": "Bearer control"},
+            ).status_code,
+            404,
         )
-        with patch.dict(os.environ, {"ENABLE_LEGACY": "1"}):
-            self.assertEqual(
-                self.client.get("/set-channel?channel_id=3", headers=h).status_code, 400
-            )
-            self.assertEqual(
-                self.client.get("/set-channel?channel_id=4", headers=h).status_code, 200
-            )
-        self.assertEqual(self.state()["channels"], ["whatsapp"])
+        self.assertEqual(self.state()["channels"], before)
         self.assertEqual(self.client.get("/metrics").status_code, 401)
         self.assertIn(
             b"secops_notification_queue_depth",
@@ -589,20 +587,17 @@ class Center(unittest.TestCase):
         self.assertEqual(
             self.post("webhook-config", {"token": "short"}).status_code, 400
         )
-        # DB legacy /set-channel config works without ENABLE_LEGACY env
-        res2 = self.post(
-            "webhook-config",
-            {"legacy_enabled": True, "legacy_token": "db-legacy-control-token"},
-        )
-        self.assertEqual(res2.status_code, 200, res2.data)
+        # Old Alertmanager posts have no Authorization header.
         self.assertEqual(
-            self.client.get(
-                "/set-channel?channel_id=1",
-                headers={"Authorization": "Bearer db-legacy-control-token"},
-            ).status_code,
+            self.post("webhook-config", {"enabled": True, "anonymous": True}).status_code,
             200,
         )
-        self.assertEqual(self.state()["channels"], ["telegram"])
+        open_post = self.client.post("/webhook", json={"alerts": [ALERT]})
+        self.assertEqual(open_post.status_code, 200, open_post.data)
+        self.assertEqual(open_post.data, b"done")
+        self.assertEqual(self.post("webhook-config", {"listen_port": 80}).status_code, 400)
+        self.assertEqual(self.post("webhook-config", {"listen_port": 4186}).status_code, 400)
+        self.assertEqual(self.post("webhook-config", {"anonymous": False, "listen_port": ""}).status_code, 200)
 
     def test_edge(self):
         self.publish(asset=ASSET)
