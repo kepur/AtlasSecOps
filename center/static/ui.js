@@ -236,3 +236,9 @@ function cvssLabel(n) {
         n >= 9 ? "red" : n >= 7 ? "amber" : "blue",
       );
 }
+if (typeof localizeHtml === "function") {
+  const renderHtml = patch;
+  const switchView = mount;
+  patch = (el, html) => renderHtml(el, localizeHtml(html));
+  mount = (el, view, html) => switchView(el, view, localizeHtml(html));
+}

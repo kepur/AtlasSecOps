@@ -18,6 +18,7 @@ from atlasec.modules.delivery.common import (
     save_retention,
 )
 from atlasec.modules.notify.notifications import enqueue
+from atlasec.modules.retest_reports import snapshots
 from atlasec.core import db as core_db
 from atlasec.core.db import (
     audit,
@@ -347,7 +348,7 @@ def retention_status(db):
     conf = retention(db)
     ts = now()
     request_tables = ("request_log", "scan_requests", "xff_evidence", "request_records", "traffic", "waf_events")
-    risk_tables = ("retests", "events", "baseline_scans", "dispositions", "scanner_findings", "report_exports", "case_cards")
+    risk_tables = ("retests", "events", "baseline_scans", "dispositions", "scanner_findings", "report_exports", "case_cards", "assessment_reports")
     tables = {}
     for name in request_tables:
         span = _table_span(db, name)
@@ -424,6 +425,16 @@ def run_retention_cleanup(db, actor, ts=None):
             db.execute(
                 "INSERT INTO retention_events(ts,actor,table_name,deleted,cutoff,note) VALUES(?,?,?,?,?,?)",
                 (ts, actor, table, n, cutoff, f"保留 {conf['request_days'] if table in ('request_log','scan_requests','xff_evidence','request_records','traffic','waf_events','access_traces') else conf['risk_days']} 天"),
+            )
+    # Stored reports and generated files are bounded by size as well as by age.
+    cutoff = ts - conf["risk_days"] * 86400
+    for name, n in (("assessment_reports", snapshots.trim(db, cutoff)),
+                    ("capacity_files", snapshots.trim_files(cutoff))):
+        deleted[name] = n
+        if n:
+            db.execute(
+                "INSERT INTO retention_events(ts,actor,table_name,deleted,cutoff,note) VALUES(?,?,?,?,?,?)",
+                (ts, actor, name, n, cutoff, f"保留 {conf['risk_days']} 天，且不超过容量上限"),
             )
     if any(deleted.values()):
         audit(db, actor, "保留期清理 · " + "、".join(f"{k} {v}" for k, v in deleted.items() if v))

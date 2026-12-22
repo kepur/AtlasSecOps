@@ -1,4 +1,5 @@
 import fcntl
+import os
 import time
 from concurrent import futures
 
@@ -13,6 +14,8 @@ import atlasec.modules.web_audit.combos as combos
 from atlasec.modules.monitors.checks import evaluate
 from atlasec.modules.campaigns import engine as campaigns_engine
 from atlasec.modules.notify import weekly as notify_weekly
+from atlasec.modules.pentest import engine as pentest_engine
+from atlasec.modules.delivery import heavy
 from atlasec.modules.delivery import ops as delivery_ops
 from atlasec.modules.notify.notifications import deliver
 from atlasec.scanners import cve_sweep
@@ -24,6 +27,10 @@ from atlasec.modules.exporter.prometheus import collect, query
 from atlasec.modules.assets import projects
 from atlasec.modules.assets.sources import active_local, discover, settings, site_active
 from atlasec.core.db import STATE, config, database, dump, get, init, now, put, sample_id
+
+
+# Survives a restart of the loop, so a running child is still watched afterwards.
+heavy_runner = heavy.Runner()
 
 
 def record(db, key, row):
@@ -107,10 +114,13 @@ def run():
 
 
 def _run_locked():
-    _warm_payload_catalog()
+    lite = os.getenv("ATLAS_LITE", "1") != "0"
+    check_limit = 4 if lite else 16
+    if not lite:
+        _warm_payload_catalog()
     with database(True) as db:
         baseline_audit.recover(db)
-    checks = futures.ThreadPoolExecutor(16)
+    checks = futures.ThreadPoolExecutor(check_limit)
     services = futures.ThreadPoolExecutor(3)
     feeds = futures.ThreadPoolExecutor(1, thread_name_prefix="advisories")
     pool_feed = futures.ThreadPoolExecutor(1, thread_name_prefix="cdn-pools")
@@ -120,11 +130,13 @@ def _run_locked():
     baseline_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="baseline")
     sweep_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="cve-sweep")
     csweep_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="combo-sweep")
+    pentest_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="pentest")
     trial_job = None
     lab_job = None
     combo_job = None
     sweep_job = None
     csweep_job = None
+    pentest_job = None
     baseline_job = None
     baseline_active = None
     sync_job = None
@@ -142,7 +154,7 @@ def _run_locked():
     manual = set()
     while True:
         ts = now()
-        trial = lab_task = combo_task = scan = vendor = sweep_task = csweep_task = None
+        trial = lab_task = combo_task = scan = vendor = sweep_task = csweep_task = pentest_task = None
         # A finished layered scan is stored at once, so the next queued one can start.
         if ts >= refresh or (baseline_job and baseline_job.done()):
             with database(True) as db:
@@ -163,6 +175,8 @@ def _run_locked():
                     sweep_task = cve_sweep.claim(db, ts)
                 if not csweep_job or csweep_job.done():
                     csweep_task = combo_sweep.claim(db, ts)
+                if not pentest_job or pentest_job.done():
+                    pentest_task = pentest_engine.claim_step(db, ts)
                 if ts >= next_sched:  # 按项目三档定时调度：到期档次排进既有队列
                     next_sched = ts + 60
                     try:
@@ -236,6 +250,7 @@ def _run_locked():
                     delivery_ops.run_retention_cleanup(db, "worker", ts)
                     journal.cleanup(db, ts)
                     scan_log.cleanup(db, ts)
+                    heavy.cleanup(db, ts)
                     cleanup = ts + 600
                 if get(db, "refresh", False):
                     put(db, "refresh", False)
@@ -261,6 +276,10 @@ def _run_locked():
                         delivery_ops.tick(db, ts)
                     except Exception:  # noqa: BLE001
                         put(db, "v3_worker_error", {"stage": "delivery", "ts": ts})
+                    try:
+                        pentest_engine.enforce_running(db, ts)
+                    except Exception:  # noqa: BLE001
+                        put(db, "v3_worker_error", {"stage": "pentest", "ts": ts})
                 if ts >= scan_next:
                     scan_next = ts + 10
                     try:
@@ -269,6 +288,12 @@ def _run_locked():
                     except Exception:  # noqa: BLE001
                         put(db, "v3_worker_error", {"stage": "scanner", "ts": ts})
             refresh = ts + 3
+            # Heavy imports and exports run in their own process, never in these pools.
+            try:
+                heavy_runner.tick()
+            except Exception:  # noqa: BLE001 - monitoring goes on without exports
+                with database(True) as db:
+                    put(db, "v3_worker_error", {"stage": "heavy", "ts": ts})
             # Only start work after the claim is committed. A thread that still reads
             # "queued" treats the run as stopped and leaves it hanging.
             if trial:
@@ -281,6 +306,8 @@ def _run_locked():
                 sweep_job = sweep_pool.submit(cve_sweep.run, sweep_task)
             if csweep_task:
                 csweep_job = csweep_pool.submit(combo_sweep.run, csweep_task)
+            if pentest_task:
+                pentest_job = pentest_pool.submit(pentest_engine.run_step, pentest_task)
             if scan:
                 baseline_active = scan
                 baseline_job = baseline_pool.submit(baseline_audit.execute, scan)
@@ -350,7 +377,7 @@ def _run_locked():
                 if when <= ts and key not in ongoing
             )
             for _, key in ready:
-                if len(ongoing) >= 16 or budget <= 0:
+                if len(ongoing) >= check_limit or budget <= 0:
                     break
                 asset = assets[key]
                 if asset.get("kind") in ("http", "tcp", "dns") and asset["enabled"]:

@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import atlasec.modules.cdn_xff.catalog as cdn_nodes
+from atlasec.modules.cdn_xff import boundary as boundary_variants
 import atlasec.modules.assets.projects as projects
 import atlasec.modules.assets.sources as sources
 import atlasec.modules.monitors.scan_log as scan_log
@@ -1113,8 +1114,26 @@ def _original(profile, location, path):
 
 
 def probe_input(prober, profile):
+    """Run the read-only injection checks on the base target (no boundary)."""
     base_spec = _base_spec(profile)
     base = prober.send(dict(base_spec, stage="base", note="基线请求，用于对照"))
+    core = _probe_input_with_base(prober, profile, base)
+    return {"findings": core["findings"], "checked": core["checked"], "sent": prober.sent}
+
+
+def _probe_input_with_base(prober, profile, base, variant=None):
+    """Injection checks against an already-sent baseline, optionally on a boundary variant.
+
+    The *same* request carries the boundary change (Host / node binding / forged
+    forwarding header) and the injection parameter value. Findings keep their
+    original technique so step mapping is unchanged, and are tagged ``cross``
+    with the variant label for per-variant judgement.
+    """
+    base_spec = _base_spec(profile)
+    if variant:
+        base_spec = boundary_variants.apply_to_spec(base_spec, variant)
+    label = str((variant or {}).get("label") or "")
+    boundary_suffix = f" · 边界变体 {label}" if label else ""
     findings = []
     checked = 0
     for display, location, path in profile["params"]:
@@ -1122,7 +1141,7 @@ def probe_input(prober, profile):
 
         def send_replacement(value, technique):
             spec = copy.deepcopy(base_spec)
-            spec.update(stage="input", note=f"参数 {display} · {technique}")
+            spec.update(stage="cross" if variant else "input", note=f"参数 {display} · {technique}{boundary_suffix}")
             _set_value(spec, location, path, value)
             return prober.send(spec)
 
@@ -1270,7 +1289,14 @@ def probe_input(prober, profile):
                     prober.seq,
                 )
             )
-    return {"findings": findings, "checked": checked, "sent": prober.sent}
+    if variant:
+        for item in findings:
+            item["cross"] = True
+            item["variant"] = label
+            item["boundary_kind"] = variant.get("kind", "")
+            item["item"] = (item.get("item", "") + boundary_suffix)[:120]
+            item["evidence"] = (item.get("evidence", "") + boundary_suffix)[:300]
+    return {"findings": findings, "checked": checked}
 
 
 def run(task):

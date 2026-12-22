@@ -905,6 +905,24 @@ def record_export(db, actor, kind, fmt, data, payload_sha):
     return export_id
 
 
+def produce(actor, kind, fmt, args, role):
+    """Build one report and record it. Returns the payload and its export id.
+
+    The report is built from a read-only snapshot. Only the audit record needs the
+    write lock, so a large report does not hold up monitoring.
+    """
+    with database() as db:
+        data = build(db, kind, args, role)
+    if fmt == "json":
+        payload, text = None, dump(data["meta"])
+    else:
+        payload = render_html(data).encode("utf-8") if fmt == "html" else csv_bytes(data)
+        text = payload.decode("utf-8" if fmt == "html" else "utf-8-sig")
+    with database(True) as db:
+        export_id = record_export(db, actor, kind, fmt, data, digest(text))
+    return payload if payload is not None else dump(dict(exportId=export_id, **data)).encode("utf-8"), export_id
+
+
 def list_exports(db, limit=50):
     out = []
     for r in db.execute("SELECT * FROM report_exports ORDER BY id DESC LIMIT ?", (limit,)):

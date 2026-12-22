@@ -813,9 +813,8 @@ async function overviewPage() {
       '</div></div><div class="actions">' +
       btn("请求记录与导出", "deliveryOpen", "requests") +
       btn("打印", "printReport") +
-      '<a class="button" download href="/api/report?' +
-      esc(reportQuery()) +
-      '&amp;format=csv">导出 CSV</a></div></div>' +
+      btn("导出 CSV", "heavyStart", heavyLink("report_csv", { hours, project: reportProject })) +
+      "</div></div>" +
       keep("reportBody", skeleton()),
   );
   $("#projectSelect").onchange = (e) => pickProject(e.target.value);

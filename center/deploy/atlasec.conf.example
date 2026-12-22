@@ -9,6 +9,10 @@ local_login = 1
 atlas_secure = 0
 
 [checks]
+# 轻量模式关闭启动预热，并限制本地监控并发为 4
+atlas_lite = 1
+# 单项大型导入或导出的内存上限（MiB），最低 128
+atlas_heavy_mb = 256
 atlas_site_checks = 1
 atlas_checks = 0
 atlas_intel = 1

@@ -100,6 +100,7 @@ const pages = {
   10: "接口与防伪造",
   13: "企业架构",
   14: "交付与探测",
+  15: "渗透测试",
 };
 const desc = {
   0: "可用性、证书、告警、风险与扫描结论集中在一处，点击任意数字或目标查看关联信息",
@@ -111,6 +112,7 @@ const desc = {
   10: "接口请求记录、客户端地址核验、可信代理与 CDN 地址池",
   13: "授权台账、任务编排、复现验证、边界评估与发布配置",
   14: "项目批量接入、XFF 专项指标、可解释 CVE 匹配、复测处置、请求记录与导出、调度限额、真实探测与容量验收",
+  15: "授权绑定的分阶段渗透任务：信息收集、指纹识别、漏洞探测、PoC 验证与不可变报告；发现须证据支撑，复核独立",
 };
 const pageMoved = {
   2: [0, "overview"],
@@ -128,14 +130,15 @@ var pageViews = {
   9: ["layers", "domains", "tiers", "combo", "sched", "reports"],
   10: ["requests", "xff", "policy", "cdn", "trials", "lab"],
   14: ["onboard", "xff", "intel", "cases", "requests", "ops", "probe", "acceptance"],
+  15: ["engagements", "findings"],
 };
 const navGroups = [
-  ["监测", [0, 1, 3]],
+  ["nav.monitor", [0, 1, 3]],
   // 接口与防伪造(10)并入交付与探测(14)：导航只留一个入口，页内用分段开关切换。
-  ["安全", [9, 14, 8]],
-  ["平台", [6, 13]],
+  ["nav.security", [9, 14, 8]],
+  ["nav.platform", [6, 13, 15]],
 ];
-const navIcons = [0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 13, 1, 3];
+const navIcons = [0, 8, 2, 3, 4, 5, 10, 9, 5, 11, 12, 13, 13, 1, 3, 2];
 const slugs = [
   "overview",
   "projects",
@@ -152,6 +155,8 @@ const slugs = [
   "lab",
   "platform",
   "delivery",
+  "pentest",
+  "home",
 ];
 let state,
   me,
@@ -163,6 +168,7 @@ let state,
   readAt = 0;
 const dlg = $("dialog");
 function toast(msg) {
+  if (locale === "zh-TW") msg = s2t(msg);
   if (dlg.open) {
     $("#modal .error").textContent = msg;
     return;
@@ -189,28 +195,33 @@ async function api(name, data) {
       dlg.close();
       $("#shell").hidden = true;
       $("#login").hidden = false;
+      resetAssessment();
       me = null;
     }
     throw Error(
       obj.error ||
         {
-          400: "请检查输入内容",
-          401: "账号或密码错误，或会话已过期",
-          403: "没有操作权限",
-          409: "配置冲突，请刷新后重试",
-          429: "操作过于频繁，请稍后重试",
+          400: t("err.input"),
+          401: t("err.auth"),
+          403: t("err.forbidden"),
+          409: t("err.conflict"),
+          429: t("err.rate"),
         }[resp.status] ||
-        "请求失败",
+        t("err.fail"),
     );
   }
   return obj;
 }
 function modal(title, html, submit = "", callback = null, size = "") {
   dlg.className = size;
+  if (locale === "zh-TW") {
+    title = s2t(title);
+    html = s2tHtml(html);
+  }
   $("dialog h2").textContent = title;
   $("#fields").innerHTML = html + '<div class="error" role="alert"></div>';
   $("dialog footer").innerHTML =
-    btn(submit ? "取消" : "关闭", "close") +
+    btn(submit ? t("chrome.cancel") : t("chrome.close"), "close") +
     (submit ? '<button class="primary">' + submit + "</button>" : "");
   submitter = callback;
   // The form is shared: work left over from the previous dialog must not block this one.
@@ -241,7 +252,7 @@ bind($("#auth"), async (v) => {
   await enter();
 });
 bind($("#rotate"), async (v) => {
-  if (v.password !== v.confirm) throw Error("两次密码不一致");
+  if (v.password !== v.confirm) throw Error(t("err.password"));
   await api("password", v);
   $("#rotate").reset();
   await enter();
@@ -256,7 +267,7 @@ $("#modal").onsubmit = async (ev) => {
   try {
     await submitter?.(values(form));
   } catch (e) {
-    const message = e.message || "操作失败";
+    const message = e.message || t("err.action");
     if (err) err.textContent = message;
     else toast(message);
   } finally {
@@ -277,10 +288,10 @@ async function enter() {
     esc(roleNames[me.role] || me.role) +
     "</p></div>" +
     btn("退出登录", "logout");
-  state = await api("state");
-  readAt = Date.now();
   const [asked, view] = fromHash();
-  openPage(asked >= 0 ? asked : state.assets.length ? 0 : 1, view);
+  state = await api(asked < 0 || asked === HOME ? "state?view=home" : "state");
+  readAt = Date.now();
+  openPage(asked >= 0 ? asked : HOME, view);
   render();
   followScans();
 }
@@ -292,7 +303,10 @@ const roleNames = {
   viewer: "只读",
 };
 async function reload() {
-  state = await api("state");
+  const origin = page;
+  const data = await api(origin === HOME ? "state?view=home" : "state");
+  if (origin !== page || !me) return;
+  state = data;
   readAt = Date.now();
   await render();
 }
@@ -560,6 +574,7 @@ function drawNav() {
     3: [openAlerts().length, "amber"],
     9: [live.active.filter((r) => r.kind === "baseline").length, "blue"],
     14: [live.active.filter((r) => r.kind !== "baseline").length, "blue"],
+    15: [state.pentest?.running || 0, "blue"],
   };
   patch(
     $("nav"),
@@ -567,14 +582,14 @@ function drawNav() {
       .map(
         ([title, list]) =>
           "<div><small>" +
-          title +
+          t(title) +
           "</small>" +
           list
             .map((i) =>
               btn(
                 icon(navIcons[i]) +
                   "<span>" +
-                  pages[i] +
+                  t("page." + i) +
                   "</span>" +
                   (count[i]?.[0] ? badge(count[i][0], count[i][1]) : ""),
                 "page",
@@ -594,8 +609,8 @@ const titleActions = (html) => patch($("#title .actions"), html);
 function probeSwitch(active) {
   return (
     '<div class="chips subnav" role="tablist">' +
-    btn("交付与探测", "page", 14, active === 14 ? "chosen" : "") +
-    btn("接口与防伪造", "page", 10, active === 10 ? "chosen" : "") +
+    btn(t("page.14"), "page", 14, active === 14 ? "chosen" : "") +
+    btn(t("page.10"), "page", 10, active === 10 ? "chosen" : "") +
     "</div>"
   );
 }
@@ -604,33 +619,38 @@ function render() {
     admin = me.role === "admin",
     running = workerLive();
   syncHash();
-  document.title = pages[page] + " · AtlasSecOps";
+  $("#shell").classList.toggle("simple", page === HOME);
+  if (page === HOME) return homePage();
+  document.title = t("page." + page) + " · AtlasSecOps";
   drawNav();
+  const group = navGroups.find(([, list]) => list.includes(page)) ||
+    navGroups.find(([, list]) => list.includes(page === 10 ? 14 : page));
   patch(
     $("#crumb"),
-    (navGroups.find(([, list]) => list.includes(page)) ||
-      navGroups.find(([, list]) => list.includes(page === 10 ? 14 : page)) || ["安全"])[0] +
+    btn(homeText("返回首页", "Home"), "page", HOME, "link") +
+    t(group ? group[0] : "nav.security") +
       "<i>/</i><b>" +
-      pages[page] +
+      t("page." + page) +
       "</b>",
   );
   patch(
     $("#tools"),
     keep("scanPill") +
       badge(
-        running ? "● 调度运行中" : "调度未连接",
+        running ? t("chrome.scheduler.on") : t("chrome.scheduler.off"),
         running ? "green" : "amber",
       ) +
-      badge(s.live ? "真实投递" : "模拟投递", s.live ? "amber" : "blue") +
-      btn(icon(6, 16) + "<span>刷新</span>", "refresh"),
+      badge(s.live ? t("chrome.live") : t("chrome.mock"), s.live ? "amber" : "blue") +
+      langSelect("langTools") +
+      btn(icon(6, 16) + "<span>" + t("chrome.refresh") + "</span>", "refresh"),
   );
   drawPill();
   patch(
     $("#title"),
     "<div><h1>" +
-      pages[page] +
+      t("page." + page) +
       "</h1><p>" +
-      desc[page] +
+      t("desc." + page) +
       '</p></div><div class="actions" data-keep="actions' +
       page +
       '"></div>',
@@ -640,6 +660,7 @@ function render() {
   if (page === 8) return intelPage();
   if (page === 13) return v3Page();
   if (page === 14) return deliveryPage();
+  if (page === 15) return pentestPage();
   if (page === 9 || page === 10) return securityPage();
   const view = secTabs[page],
     tabs = page === 3 ? alertTabs(s) : systemTabs(s, admin);
@@ -671,17 +692,17 @@ function render() {
 let eventView = "open";
 // A count of 0 hides the tab: there is nothing to show in it yet.
 const alertTabs = (s) => [
-  ["events", "告警事件"],
-  ["plans", "修复建议", s.plans.length],
-  ["deliveries", "投递记录", s.deliveries.length],
-  ["rules", "通知设置"],
+  ["events", t("tab.alert.events")],
+  ["plans", t("tab.alert.plans"), s.plans.length],
+  ["deliveries", t("tab.alert.deliveries"), s.deliveries.length],
+  ["rules", t("tab.alert.rules")],
 ];
 const systemTabs = (s, admin) => [
-  ["sources", "数据源"],
-  ["status", "服务状态"],
-  ["audit", "操作审计", admin ? undefined : 0],
-  ["extras", "可选接入"],
-  ["identity", "登录", admin ? undefined : 0],
+  ["sources", t("tab.system.sources")],
+  ["status", t("tab.system.status")],
+  ["audit", t("tab.system.audit"), admin ? undefined : 0],
+  ["extras", t("tab.system.extras")],
+  ["identity", t("tab.system.identity"), admin ? undefined : 0],
 ];
 function alertBody(s, view, admin) {
   if (view === "events") {
@@ -1659,19 +1680,28 @@ document.addEventListener("click", async (e) => {
       await api("identity/test", identityPayload());
       toast("目录连接成功");
     }
+    if (action === "assess") return await runAssessment();
+    if (action === "printAssessment") return await printAssessment();
+    if (action === "assessOpen") return await openReport(+id);
+    if (action === "assessMore") return await moreRows(id);
+    if (action === "assessDismiss") return await dismissIssue(id);
     if (action === "logout") {
+      resetAssessment();
       await api("logout", {});
       location.reload();
     }
     if (action === "page" || action === "clear") {
       filters = {};
-      if (action === "page") openPage(+id);
+      if (action === "page") {
+        if (state.compact && +id !== HOME) state = await api("state");
+        openPage(+id);
+      }
       render();
     }
     if (action === "menu") $("#shell").classList.toggle("menuOpen");
     if (action === "refresh") {
       await reload();
-      toast("已重新读取本地数据");
+      toast(t("chrome.refreshed"));
     }
     if (action === "configure") configureSource();
     if (action === "scan") {
@@ -1708,7 +1738,9 @@ document.addEventListener("click", async (e) => {
         "<p>由授权的资产清单或审计系统向 POST /ingest/findings 提交 records 数组，使用独立 FINDINGS_TOKEN。记录需包含已登记的 asset_id、cve、component、severity 和 status。支持疑似、确认、修复三种状态。可附加已脱敏的 request 摘要，关联审计编号、方法、URI 与响应码。也可在公告详情中「关联资产」并填写请求证据。</p>",
       );
     if (/^sec[A-Z]/.test(action)) await securityAction(action, id);
+    if (action.startsWith("heavy")) await heavyAction(action, id);
     if (action.startsWith("v3")) await v3Action(action, id);
+    if (action.startsWith("pt")) await ptAction(action, id);
     if (action.startsWith("delivery")) await deliveryAction(action, id);
     if (action === "accessImport") importAccess();
     if (action === "accessHelp") accessHelp();
@@ -1737,6 +1769,7 @@ document.addEventListener("click", async (e) => {
     if (action === "batchGrant") batchGrant();
     if (action === "newProject") newProject();
     if (action === "projectSettings") newProject(true);
+    if (page === HOME && action === "addDomain") currentProject = homeScope;
     if (action === "addDomain" || action === "bulkDomain")
       domainModal(action === "bulkDomain");
     if (action === "projectReport") {
@@ -1830,12 +1863,10 @@ async function loginOptions() {
     const opt = await fetch("/api/login-options").then((r) => r.json());
     const hint = $("#loginHint");
     const sso = document.querySelector('#auth [data-do="sso"]');
-    if (hint)
-      hint.textContent = opt.ldap
-        ? "本地应急账号或目录账号登录"
-        : opt.sso
-          ? "使用管理员账号或企业身份登录"
-          : "使用管理员账号登录";
+    if (hint) {
+      hint.dataset.i18n = opt.ldap ? "login.hint.ldap" : opt.sso ? "login.hint.sso" : "login.hint.local";
+      hint.textContent = t(hint.dataset.i18n);
+    }
     if (sso) sso.hidden = !opt.sso;
   } catch {
     /* the login form still works without the options call */
@@ -1852,6 +1883,10 @@ function openPage(next, view) {
   const shown = $("#content")?.dataset.view;
   const [target, moved] = pageMoved[next] || [next];
   page = target;
+  if (prev === HOME && target !== HOME) {
+    denialScope = null; // Read again on return: logs may have been imported meanwhile.
+    followScans();
+  }
   if (pageViews[page]) {
     const wanted = moved || view;
     secTabs[page] = pageViews[page].includes(wanted) ? wanted : pageViews[page][0];
@@ -1886,11 +1921,21 @@ function fromHash() {
   const [slug, view] = location.hash.slice(1).split("/");
   return [slugs.indexOf(slug), view];
 }
-addEventListener("popstate", () => {
+addEventListener("popstate", async () => {
   const [next, view] = fromHash();
   if (!me || me.rotate || next < 0 || location.hash === pageHash()) return;
   dlg.close();
   filters = {};
+  if (state.compact && next !== HOME) {
+    try {
+      const full = await api("state");
+      if (fromHash()[0] !== next || !me) return;
+      state = full;
+    } catch (err) {
+      toast(err.message);
+      return;
+    }
+  }
   openPage(next, view);
   render();
 });

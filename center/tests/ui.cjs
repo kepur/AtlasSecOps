@@ -35,7 +35,7 @@ sys.path.insert(0,"tests")
 from report_fixture import populate
 import threading,time
 import baseline_audit as scans
-def reply(addr,host,netloc,scheme,port,method,path):
+def reply(addr,host,netloc,scheme,port,method,path,extra_headers=None):
     time.sleep(pace)
     status=200 if path=="/" else 404
     r=scans.Reply((status,{"server":"fixture/1.0","content-type":"text/html"},"",  "TLSv1.3"))
@@ -61,10 +61,24 @@ for row in sys.stdin:
                 [("CVE-2026-20001",store.now()+1,9.8),("CVE-2026-20002",store.now()+2,0.0)])
         print(json.dumps([200,{}]))
         continue
+    if url=="/test/denials":
+        import access_audit
+        with store.database(True) as db:
+            target=next(a for a in store.merged(db) if a["id"].startswith("a-"))
+            access_audit.ingest(db,[dict(asset_id=target["id"],request_id="ui-"+str(n),ts=store.now()-30,status=403,upstream_status=403) for n in (1,2)],stage="gateway")
+        print(json.dumps([200,{"id":target["id"]}]))
+        continue
     if url=="/test/drain":
         pace=0
         drain()
         with store.database(True) as db: db.execute("UPDATE baseline_scans SET ts=ts-60")
+        print(json.dumps([200,{}]))
+        continue
+    if url=="/test/heavy":
+        with store.database(True) as db:
+            store.put(db,"worker",store.now())
+            for state,file in (("done","1.csv"),("running",""),("queued","")):
+                db.execute("INSERT INTO heavy_jobs(ts,actor,role,kind,state,file,bytes,finished) VALUES(?,'ainerops','admin','report_csv',?,?,2048,?)",(store.now(),state,file,store.now() if file else 0))
         print(json.dumps([200,{}]))
         continue
     if url=="/test/worker":
@@ -88,7 +102,7 @@ for row in sys.stdin:
     if url=="/api/discover" and res.status_code==200:
         with store.database() as db: opts=sources.settings(db)
         sources.discover(opts)
-    print(json.dumps([res.status_code,res.get_json(silent=True) or {}]))
+    print(json.dumps([res.status_code,res.get_json(silent=True) or {},{"Content-Disposition":res.headers.get("Content-Disposition"),"size":len(res.data)}]))
 `,
   ],
   { stdio: ["pipe", "pipe", "inherit"] },
@@ -97,6 +111,15 @@ const waiters = [];
 readline
   .createInterface({ input: child.stdout })
   .on("line", (line) => waiters.shift()(JSON.parse(line)));
+// A dead fixture must surface as an error, not a silent hang of every pending fetch.
+child.on("exit", () => {
+  while (waiters.length) waiters.shift()([500, { error: "python fixture exited" }]);
+});
+// Pending polls may still resolve after w.close(); only they must not fail the run.
+let closing = false;
+process.on("unhandledRejection", (e) => {
+  if (!closing) throw e;
+});
 const dom = new JSDOM(fs.readFileSync("static/index.html", "utf-8"), {
   url: "https://atlas.test/",
   runScripts: "outside-only",
@@ -111,8 +134,10 @@ w.HTMLDialogElement.prototype.showModal = function () {
 w.HTMLDialogElement.prototype.close = function () {
   this.open = false;
 };
+const calls = [];
 w.fetch = async (url, opts = {}) => {
-  const [status, obj] = await new Promise((resolve) => {
+  calls.push((opts.method || "GET") + " " + url);
+  const [status, obj, headers] = await new Promise((resolve) => {
     waiters.push(resolve);
     child.stdin.write(
       JSON.stringify([
@@ -123,7 +148,11 @@ w.fetch = async (url, opts = {}) => {
       ]) + "\n",
     );
   });
-  return { ok: status === 200, status, json: async () => obj };
+  return {
+    ok: status === 200, status, json: async () => obj,
+    headers: { get: (k) => headers?.[k] || null },
+    blob: async () => ({ size: headers?.size || 0 }),
+  };
 };
 const until = async (fn) => {
   for (let i = 0; i < 250; i++) {
@@ -186,6 +215,16 @@ const submit = (s) =>
   for (let el of d.querySelectorAll("#rotate input"))
     el.value = "new-only-for-browser-test";
   submit("#rotate");
+  await until(() => $("#homeScope"));
+  assert.equal(w.location.hash, "#home");
+  assert.ok($("#shell").classList.contains("simple"));
+  click("addDomain");
+  assert.ok($("#modal [name=domains]"));
+  assert.equal($("#modal [name=start_scan]"), null);
+  click("close");
+  click("page", 0);
+  await until(() => $("#shell:not(.simple)"));
+  click("page", 1);
   await until(() => $("#list"));
   click("import");
   $("textarea").value =
@@ -194,6 +233,53 @@ const submit = (s) =>
   await until(() => $("dialog pre"));
   submit("#modal");
   await until(() => $("#list").textContent.includes("example.org:443"));
+  click("page", 16);
+  await until(() => $("#homeScope"));
+  click("assess");
+  await until(() => $("#homeResult h2"));
+  assert.ok($("#homeResult").textContent.includes("example.org:443"));
+  assert.ok($("#homeResult").textContent.includes("资料不完整"));
+  // Every missing state carries one next step, and a missing inventory is named.
+  const homeSteps = [...$("#homeResult h3").nextElementSibling.children];
+  assert.ok(homeSteps.length && homeSteps.every((li) => li.querySelectorAll(".step").length <= 1 && li.lastChild.textContent.trim()));
+  assert.match($("#homeResult").textContent, /组件清单 · 未接入/);
+  // Repeated clicks send one valid request.
+  const posts = () => calls.filter((c) => c === "POST /api/assessment/reports").length;
+  const sent = posts();
+  click("assess");
+  w.runAssessment();
+  $("[data-do=assess]").click();
+  await until(() => $("#homeResult h2"));
+  assert.equal(posts(), sent + 1);
+  // Another project never shows the previous report, not even one still on its way.
+  click("assess");
+  $("#homeScope").value = "收银台";
+  $("#homeScope").dispatchEvent(new w.Event("change"));
+  assert.equal($("#homeResult").textContent, "");
+  await until(() => waiters.length === 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal($("#homeResult").textContent, "");
+  // The stored report is back after leaving and returning to its scope.
+  $("#homeScope").value = "";
+  $("#homeScope").dispatchEvent(new w.Event("change"));
+  await until(() => $("#homeResult h2"));
+  assert.match($("#homeResult").textContent, /报告 #\d+/);
+  let printed = 0;
+  w.print = () => printed++;
+  click("printAssessment");
+  await until(() => printed === 1);
+  // A failed check keeps the last stored report.
+  const realFetch = w.fetch;
+  w.fetch = async (url, opts) => opts?.method === "POST" ? { ok: false, status: 503, json: async () => ({ error: "本地存储暂不可用" }) } : realFetch(url, opts);
+  click("assess");
+  await until(() => $("#toast").textContent.includes("本地存储暂不可用") && $("#homeResult h2"));
+  w.fetch = realFetch;
+  // An expired session leaves nothing on the page.
+  w.resetAssessment();
+  w.homePage();
+  assert.equal($("#homeResult").textContent, "");
+  await until(() => $("#homeResult h2"));
+  click("page", 0);
   click("page", 1);
   click("edit");
   $("#fields [name=project]").value = "new-project";
@@ -203,12 +289,39 @@ const submit = (s) =>
   await until(() => $("#list").textContent.includes("new-project"));
   assert.deepEqual(
     Array.from(d.querySelectorAll("nav [data-do=page]"), (n) => +n.dataset.id),
-    [0, 1, 3, 9, 14, 8, 6, 13],
+    [0, 1, 3, 9, 14, 8, 6, 13, 15],
   );
-  for (const i of [0, 1, 3, 6, 8, 9, 13]) {
+  for (const i of [0, 1, 3, 6, 8, 9, 13, 15]) {
     click("page", i);
     await until(() => settled() && $("#content .panel, #content .empty"));
   }
+  // 渗透测试(15)：任务/发现两个视图、空态面板与书签直达。
+  click("page", 15);
+  await until(() => settled() && $("#content .panel"));
+  assert.ok($("#content").textContent.includes("渗透测试任务"));
+  // 目标从已登记域名里选，不手动输入；切换项目时跟着变。
+  click("ptNewComposite");
+  await until(() => $("#fields [name=target_pick]"));
+  assert.equal($("#fields textarea[name=targets]"), null);
+  for (const name of Array.from($("#fields [name=project]").options, (o) => o.value)) {
+    const field = $("#fields [name=project]");
+    field.value = name;
+    field.dispatchEvent(new w.Event("change", { bubbles: true }));
+    const offered = Array.from($("#fields [name=target_pick]").options, (o) => o.value);
+    const hosts = offered.filter((x) => x.startsWith("host:"));
+    assert.deepEqual(offered.slice(0, 1), [hosts.length ? "all" : ""], name);
+    assert.equal($("#ptTargetNote").hidden, hosts.length > 0, name);
+  }
+  click("close");
+  click("ptNew");
+  await until(() => $("#fields [name=authorization_id]"));
+  assert.ok($("#fields [name=target_pick]"));
+  click("close");
+  click("secTab", "findings");
+  await until(() => settled() && $("#content").textContent.includes("发现清单"));
+  visit("pentest");
+  await until(() => w.location.hash === "#pentest" && settled());
+  assert.ok($("#content").textContent.includes("渗透测试任务"));
   // Nothing has been connected yet: views without data are not offered.
   click("page", 0);
   await until(() => $("#targets"));
@@ -216,6 +329,25 @@ const submit = (s) =>
   assert.doesNotMatch($("#content").textContent, /业务流量|吞吐量|请求链路/);
   // 接口与防伪造(10) 已并入交付与探测(14)：不再是独立导航项，经页内分段开关或书签到达。
   visit("client-ip");
+  await until(() => settled() && $("#requestRows"));
+  // 403 说明：没有记录时不出现；有日志后给出结论、一项下一步和证据缺口。
+  click("secTab", "xff");
+  await until(() => settled() && $("#content").textContent.includes("一键核验"));
+  assert.equal($(".denials"), null);
+  await w.fetch("/test/denials");
+  click("refresh");
+  await until(() => settled() && $(".denials"));
+  assert.match($(".denials").textContent, /2 次 403 都由网关后面的服务返回/);
+  assert.match($(".denials").textContent, /应用 无日志/);
+  assert.doesNotMatch($(".denials").textContent, /未到达|undefined|null/);
+  // 首页也能看到同一结论，并能直接打开该目标的日志。
+  visit("home");
+  await until(() => $("#homeDenials"));
+  assert.match($("#homeDenials").textContent, /下一步：/);
+  $("#homeDenials [data-do=secXffAsset]").click();
+  await until(() => w.location.hash === "#client-ip/xff" && settled() && $("#content .panel"));
+  assert.doesNotMatch($("#toast").textContent, /Cannot read/);
+  click("secTab", "requests");
   await until(() => settled() && $("#requestRows"));
   assert.ok($('#content [data-do=page][data-id="14"]'), "接口与防伪造页应有切回交付与探测的分段开关");
   assert.equal($("[data-do=secTab][data-id=trials], [data-do=secTab][data-id=lab]"), null);
@@ -318,7 +450,7 @@ const submit = (s) =>
   }
   // Numbers lead to the rows behind them.
   click("hours", 1);
-  await until(() => settled() && /hours=1&/.test($('[href*="format=csv"]').href));
+  await until(() => settled() && /hours=1&/.test($('[data-do=heavyStart]').dataset.id));
   click("secTab", "traffic");
   assert.ok(d.querySelectorAll("#reportBody .plot circle").length >= 350);
   assert.equal(w.location.hash, "#overview/traffic");
@@ -334,9 +466,9 @@ const submit = (s) =>
   assert.equal(d.querySelectorAll("#logRows tbody tr").length, 6);
   click("secTab", "overview");
   click("hours", 168);
-  await until(() => settled() && /hours=168/.test($('[href*="format=csv"]').href));
+  await until(() => settled() && /hours=168/.test($('[data-do=heavyStart]').dataset.id));
   click("hours", 24);
-  await until(() => settled() && /hours=24/.test($('[href*="format=csv"]').href));
+  await until(() => settled() && /hours=24/.test($('[data-do=heavyStart]').dataset.id));
   assert.equal($("#projectSelect").value, "项目甲");
   const frontend = [...d.querySelectorAll("#assetRows tbody tr")].find((r) =>
     r.textContent.includes("shop.example.org/version.txt"),
@@ -433,9 +565,12 @@ const submit = (s) =>
   await until(() => $("#secBody .layerBox") && $("#scanConsole .run"));
   assert.match($("#scanConsole").textContent, /排队等待/);
   assert.equal(d.querySelectorAll(".layerBox .panel").length, 4);
-  assert.match($("#secBody").textContent, /一键白帽探测/);
+  assert.match($("#secBody").textContent, /白帽交叉/);
   assert.match($("#secBody").textContent, /情报库/);
-  assert.match($("#secBody").textContent, /深度跨层组合/);
+  click("secTab", "combo");
+  await until(() => settled() && $("#secBody").textContent.includes("深度跨层组合"));
+  click("secTab", "layers");
+  await until(() => settled() && $("#secBody .layerBox"));
   assert.equal(d.querySelectorAll(".layerBox .layerStat").length, 4);
   const run = $("#scanConsole .run"),
     flicker = watch($("#content"));
@@ -466,7 +601,7 @@ const submit = (s) =>
   click("scanTab", "history");
   assert.ok($("#scanConsole [data-do=secRetestBaseline]"));
   click("secRequests");
-  await until(() => settled() && $("#requestRows") && $("#secAsset").value);
+  await until(() => settled() && $("#requestRows"));
   click("secLogView", "all");
   await until(() => $("#requestRows [data-do=secLog]"));
   click("secLog");
@@ -487,6 +622,8 @@ const submit = (s) =>
   click("page", 9);
   await until(() => settled() && $("[data-do=secOpenProject]"));
   click("secOpenProject", "项目甲");
+  await until(() => settled() && $("#secBody").textContent.includes("项目报告"));
+  click("secTab", "domains");
   await until(() => settled() && $("[data-do=secOpenTarget]"));
   click("secOpenTarget");
   await until(() => settled() && $(".layerBox"));
@@ -498,12 +635,13 @@ const submit = (s) =>
   await until(() => $("#intelFilters") && !$(".intelBrief"));
   visit("client-ip/xff");
   await until(() => $("[data-do=secTest]"));
-  assert.equal($("#secAsset").value, "");
+  // 进入 page 10 会清空范围：没有范围时「核验当前范围」不出现。
+  assert.equal($("[data-do=secReviewScope]"), null);
   click("secReviewAll");
   await until(() => $("#reviewRows tbody"));
   assert.match($("#inventoryReview").textContent, /待复核/);
   click("secReviewLogs");
-  await until(() => !w.document.querySelector("dialog").open && $("#secAsset").value && settled());
+  await until(() => settled() && $("[data-do=secReviewScope]"));
   assert.ok($("[data-do=secReviewScope]"));
   click("secReviewScope");
   await until(() => $("#reviewRows tbody"));
@@ -687,8 +825,27 @@ const submit = (s) =>
   await until(() => $("#deliveryBody .panel") && !$("#deliveryBody").hasAttribute("aria-busy"));
   click("deliveryExportGo");
   assert.equal($("dialog").open, true);
-  assert.match($("dialog a.button").getAttribute("href"), /\/api\/delivery\/reports\/export\?kind=project&format=json/);
-  click("close");
+  assert.match($("dialog pre").textContent, /\/api\/delivery\/reports\/export\?kind=project&format=json/);
+  const saved = [];
+  w.URL.createObjectURL = (blob) => (saved.push(blob.size), "blob:test");
+  w.URL.revokeObjectURL = () => {};
+  w.HTMLAnchorElement.prototype.click = function () { saved.push(this.download); };
+  // 数据少时立即下载，不进队列。
+  $("dialog [data-do=heavyStart]").dataset.id = "delivery_export?kind=project&format=csv&project=" + encodeURIComponent("项目甲");
+  $("dialog [data-do=heavyStart]").click();
+  await until(() => saved.length === 2);
+  assert.ok(saved[0] > 0);
+  assert.equal(saved[1], "atlas-project.csv");
+  await until(() => !$("dialog").open);
+  // 数据多时排队：显示原因、可取消，完成的才给下载。
+  await w.fetch("/test/heavy");
+  visit("delivery/requests");
+  click("deliveryTab", "requests");
+  await until(() => $("#deliveryBody").textContent.includes("后台导入与导出"));
+  assert.match($("#deliveryBody").textContent, /排队中，前面还有 1 项/);
+  assert.equal($("#deliveryBody").querySelectorAll("[data-do=heavyGet]").length, 1);
+  $("#deliveryBody [data-do=heavyCancel]").click();
+  await until(() => $("#deliveryBody").textContent.includes("已取消"));
   click("deliveryTab", "probe");
   await until(() => $("#deliveryBody .panel") && !$("#deliveryBody").hasAttribute("aria-busy"));
   click("deliveryProbePlan");
@@ -759,6 +916,7 @@ const submit = (s) =>
     process.exitCode = 1;
   })
   .finally(() => {
+    closing = true;
     child.stdin.end();
     w.close();
   });

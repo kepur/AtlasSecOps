@@ -17,6 +17,8 @@ x-common: &common
       bind:
         create_host_path: false
   environment: &settings
+    ATLAS_LITE: "${ATLAS_LITE:-1}"
+    ATLAS_HEAVY_MB: "${ATLAS_HEAVY_MB:-256}"
     ATLAS_CHECKS: "${ATLAS_CHECKS:-0}"
     ATLAS_TEST_ROUTES: /etc/atlas-local/test-routes.json
     ATLAS_ALLOW_FILE: /etc/atlas-local/allow.txt

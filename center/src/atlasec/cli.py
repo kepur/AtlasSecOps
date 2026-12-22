@@ -28,6 +28,8 @@ CONF_KEYS = {
     "threads": "ATLASEC_THREADS",
     "local_login": "LOCAL_LOGIN",
     "atlas_secure": "ATLAS_SECURE",
+    "atlas_lite": "ATLAS_LITE",
+    "atlas_heavy_mb": "ATLAS_HEAVY_MB",
     "atlas_live": "ATLAS_LIVE",
     "atlas_site_checks": "ATLAS_SITE_CHECKS",
     "atlas_checks": "ATLAS_CHECKS",
@@ -63,6 +65,7 @@ CONF_KEYS = {
 BOOL_KEYS = {
     "local_login",
     "atlas_secure",
+    "atlas_lite",
     "atlas_live",
     "atlas_site_checks",
     "atlas_checks",
@@ -92,6 +95,7 @@ local_login = 1
 atlas_secure = 0
 
 [checks]
+atlas_lite = 1
 atlas_site_checks = 1
 atlas_checks = 0
 atlas_intel = 1
@@ -131,6 +135,7 @@ def default_settings(prefix: Path) -> dict[str, str]:
         "threads": "4",
         "local_login": "1",
         "atlas_secure": "0",
+        "atlas_lite": "1",
         "atlas_live": "0",
         "atlas_site_checks": "1",
         "atlas_checks": "0",

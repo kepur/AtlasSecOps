@@ -11,11 +11,17 @@ import socket
 import ssl
 import time
 
+from atlasec.modules.cdn_xff.boundary import INTERNAL_XFF_PROBES
+
 HIDDEN = "***"
 MAX_HEADERS = 60
 MAX_VALUE = 240
 # RFC 5737 TEST-NET-3: built-in spoofing sentinels, never a real client address.
 SENTINEL = re.compile(r"(?:for=)?203\.0\.113\.\d{1,3}")
+# Fixed representative probe addresses from the boundary cross scan. Showing
+# these exact values in the request header view is safe (they are our own
+# synthetic constants, not real client data) and makes the forged XFF visible.
+INTERNAL_PROBE_IPS = frozenset(ip for ip, _segment in INTERNAL_XFF_PROBES)
 
 # Header values shown as received (after generic scrubbing). Every other header
 # keeps its name and length only, because its value may identify a user or session.
@@ -99,7 +105,9 @@ def redact_header(name, value):
     low = str(name).lower()
     if low == "set-cookie":
         return redact_cookie(value)
-    if SENTINEL.fullmatch(str(value).strip()):
+    probe_value = str(value).strip()
+    probe_ip = probe_value[4:] if probe_value.startswith("for=") else probe_value
+    if SENTINEL.fullmatch(probe_value) or probe_ip in INTERNAL_PROBE_IPS:
         return str(value).strip()
     if low in PLAIN or low.startswith(PLAIN_PREFIX):
         return scrub(value)

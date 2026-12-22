@@ -1,13 +1,16 @@
+import csv
 import hmac
+import io
 import json
 import os
+import re
 import secrets
 import sqlite3
 from pathlib import Path
 
 import jwt
 import yaml
-from flask import Flask, abort, g, jsonify, request, stream_with_context
+from flask import Flask, abort, g, jsonify, request, send_file, stream_with_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import atlasec.modules.monitors.access_audit as access_audit
@@ -30,6 +33,7 @@ import atlasec.modules.retest_reports.retest as retest
 import atlasec.modules.intel_sbom.sbom as sbom_match
 import atlasec.scanners.importer as scanner_results
 import atlasec.modules.assets.sources as sources
+import atlasec.modules.waf_nginx.denials as denials
 import atlasec.modules.waf_nginx.xff as xff_evidence
 from atlasec.modules.notify.notifications import (
     CHANNELS,
@@ -84,13 +88,16 @@ from atlasec.modules.exporter import metrics as exporter_metrics
 from atlasec.modules.monitors import net_probe, tls_probe
 from atlasec.modules.notify import templates as notify_templates
 from atlasec.modules.notify import weekly as notify_weekly
+from atlasec.modules.pentest import engine as pentest_engine
 from atlasec.modules.recon import discovery as recon_discovery
+from atlasec.modules.retest_reports import snapshots, summary
 from atlasec.modules.waf_nginx import cloud_armor
 from atlasec.modules.web_audit import chain_engine, combos, lab_checks, replay
 from atlasec.modules.delivery import (
     capacity as delivery_capacity,
     casebook as delivery_casebook,
     exports as delivery_exports,
+    heavy,
     intel_explain as delivery_intel,
     onboarding as delivery_onboarding,
     ops as delivery_ops,
@@ -127,10 +134,12 @@ def _warm_payload_catalog():
         pass
 
 
-if os.getenv("ATLAS_WARM_CATALOG"):
+if os.getenv("ATLAS_LITE", "1") == "0" and os.getenv("ATLAS_WARM_CATALOG") == "1":
     import threading
 
     threading.Thread(target=_warm_payload_catalog, name="warm-catalog", daemon=True).start()
+HEAVY_WAIT = 5  # Seconds a direct export waits for the one before it.
+HEAVY_PATH = re.compile(r"/api/heavy-jobs(/\d+/cancel)?")
 MACHINE = {
     **access_audit.TOKENS,
     "/webhook": "WEBHOOK_TOKEN",
@@ -232,6 +241,8 @@ def authorize():
         if request.method != "GET" and g.role != "admin" and path != "/api/logout":
             allowed = {
                 "operator": {
+                    "/api/assessment/reports",
+                    "/api/assessment/dismiss",
                     "/api/preview",
                     "/api/publish",
                     "/api/refresh",
@@ -256,8 +267,11 @@ def authorize():
                     "/api/delivery/schedules/action",
                     "/api/delivery/retention",
                     "/api/delivery/capacity",
+                    "/api/pentest/findings/update",
                 },
                 "security_analyst": {
+                    "/api/assessment/reports",
+                    "/api/assessment/dismiss",
                     "/api/plan",
                     "/api/ip-review",
                     "/api/nginx-audit",
@@ -319,6 +333,15 @@ def authorize():
                     "/api/delivery/real-probe/execute",
                     "/api/scan-schedule",
                     "/api/scan-enroll",
+                    "/api/pentest",
+                    "/api/pentest/composite",
+                    "/api/pentest/start",
+                    "/api/pentest/stop",
+                    "/api/pentest/complete",
+                    "/api/pentest/findings",
+                    "/api/pentest/findings/update",
+                    "/api/pentest/poc",
+                    "/api/pentest/steps/run",
                 },
                 "approver": {
                     "/api/review",
@@ -330,9 +353,11 @@ def authorize():
                     "/api/cve-poc/lab/review",
                     "/api/cve-poc/import/review",
                     "/api/delivery/dispositions",
+                    "/api/pentest/review",
                 },
             }
-            if path not in allowed.get(g.role, set()):
+            # Exports are open to every role that can read; heavy.py checks each kind and owner.
+            if path not in allowed.get(g.role, set()) and not HEAVY_PATH.fullmatch(path):
                 abort(403)
 
 
@@ -864,6 +889,25 @@ def run_nginx_audit():
         )
 
 
+@app.get("/api/denials")
+def denial_report():
+    """Who returned the 403s: read from imported logs, no request is sent."""
+    hours = int(request.args.get("hours", 168))
+    if hours not in (1, 24, 168):
+        abort(400)
+    end = now()
+    with database() as db:
+        return jsonify(
+            denials.report(
+                db,
+                end - hours * 3600,
+                end,
+                request.args.get("project", ""),
+                request.args.get("asset", ""),
+            )
+        )
+
+
 @app.get("/api/ip-audit/export")
 def xff_export():
     hours = int(request.args.get("hours", 168))
@@ -1348,32 +1392,18 @@ def delivery_reports_export():
                 mimetype="application/x-ndjson",
                 headers={"Content-Disposition": f'attachment; filename="atlas-{kind}-requests.jsonl"'},
             )
-    with database(True) as db:
-        data = delivery_exports.build(db, kind, args, g.role)
-        if fmt == "json":
-            export_id = delivery_exports.record_export(
-                db, g.actor, kind, fmt, data, digest(dump(data["meta"]))
-            )
-            return jsonify(exportId=export_id, **data)
-        if fmt == "html":
-            payload = delivery_exports.render_html(data).encode("utf-8")
-            export_id = delivery_exports.record_export(
-                db, g.actor, kind, fmt, data, digest(payload.decode("utf-8"))
-            )
-            return app.response_class(
-                payload,
-                mimetype="text/html; charset=utf-8",
-                headers={"Content-Disposition": f'inline; filename="atlas-{kind}.html"'},
-            )
-        payload = delivery_exports.csv_bytes(data)
-        export_id = delivery_exports.record_export(
-            db, g.actor, kind, fmt, data, digest(payload.decode("utf-8-sig"))
-        )
-        return app.response_class(
-            payload,
-            mimetype="text/csv; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="atlas-{kind}.csv"'},
-        )
+    with heavy.slot(HEAVY_WAIT):
+        payload, _ = delivery_exports.produce(g.actor, kind, fmt, args, g.role)
+    mime, place = {
+        "json": ("application/json", ""),
+        "html": ("text/html; charset=utf-8", "inline"),
+        "csv": ("text/csv; charset=utf-8", "attachment"),
+    }[fmt]
+    return app.response_class(
+        payload,
+        mimetype=mime,
+        headers={"Content-Disposition": f'{place}; filename="atlas-{kind}.{fmt}"'} if place else {},
+    )
 
 
 @app.get("/api/delivery/exports")
@@ -1561,13 +1591,95 @@ def telemetry():
         return jsonify(reports.ingest(db, body()))
 
 
+@app.get("/api/assessment")
+def local_assessment():
+    """A read-only report that is not stored, for roles without write access."""
+    with database() as db:
+        db.execute("PRAGMA query_only=ON")
+        project = snapshots.check_scope(db, request.args.get("project", ""))
+        return jsonify(snapshots.live(db, summary.assess(db, project)))
+
+
+@app.get("/api/assessment/reports")
+def assessment_reports():
+    with database() as db:
+        return jsonify(snapshots.history(db, request.args.get("project", "")))
+
+
+@app.post("/api/assessment/reports")
+def assessment_report_create():
+    b = body()
+    with database() as db:
+        db.execute("PRAGMA query_only=ON")
+        project = snapshots.check_scope(db, b.get("project", ""))
+        data = summary.assess(db, project)
+    # Reading may take a while with many targets, so the write lock is taken afterwards.
+    with database(True) as db:
+        key = snapshots.save(db, g.actor, data)
+        return jsonify(snapshots.load(db, key))
+
+
+@app.get("/api/assessment/reports/<int:key>")
+def assessment_report_view(key):
+    args = request.args
+    with database() as db:
+        if args.get("part"):
+            return jsonify(snapshots.page(db, key, args["part"], int(args.get("offset", 0)),
+                                          int(args.get("limit", snapshots.PAGE))))
+        return jsonify(snapshots.load(db, key))
+
+
+@app.post("/api/assessment/dismiss")
+def assessment_dismiss():
+    b = body()
+    with database(True) as db:
+        return jsonify(snapshots.dismiss(db, g.actor, str(b.get("project") or ""), str(b.get("key") or "")))
+
+
 @app.get("/api/report")
 def report():
+    if request.args.get("format") == "csv":
+        with heavy.slot(HEAVY_WAIT), database() as db:
+            return reports.csv_response(reports.report(db, request.args))
     with database() as db:
-        data = reports.report(db, request.args)
-        if request.args.get("format") == "csv":
-            return reports.csv_response(data)
-        return jsonify(data)
+        return jsonify(reports.report(db, request.args))
+
+
+@app.errorhandler(heavy.Busy)
+def heavy_busy(exc):
+    return jsonify(error="另一项导入或导出正在进行，请稍后再试"), 429
+
+
+@app.get("/api/heavy-jobs")
+def heavy_jobs():
+    with database() as db:
+        return jsonify(items=heavy.listing(db, g.actor, g.role))
+
+
+@app.post("/api/heavy-jobs")
+def heavy_job_submit():
+    with database(True) as db:
+        return jsonify(heavy.submit(db, g.actor, g.role, body()))
+
+
+@app.get("/api/heavy-jobs/<int:key>")
+def heavy_job_view(key):
+    with database() as db:
+        return jsonify(heavy.view(db, g.actor, g.role, key))
+
+
+@app.post("/api/heavy-jobs/<int:key>/cancel")
+def heavy_job_cancel(key):
+    with database(True) as db:
+        return jsonify(heavy.cancel(db, g.actor, g.role, key))
+
+
+@app.get("/api/heavy-jobs/<int:key>/file")
+def heavy_job_file(key):
+    with database() as db:
+        path, name = heavy.download(db, g.actor, g.role, key)
+    # Always an attachment: a stored report must not run as a page of this site.
+    return send_file(path, mimetype="application/octet-stream", as_attachment=True, download_name=name)
 
 
 @app.post("/api/ip-review")
@@ -1580,8 +1692,15 @@ def ip_review():
 def state():
     with database() as db:
         rev = db.execute("SELECT MAX(id) FROM revisions").fetchone()[0]
-        assets = merged(db)
         opts = sources.settings(db)
+        if request.args.get("view") == "home":
+            names, unassigned = projects.project_counts(db)
+            return jsonify(
+                compact=True, now=now(), revision=rev,
+                siteChecks=sources.site_active(opts), siteAllowed=projects.web_enabled(),
+                projects=names, unassigned=unassigned,
+            )
+        assets = merged(db)
         grants = projects.grants(db)
         for a in assets:
             if a.get("managed"):
@@ -1626,6 +1745,7 @@ def state():
             if g.role == "admin"
             else [],
             identity=auth_directory.public(db) if g.role == "admin" else None,
+            pentest=pentest_engine.state_summary(db),
         )
 
 
@@ -2099,13 +2219,45 @@ def v3_overview():
         # Opening this page must not walk every CVE directory and payload file.
         # That scan is what made 企业架构 time out once the library grew.
         index = cve_verifier.load_index()
-        cve_ids = []
+        # Index entries carry the review fields; structure checks only stat/list
+        # the directories (never YAML parsing), so the page stays open on big libraries.
+        cve_items = []
+        root = cve_verifier.poc_root()
         for entry in index.get("cves") or []:
             if isinstance(entry, str):
                 entry = {"id": entry}
-            if isinstance(entry, dict) and entry.get("id"):
-                cve_ids.append({"id": str(entry["id"])})
-        cves = cve_ids
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            cve_id = str(entry["id"])
+            directory = root / cve_id
+            missing = [
+                name
+                for name in cve_verifier.REQUIRED_FILES
+                if not (directory / name).is_file()
+            ]
+            if not (directory / "poc").is_dir():
+                missing.append("poc/")
+            if not (directory / "payloads").is_dir():
+                missing.append("payloads/")
+            cve_items.append(
+                {
+                    "id": cve_id,
+                    "title": str(entry.get("title") or "")[:200],
+                    "component": str(entry.get("component") or "")[:120],
+                    "gate": str(entry.get("gate") or "")[:10],
+                    "verification_level": str(entry.get("verification_level") or "")[:40],
+                    "poc_available": bool(entry.get("poc_available")),
+                    "no_safe_verification": bool(entry.get("no_safe_verification")),
+                    "complete": not missing,
+                    "missing": missing,
+                    "payload_count": (
+                        len(list((directory / "payloads").glob("*.yml")))
+                        if not missing
+                        else 0
+                    ),
+                }
+            )
+        cves = [{"id": item["id"]} for item in cve_items]
         chain_errors = []
         chains = chain_engine.list_chains(chain_errors)
         auth_items = [
@@ -2145,7 +2297,7 @@ def v3_overview():
                     "cves": len(cves),
                     "errors": [] if cves else ["index_empty"],
                 },
-                "items": [],
+                "items": cve_items,
             },
             replay_skills=replay.catalog(cves),
             replays=replay.history(db),
@@ -2382,26 +2534,16 @@ def cve_poc_import_nuclei():
     cve_ids = b.get("cve_ids") or []
     if isinstance(cve_ids, str):
         cve_ids = [c.strip() for c in cve_ids.split(",") if c.strip()]
+    options = dict(cve_ids=cve_ids, limit=b.get("limit"), dry_run=bool(b.get("dry_run")))
+    content = b.get("content")
     try:
-        with database(True) as db:
-            content = b.get("content")
+        with heavy.slot(HEAVY_WAIT):
             if isinstance(content, str) and content.strip():
-                result = cve_template_importer.import_uploaded(
-                    db,
-                    g.actor,
-                    content,
-                    cve_ids=cve_ids,
-                    limit=b.get("limit"),
-                    dry_run=bool(b.get("dry_run")),
-                )
+                with database(True) as db:
+                    result = cve_template_importer.import_uploaded(db, g.actor, content, **options)
             else:
-                result = cve_template_importer.import_nuclei(
-                    db,
-                    g.actor,
-                    str(b.get("source_dir") or "").strip() or None,
-                    cve_ids=cve_ids,
-                    limit=b.get("limit"),
-                    dry_run=bool(b.get("dry_run")),
+                result = cve_template_importer.import_directory(
+                    g.actor, str(b.get("source_dir") or "").strip() or None, **options
                 )
         return jsonify(result)
     except (ValueError, TypeError) as exc:
@@ -3075,6 +3217,283 @@ def campaigns_review():
             )
     except (ValueError, TypeError) as exc:
         return v3_fail(exc)
+
+
+# ---------------------------------------------------------------------------
+# Pentest engagements: authorization-bound phases, evidence-first findings and
+# immutable reports. GET is open to every role; POST paths follow the RBAC
+# whitelist above (analyst drives, approver reviews, operator updates findings).
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/pentest")
+def pentest_list():
+    project = str(request.args.get("project") or "").strip()
+    with database() as db:
+        index = cve_verifier.load_index()
+        cve_ids = []
+        for entry in index.get("cves") or []:
+            if isinstance(entry, str):
+                entry = {"id": entry}
+            if isinstance(entry, dict) and entry.get("id"):
+                cve_ids.append({"id": str(entry["id"])})
+        names = [p["name"] for p in projects.project_names(db, merged(db))]
+        hosts, ledger = pentest_engine.target_choices(
+            db,
+            names,
+            [
+                a
+                for a in core_security.list_authorizations(db)
+                if not a["revoked"] and a["expires_at"] > now()
+            ],
+        )
+        return jsonify(
+            items=pentest_engine.list_engagements(db, project),
+            authorizations=ledger,
+            projects=names,
+            hosts=hosts,
+            cve_ids=cve_ids,
+            summary=pentest_engine.state_summary(db),
+            role=g.role,
+            permissions=sorted(auth_rbac.PERMISSIONS.get(g.role, set())),
+        )
+
+
+@app.post("/api/pentest")
+def pentest_create():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(pentest_engine.create_engagement(db, g.actor, b))
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/composite")
+def pentest_composite():
+    """一键复合：免审批直扫（跳过书面授权与 L3 双人审批，创建即启动）。"""
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(pentest_engine.create_composite(db, g.actor, b))
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.get("/api/pentest/findings")
+def pentest_findings_list():
+    args = request.args
+    with database() as db:
+        return jsonify(
+            items=pentest_engine.findings_list(
+                db,
+                str(args.get("project") or "").strip(),
+                str(args.get("state") or "").strip(),
+                str(args.get("severity") or "").strip(),
+            )
+        )
+
+
+@app.get("/api/pentest/<engagement_id>")
+def pentest_detail(engagement_id):
+    with database() as db:
+        try:
+            item = pentest_engine.get_engagement(db, engagement_id)
+        except pentest_engine.PentestError:
+            abort(404)
+        item["l3_pending"] = pentest_engine.l3_requests_for(db, engagement_id)
+        return jsonify(engagement=item)
+
+
+@app.post("/api/pentest/start")
+def pentest_start():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(
+                pentest_engine.start_engagement(db, g.actor, str(b.get("engagement_id") or ""))
+            )
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/stop")
+def pentest_stop():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(
+                pentest_engine.stop_engagement(
+                    db, g.actor, str(b.get("engagement_id") or ""), str(b.get("reason") or "")
+                )
+            )
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/complete")
+def pentest_complete():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(
+                pentest_engine.complete_engagement(db, g.actor, str(b.get("engagement_id") or ""))
+            )
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/review")
+def pentest_review():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(
+                pentest_engine.review_engagement(
+                    db, g.actor, str(b.get("engagement_id") or ""), str(b.get("decision") or "")
+                )
+            )
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/findings")
+def pentest_finding_create():
+    b = body()
+    engagement_id = str(b.pop("engagement_id", "") or "")
+    try:
+        with database(True) as db:
+            return jsonify(pentest_engine.add_finding(db, g.actor, engagement_id, b))
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/findings/update")
+def pentest_finding_update():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(
+                pentest_engine.update_finding(db, g.actor, int(b.get("id") or 0), b)
+            )
+    except (pentest_engine.PentestError, TypeError, ValueError) as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/poc")
+def pentest_poc_add():
+    b = body()
+    try:
+        with database(True) as db:
+            return jsonify(
+                pentest_engine.add_poc_step(
+                    db,
+                    g.actor,
+                    str(b.get("engagement_id") or ""),
+                    str(b.get("target") or ""),
+                    str(b.get("cve_id") or ""),
+                )
+            )
+    except pentest_engine.PentestError as exc:
+        return v3_fail(exc)
+
+
+@app.post("/api/pentest/steps/run")
+def pentest_step_run():
+    b = body()
+    try:
+        step_id = int(b.get("step_id") or 0)
+    except (TypeError, ValueError):
+        step_id = 0
+    with database(True) as db:
+        row = db.execute("SELECT * FROM pentest_steps WHERE id=?", (step_id,)).fetchone()
+        if not row:
+            return jsonify(error="步骤不存在"), 404
+        if row["state"] not in ("queued", "done", "failed", "needs_authorization"):
+            return jsonify(error="仅排队 / 已完成 / 失败步骤可手动执行"), 409
+        engagement_row = db.execute(
+            "SELECT * FROM pentest_engagements WHERE engagement_id=?",
+            (row["engagement_id"],),
+        ).fetchone()
+        decision = None
+        if not engagement_row["waiver"]:
+            meta = pentest_engine.PHASE_META[row["phase"]]
+            decision = core_security.authorize_action(
+                db,
+                engagement_row["authorization_id"],
+                row["target"],
+                meta["action"],
+                gate=meta["gate"],
+            )
+        if decision and not decision["allowed"]:
+            db.execute(
+                "UPDATE pentest_steps SET state='needs_authorization',reason=? WHERE id=? AND state='queued'",
+                (decision["reason"], step_id),
+            )
+            return jsonify(error="授权门禁拒绝: " + decision["reason"], decision=decision), 403
+        if not db.execute(
+            "UPDATE pentest_steps SET state='running',ts=? WHERE id=? AND state IN ('queued','done','failed','needs_authorization')",
+            (now(), step_id),
+        ).rowcount:
+            return jsonify(error="步骤已被 worker 认领，请稍候"), 409
+        engagement_id = row["engagement_id"]
+    # The step runs on its own connection; the write transaction above is closed.
+    result = pentest_engine.run_step({"step_id": step_id})
+    with database() as db:
+        return jsonify(
+            result=result,
+            engagement=pentest_engine.get_engagement(db, engagement_id),
+        )
+
+
+@app.get("/api/pentest/report/<engagement_id>")
+def pentest_report(engagement_id):
+    with database() as db:
+        try:
+            item = pentest_engine.get_engagement(db, engagement_id)
+        except pentest_engine.PentestError:
+            abort(404)
+        report = (
+            item["report"]
+            if item["state"] == "completed" and item["report"]
+            else pentest_engine.build_report(db, engagement_id)
+        )
+        if request.args.get("format") == "csv":
+            output = io.StringIO()
+            writer = csv.writer(output)
+            writer.writerow(
+                ["标题", "严重级", "状态", "目标", "阶段", "CVE", "证据", "修复建议", "来源", "创建人", "时间"]
+            )
+            for f in item["findings"]:
+                cells = [
+                    f["title"],
+                    f["severity"],
+                    f["state"],
+                    f["target"],
+                    f["phase"],
+                    f["cve_id"],
+                    ", ".join(f["evidence"])[:500],
+                    f["remediation"],
+                    f["source"],
+                    f["actor"],
+                    f["ts"],
+                ]
+                writer.writerow(
+                    [
+                        "'" + c
+                        if isinstance(c, str) and c.lstrip().startswith(("=", "+", "-", "@"))
+                        else c
+                        for c in cells
+                    ]
+                )
+            res = app.response_class(output.getvalue(), mimetype="text/csv")
+            res.headers["Content-Disposition"] = (
+                f'attachment; filename="pentest-{engagement_id}-findings.csv"'
+            )
+            return res
+        return jsonify(
+            report=report, state=item["state"], engagement_id=engagement_id, immutable=report.get("immutable", False)
+        )
 
 
 @app.get("/api/config-releases")

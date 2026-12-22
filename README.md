@@ -15,7 +15,9 @@
 | --- | --- |
 | **资产与监控（L3–L7）** | 项目/环境/域名分组管理，支持 HTTP(S) 状态与耗时监控、SSL/TLS 证书有效期与链校验、TCP/DNS 探测与独立 Prometheus Exporter（`4187` 端口）。 |
 | **分层安全扫描** | 支持一键全局扫描及按层扫描（L3/L4 网络与 CDN、L5 系统与环境、Kubernetes/容器专项、L6 中间件与前后端框架 Vue/React/PHP/Python/Java、L7 Web 安全头与敏感文件暴露）。 |
+| **渗透测试管理** | 授权台账绑定的渗透测试任务：信息收集 → 指纹识别 → 漏洞探测 → PoC 验证（L3 靶场双人审批）分阶段推进，worker 按门禁认领执行；发现以证据优先管理（confirmed 必须有非推断证据、同目标去重），完成后冻结不可变报告，支持独立复核与 CSV 导出。 |
 | **防伪造 IP 与配置审计** | 支持 Elastic / Nginx 日志导入与 XFF 代理链核验、按项目/环境/入口版本化可信代理策略与离线复算、内置常见 CDN 厂商规则库及 `nginx.conf` / `ip.map` 静态安全审计。 |
+| **边界 × 载荷交叉扫描** | 基线 403/WAF 门控后生成 Host 主机头字典（www/api/h5/m/admin…）、CDN 节点绑定与内网段 XFF 代表地址（127.0.0.1 / 10/8 / 172.16/12 / 192.168/16）变体；仅对判定绕过的变体在同一请求上重放注入检查与已核准 CVE 只读载荷，逐变体留证并写入人工复核队列；深度跨层探测可选叠加。可选叠加**主动双身份越权差分**：环境变量引用的低/高权限凭据仅在内存解析，绕过变体上对同一资源做只读 GET 对比（基线被拒→变体开放、响应指纹/高权限可达性），命中入复核队列，明文凭据与解析后的值不入库不入日志。 |
 | **漏洞情报与 SBOM 匹配** | 同步公开 CVE / KEV / EPSS 与手工 0-day 预警，支持导入 CycloneDX / SPDX / `package.json` / `composer.json` / `requirements.txt`，输出可解释版本匹配结论与修复前后可比复测。 |
 | **告警与通知路由** | 后台数据库动态配置 Telegram / WhatsApp / Signal / 入站 Webhook Token，支持告警分组、静默与连续告警退避抑制（如每 1h 告警 3 次后自动切换 12h 间隔，恢复即重置）。 |
 | **轻量单机存储** | 默认采用 SQLite（WAL 模式）本地持久化，无需额外数据库服务，支持在线一致性备份与恢复。 |
@@ -108,7 +110,9 @@ systemctl restart atlasec  # 通过 systemd 重启服务
 | --- | --- |
 | **Asset & L3–L7 Monitoring** | Project/environment/domain inventory, HTTP(S) availability & latency checks, SSL/TLS expiry & chain validation, TCP/DNS probes, and a standalone Prometheus Exporter (`:4187`). |
 | **Layered Security Scanning** | One-click global scan or targeted per-layer scans across L3/L4 Network & CDN, L5 OS/Env, Kubernetes/Containers, L6 Middleware & Frontend/Backend Frameworks (Vue/React/PHP/Python/Java), and L7 Web Headers & Exposure Baseline. |
+| **Pentest Engagements** | Authorization-bound pentest tasks: recon → fingerprint → detect → PoC (L3 lab, dual approval) phases claimed and run by the worker under the graded gates; evidence-first findings (confirmed requires non-inference evidence, deduplicated per target), immutable frozen reports with independent review and CSV export. |
 | **Anti-IP-Spoofing & Config Audit** | Elastic/Nginx log import for XFF proxy-chain verification, scoped versioned trusted-proxy policies with offline recomputation, built-in CDN vendor catalog, and static `nginx.conf` / `ip.map` security auditing. |
+| **Boundary × Payload Cross-Scan** | After a 403/WAF baseline gate, generates Host-header vhost variants (www/api/h5/m/admin…), CDN node bindings, and representative internal XFF segments (127.0.0.1 / 10/8 / 172.16/12 / 192.168/16). Only variants judged a bypass replay injection checks or approved CVE detect payloads on the SAME request, with per-variant evidence into the human review queue; optional for deep cross-layer sweeps. Optionally adds **active dual-identity authorization differentials**: env-referenced low/high credential headers are resolved in memory only, and the same authorized resources are compared with read-only GETs on bypass variants (blocked→open flip, response fingerprint / high-identity access), funneling candidates to review; plaintext credentials and resolved values are never persisted or logged. |
 | **Vulnerability Intel & SBOM Matching** | Public CVE/KEV/EPSS feed sync and manual 0-day advisories, CycloneDX / SPDX / `package.json` / `composer.json` / `requirements.txt` parsing, explainable version matching, and comparable pre/post-fix retests. |
 | **Alert Routing & Suppression** | Web-managed Telegram, WhatsApp, Signal, and inbound Webhook tokens stored in SQLite, with grouping, silencing, and repeat-backoff suppression (e.g., alert hourly 3 times, then back off to 12h until recovered). |
 | **Zero-Dependency Storage** | Local SQLite (WAL mode) persistence with online consistent backup and restore—no external database server required. |

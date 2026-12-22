@@ -25,6 +25,8 @@ PERMISSIONS = {
         "ai:review",
         "cve:review",
         "l3:approve",
+        "pentest:read",
+        "pentest:review",
     },
     "security_analyst": {
         "auth:read",
@@ -41,6 +43,11 @@ PERMISSIONS = {
         "ai:use",
         "ai:read",
         "l3:request",
+        "pentest:read",
+        "pentest:create",
+        "pentest:stop",
+        "pentest:report",
+        "pentest:finding",
     },
     "operator": {
         "auth:read",
@@ -48,8 +55,10 @@ PERMISSIONS = {
         "scanner:plan",
         "config:draft",
         "config:publish",
+        "pentest:read",
+        "pentest:finding",
     },
-    "viewer": {"auth:read", "campaign:read"},
+    "viewer": {"auth:read", "campaign:read", "pentest:read"},
 }
 
 # Mapping from SSO / directory group names to roles. Explicit, case-insensitive,

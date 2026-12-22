@@ -173,15 +173,28 @@ def related(db, sample_assets, start, end, project):
     size = 12 if width <= 3600 else 48
     step = width // size
     first = end - width
-    strip = {}
+    strip, uptime = {}, {}
+    # Samples are by far the largest table, so one pass serves both the strip and the totals.
     for r in db.execute(
-        """SELECT id,(ts-?)/? AS slot,COUNT(*) n,SUM(ok) good,AVG(ms) ms FROM samples
-        WHERE ts>? AND ts<=? AND id IN (SELECT value FROM json_each(?)) GROUP BY id,slot ORDER BY slot""",
+        """SELECT id,(ts-?)/? AS slot,COUNT(*) n,SUM(ok) good,AVG(ms) ms,
+        SUM(ms) spent,COUNT(ms) timed,MAX(ms) worst FROM samples
+        WHERE ts>=? AND ts<=? AND id IN (SELECT value FROM json_each(?)) GROUP BY id,slot ORDER BY id,slot""",
         (first, step, first, end, json.dumps(sorted(sample_assets))),
     ):
-        strip.setdefault(sample_assets[r["id"]], []).append(
+        key = sample_assets[r["id"]]
+        strip.setdefault(key, []).append(
             [min(r["slot"], size - 1), r["n"], r["good"], r["ms"] and round(r["ms"], 1)]
         )
+        u = uptime.setdefault(key, dict(id=key, n=0, good=0, spent=0, timed=0, max_ms=None))
+        u["n"] += r["n"]
+        u["good"] += r["good"] or 0
+        u["spent"] += r["spent"] or 0
+        u["timed"] += r["timed"]
+        if r["worst"] is not None:
+            u["max_ms"] = max(r["worst"], u["max_ms"] or 0)
+    for u in uptime.values():
+        spent, timed = u.pop("spent"), u.pop("timed")
+        u["avg_ms"] = spent / timed if timed else None
     posture = {
         r["asset_id"]: {k: r[k] for k in ("id", "ts", "layer", "passed", "warn", "fail")}
         for r in db.execute(
@@ -215,6 +228,7 @@ def related(db, sample_assets, start, end, project):
     )
     return {
         "strip": {"start": first, "step": step, "size": size, "rows": strip},
+        "uptime": list(uptime.values()),
         "posture": posture,
         "alerts": alerts,
         "failures": failures,
@@ -337,16 +351,6 @@ def report(db, args):
     )
     # Samples are retained for 24 hours. Use only assets currently in scope.
     active = {sample_id(a["id"], a): a["id"] for a in assets}
-    uptime = []
-    if active:
-        uptime = rows(
-            db,
-            """SELECT id, COUNT(*) n, SUM(ok) good, AVG(ms) avg_ms, MAX(ms) max_ms
-            FROM samples WHERE ts>=? AND ts<=? AND id IN (SELECT value FROM json_each(?)) GROUP BY id""",
-            (max(start, end - 86400), end, json.dumps(sorted(active))),
-        )
-    for item in uptime:
-        item["id"] = active[item["id"]]
     return {
         **related(db, active, start, end, project),
         "cdnNames": {p["vendor"]: p["label"] for p in CDN_PRESETS},
@@ -370,7 +374,6 @@ def report(db, args):
         "events": recent,
         "blocks": blocks,
         "ip": ip,
-        "uptime": uptime,
         "assets": [
             {
                 k: a.get(k)

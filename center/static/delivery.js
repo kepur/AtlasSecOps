@@ -13,15 +13,15 @@ let dlvState = {
   exportKind: "project",
   exportFormat: "json",
 };
-const deliveryTabs = [
-  ["onboard", "项目接入与任务"],
-  ["xff", "XFF 指标与专项"],
-  ["intel", "CVE 可解释匹配"],
-  ["cases", "复测与处置"],
-  ["requests", "请求记录与导出"],
-  ["ops", "调度·限额·保留期"],
-  ["probe", "真实探测"],
-  ["acceptance", "验收与容量"],
+const deliveryTabs = () => [
+  ["onboard", t("tab.delivery.onboard")],
+  ["xff", t("tab.delivery.xff")],
+  ["intel", t("tab.delivery.intel")],
+  ["cases", t("tab.delivery.cases")],
+  ["requests", t("tab.delivery.requests")],
+  ["ops", t("tab.delivery.ops")],
+  ["probe", t("tab.delivery.probe")],
+  ["acceptance", t("tab.delivery.acceptance")],
 ];
 const deliveryBadge = (state) =>
   badge(
@@ -556,6 +556,7 @@ function dlvRequests(d) {
         '</div><p class="note">导出会记录操作者、范围、行数、SHA-256 与时间窗口；详细证据与 JSONL 仅管理员或安全分析员可导出。敏感头与路径参数自动脱敏。</p>',
       btn("生成导出链接", "deliveryExportGo", "", "primary"),
     ) +
+    heavyPanel(d.heavy?.items) +
     panel(
       "导出记录",
       exportRows.length
@@ -845,11 +846,12 @@ const deliveryLoaders = {
   },
   requests: {
     fetch: async () => {
-      const [req, exports] = await Promise.all([
+      const [req, exports, heavy] = await Promise.all([
         api(dlvQuery("delivery/requests", { view: dlvState.reqView })),
         api("delivery/exports"),
+        api("heavy-jobs"),
       ]);
-      return { req, exports };
+      return { req, exports, heavy };
     },
     draw: dlvRequests,
   },
@@ -889,7 +891,7 @@ async function deliveryPage() {
     $("#content"),
     "14",
     probeSwitch(14) +
-      tabsBar(deliveryTabs, tab, "deliveryTab") +
+      tabsBar(deliveryTabs(), tab, "deliveryTab") +
       keep("deliveryBody", skeleton(5)),
   );
   const root = $("#deliveryBody");
@@ -1239,9 +1241,9 @@ function deliveryExportLink() {
       esc(format) +
       " · 类型 " +
       esc(kind) +
-      "；导出会记录操作审计与 SHA-256。</p><p><a class=\"button\" download href=\"" +
-      esc(url) +
-      '">下载导出文件</a></p><pre>' +
+      "；导出会记录操作审计与 SHA-256。数据较多时转入后台生成。</p><p>" +
+      btn("下载导出文件", "heavyStart", heavyLink("delivery_export", params), "primary") +
+      "</p><pre>" +
       esc(url) +
       "</pre>",
   );

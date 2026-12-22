@@ -86,7 +86,7 @@ function watched() {
 /* ---------- polling ---------- */
 async function followScans() {
   clearTimeout(live.timer);
-  if (!me || me.rotate || !state) return;
+  if (!me || me.rotate || !state || page === HOME) return;
   const turn = ++live.turn,
     watch = watched(),
     probes = Object.keys(live.probes),
@@ -569,7 +569,14 @@ function comboHistory(history) {
     history.map((r) => [
       tm(r.ts),
       esc(r.title),
-      badge(r.kind === "cve" ? "CVE 组合" : "分层组合", "blue"),
+      badge(
+        r.kind === "cve"
+          ? "CVE 组合"
+          : r.kind === "cross"
+            ? "边界 × 载荷交叉"
+            : "分层组合",
+        "blue",
+      ),
       badge(
         scanStates[r.state] ? scanStates[r.state][0] : r.state,
         r.state === "done" ? "green" : r.state === "error" ? "red" : r.state === "stopped" ? "amber" : "blue",
@@ -611,7 +618,9 @@ function comboSweepLine(s) {
     esc(s.candidates ?? 0) +
     "　跨 " +
     esc(s.depth ?? 2) +
-    " 层　窗口 " +
+    " 层　边界交叉 " +
+    (s.cross_boundary ? "开" : "关") +
+    "　窗口 " +
     esc(s.window_hours ?? 0) +
     "h" +
     esc(next) +
@@ -649,6 +658,9 @@ function comboPanel(d) {
         "</div>" +
         '<div class="chips layerChips"><span>CVE 组合</span>' +
         comboButtons(cat.cve, "cve", busy) +
+        "</div>" +
+        '<div class="chips layerChips"><span>边界 × 载荷交叉（Host 字典 / CDN 节点 / 内网 XFF）</span>' +
+        comboButtons(cat.cross || [], "cross", busy) +
         "</div>"
       : '<p class="muted">仅管理员或安全分析员可发起组合扫描。</p>') +
     comboHistory(history);

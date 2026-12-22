@@ -406,6 +406,16 @@ header {
   padding: 5px 11px;
   font-size: 13px;
 }
+select.lang {
+  width: auto;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+.langRow {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
 #workspace {
   max-width: 1720px;
   margin: 0 auto;
@@ -1340,5 +1350,47 @@ dialog footer .primary {
   * {
     transition: none !important;
     animation: none !important;
+  }
+}
+/* Checkbox rows inside dialogs: the box sits beside its text. */
+#fields .chips label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+}
+#fields .chips input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+#ptMany {
+  max-height: 180px;
+  overflow-y: auto;
+}
+.panel .denials {
+  padding: 0 20px 16px;
+}
+.panel .denials ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.panel .denials li {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 12px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.panel .denials h3 {
+  margin-top: 16px;
+}
+.denials details p {
+  margin-top: 8px;
+}
+@media (max-width: 620px) {
+  .panel .denials li {
+    grid-template-columns: 1fr;
   }
 }

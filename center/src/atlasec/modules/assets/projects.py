@@ -27,6 +27,31 @@ def project_names(db, assets):
     return list(result.values())
 
 
+def project_counts(db):
+    """Projects with their number of targets, counted by SQLite.
+
+    The home page only needs these numbers. No asset, observation or sample is loaded.
+    """
+    counts = {
+        r[0]: dict(targets=r[1], total=r[2])
+        for r in db.execute(
+            """WITH conf AS (SELECT j.key AS id, j.value AS body
+                 FROM (SELECT body FROM revisions ORDER BY id DESC LIMIT 1) r, json_each(r.body) j),
+               scope AS (
+                 SELECT json_extract(body,'$.project') AS project, json_extract(body,'$.enabled') AS enabled
+                 FROM conf WHERE id LIKE 'a-%'
+                 UNION ALL
+                 SELECT COALESCE(json_extract(c.body,'$.project'),json_extract(o.body,'$.project')),
+                        COALESCE(json_extract(c.body,'$.enabled'),json_extract(o.body,'$.enabled'))
+                 FROM observations o LEFT JOIN conf c ON c.id=o.id WHERE o.id NOT LIKE 'a-%')
+               SELECT COALESCE(project,''),SUM(COALESCE(enabled,1)!=0),COUNT(*) FROM scope GROUP BY 1"""
+        )
+    }
+    names = project_names(db, [dict(project=name) for name in counts])
+    none = dict(targets=0, total=0)
+    return [dict(p, **counts.get(p["name"], none)) for p in names], counts.get("", none)["targets"]
+
+
 def title(raw):
     if (
         not isinstance(raw, str)

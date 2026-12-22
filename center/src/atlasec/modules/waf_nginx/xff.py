@@ -194,6 +194,13 @@ def flatten(raw, mapping=None):
             return value(*FIELD_MAP[name])
         return value(name)
 
+    def empty(name):
+        """The column is there but holds no value, which differs from not being logged."""
+        names = (mapping[name],) if name in mapping else FIELD_MAP[name]
+        present = [data[k] for k in names if k in data]
+        return bool(present) and all(v in ("", "-", ["-"], [""]) for v in present)
+
+    getter.empty = empty
     return getter
 
 
@@ -706,6 +713,7 @@ def inspect(v, asset, nets, offset=None, policy_meta=None, alias_key_value=""):
         "path": meta["path"],
         "status": meta["status"],
         "upstream": upstream,
+        "upstreamEmpty": bool(not upstream and getattr(v, "empty", lambda _: False)("upstream")),
         "cache": cache,
         "shape": ev["shape"],
         "nginx": ev["nginxKind"],
@@ -1120,7 +1128,8 @@ def recompute(db, actor, project="", asset="", env="", entry="", hours=168):
     return summary
 
 
-def export(start, end, project, asset):
+def lines(start, end, project, asset):
+    """Every matching record as one JSON line, read while it is written out."""
     where, args = scope(start, end, project, asset)
 
     def stream():
@@ -1128,8 +1137,12 @@ def export(start, end, project, asset):
             for entry in details(db, where, args, -1):
                 yield dump(entry) + "\n"
 
+    return stream()
+
+
+def export(start, end, project, asset):
     return Response(
-        stream(),
+        lines(start, end, project, asset),
         mimetype="application/x-ndjson",
         headers={"Content-Disposition": "attachment; filename=AtlasSecOps-XFF.jsonl"},
     )

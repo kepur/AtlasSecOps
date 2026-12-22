@@ -16,6 +16,7 @@ rails as the other active probes:
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import re
 import socket
 import ssl
@@ -37,6 +38,13 @@ DEFAULT_TIMEOUT = 5.0
 MAX_BODY_BYTES = 65536
 MAX_EVIDENCE = 240
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_BOUNDARY_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*"
+    r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"
+)
+_BOUNDARY_HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,40}$")
+_BOUNDARY_RESERVED = {"host", "connection", "content-length", "transfer-encoding", "content-type"}
+_BOUNDARY_MAX_HEADERS = 8
 
 
 class ProbeError(ValueError):
@@ -45,9 +53,9 @@ class ProbeError(ValueError):
         self.decision = decision
 
 
-def plan(db, cve_id, authorization_id, target, mode="detect", token=None):
+def plan(db, cve_id, authorization_id, target, mode="detect", token=None, waiver=False):
     """Return a gate-checked plan with rendered per-CVE probe payloads."""
-    base = cve_verifier.verification_plan(cve_id, db, authorization_id, target, mode)
+    base = cve_verifier.verification_plan(cve_id, db, authorization_id, target, mode, waiver=waiver)
     token = token or catalog.new_token()
     rendered = []
     for item in base.get("payloads") or []:
@@ -72,7 +80,81 @@ def _limits(b):
     return max_requests, interval_ms
 
 
-def _request_for(payload, target_host):
+def _is_public_ip(value):
+    try:
+        addr = ipaddress.ip_address(str(value))
+    except ValueError:
+        return False
+    return bool(
+        addr.is_global
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not getattr(addr, "ipv4_mapped", None)
+    )
+
+
+def validate_boundary(raw):
+    """Validate the optional boundary change set applied to the SAME probe request.
+
+    Allowed: a virtual Host header, a public CDN node IP or public node host to
+    connect to, and forged forwarding headers (e.g. X-Forwarded-For: 127.0.0.1).
+    Private connect targets are rejected — forged header values never change the
+    network destination. Returns None for an absent boundary.
+    """
+    if raw in (None, "", {}):
+        return None
+    if not isinstance(raw, dict):
+        raise ProbeError("boundary 必须是对象")
+    allowed = {
+        "host", "connect_ip", "connect_host", "headers",
+        "kind", "label", "segment", "xff_ip",
+    }
+    if set(raw) - allowed:
+        raise ProbeError("boundary 含不支持的字段")
+    host = str(raw.get("host") or "").strip().lower().rstrip(".")
+    if host and (not _BOUNDARY_HOST_RE.fullmatch(host) or ".." in host):
+        raise ProbeError("boundary host 无效")
+    connect_ip = str(raw.get("connect_ip") or "").strip()
+    if connect_ip:
+        if not _is_public_ip(connect_ip):
+            raise ProbeError("boundary connect_ip 必须为公网地址")
+        connect_ip = str(ipaddress.ip_address(connect_ip))
+    connect_host = str(raw.get("connect_host") or "").strip().lower().rstrip(".")
+    if connect_host and (not _BOUNDARY_HOST_RE.fullmatch(connect_host) or ".." in connect_host):
+        raise ProbeError("boundary connect_host 无效")
+    headers_raw = raw.get("headers") or {}
+    if not isinstance(headers_raw, dict) or len(headers_raw) > _BOUNDARY_MAX_HEADERS:
+        raise ProbeError("boundary headers 无效")
+    headers = {}
+    for name, value in headers_raw.items():
+        name = str(name)
+        value = str(value)
+        if (
+            not _BOUNDARY_HEADER_RE.fullmatch(name)
+            or name.lower() in _BOUNDARY_RESERVED
+            or not value
+            or len(value) > 512
+            or re.search(r"[\r\n\x00]", value)
+        ):
+            raise ProbeError("boundary headers 无效")
+        headers[name] = value
+    if not (host or connect_ip or connect_host or headers):
+        raise ProbeError("boundary 为空")
+    return {
+        "host": host,
+        "connect_ip": connect_ip,
+        "connect_host": connect_host,
+        "headers": headers,
+        "kind": str(raw.get("kind") or "")[:40],
+        "label": str(raw.get("label") or "")[:160],
+        "segment": str(raw.get("segment") or "")[:80],
+        "xff_ip": str(raw.get("xff_ip") or "")[:64],
+    }
+
+
+def _request_for(payload, target_host, boundary=None):
     req = payload.get("request") or {}
     kind = payload.get("kind")
     try:
@@ -122,6 +204,33 @@ def _request_for(payload, target_host):
         "timeout": timeout,
         "marker": payload["marker"],
     }
+
+
+def _apply_boundary(request, target_host, boundary):
+    """Return a copy of the request with the boundary change set applied."""
+    if not boundary:
+        return request
+    out = dict(request)
+    out["headers"] = dict(request.get("headers") or {})
+    out["headers"].update(boundary.get("headers") or {})
+    host = boundary.get("host") or ""
+    connect_ip = boundary.get("connect_ip") or ""
+    connect_host = boundary.get("connect_host") or ""
+    if out.get("kind") == "tls_probe":
+        out["sni"] = host or connect_host or target_host
+        out["boundary_applied"] = True
+        if connect_ip:
+            out["host"] = connect_ip
+        return out
+    if host:
+        out["host_header"] = host
+        out["sni"] = host
+    if connect_ip:
+        out["host"] = connect_ip
+    elif connect_host:
+        out["host"] = connect_host
+    out["boundary_applied"] = True
+    return out
 
 
 def _body_text(response):
@@ -432,24 +541,36 @@ def match_signatures(signatures, response, marker):
     return matched
 
 
+def _assert_public_dns(host, port):
+    """Boundary connect targets (CDN node IP/host) must resolve to public IPs only."""
+    if _is_public_ip(host):
+        return
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos or any(not _is_public_ip(info[4][0]) for info in infos):
+        raise ValueError("解析地址超出允许范围")
+
+
 def http_sender(request):
     """Default read-only HTTP sender (no redirects, bounded body)."""
     port = int(request["port"])
     timeout = float(request.get("timeout") or DEFAULT_TIMEOUT)
+    connect = request.get("host") or ""
+    if request.get("boundary_applied"):
+        _assert_public_dns(connect, port)
     if request.get("scheme") == "https":
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        conn = http.client.HTTPSConnection(request["host"], port, timeout=timeout, context=ctx)
+        conn = http.client.HTTPSConnection(connect, port, timeout=timeout, context=ctx)
     else:
-        conn = http.client.HTTPConnection(request["host"], port, timeout=timeout)
+        conn = http.client.HTTPConnection(connect, port, timeout=timeout)
     path = request.get("path") or "/"
     query = request.get("query") or {}
     if query:
         path += "?" + urlencode(query)
     headers = dict(request.get("headers") or {})
     host_header = request["host"] if port in (80, 443) else f"{request['host']}:{port}"
-    headers.setdefault("Host", host_header)
+    headers.setdefault("Host", request.get("host_header") or host_header)
     try:
         body = request.get("body") or None
         conn.request(request.get("method") or "GET", path, body=body, headers=headers)
@@ -463,6 +584,9 @@ def http_sender(request):
 def tls_sender(request):
     """Default TLS ClientHello sender: handshake only, no application data."""
     timeout = float(request.get("timeout") or DEFAULT_TIMEOUT)
+    port = int(request["port"])
+    if request.get("boundary_applied"):
+        _assert_public_dns(request.get("host") or "", port)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -472,7 +596,7 @@ def tls_sender(request):
             break
         except ssl.SSLError:
             continue
-    with socket.create_connection((request["host"], int(request["port"])), timeout=timeout) as raw:
+    with socket.create_connection((request["host"], port), timeout=timeout) as raw:
         with ctx.wrap_socket(raw, server_hostname=request.get("sni") or request["host"]) as tls:
             cipher = tls.cipher() or ("", "", 0)
             return {
@@ -552,6 +676,12 @@ def _log_probe_request(db, b, asset_id, cve_id, method, path, payload, status, e
     note, purpose = describe_probe(cve_id, payload, combo)
     marker = str((payload or {}).get("marker") or "")
     purpose.update(lane=kind, marker=marker)
+    boundary = b.get("boundary")
+    if isinstance(boundary, dict):
+        purpose["boundary"] = {
+            k: boundary.get(k, "")
+            for k in ("kind", "label", "host", "connect_ip", "connect_host", "segment", "xff_ip")
+        }
     seq = db.execute(
         "SELECT COALESCE(MAX(seq),0)+1 FROM scan_requests WHERE kind=? AND scan_id=?",
         (kind, scan_id),
@@ -586,13 +716,15 @@ def execute(db, actor, b, sender=None, sleep=None):
     mode = str(b.get("mode") or "detect").strip()
     if mode != "detect":
         raise ProbeError("L3 PoC 复现仅支持计划与隔离靶场审批，不在本接口执行")
+    # 一键复合：a waived engagement passes the ledger gate (payloads stay read-only).
+    waiver = b.get("waiver") is True
     cve_id = str(b.get("cve_id") or "").strip()
     auth_id = str(b.get("authorization_id") or "").strip()
     target = str(b.get("target") or "").strip()
     project = clean(str(b.get("project") or ""), 100)
     asset_id = clean(str(b.get("asset_id") or b.get("id") or ""), 40)
     try:
-        planned = plan(db, cve_id, auth_id, target, "detect")
+        planned = plan(db, cve_id, auth_id, target, "detect", waiver=waiver)
     except ValueError as exc:
         raise ProbeError(str(exc)) from exc
     if not planned.get("allowed"):
@@ -611,6 +743,10 @@ def execute(db, actor, b, sender=None, sleep=None):
     if not payloads:
         raise ProbeError("该 CVE 没有可执行的检测载荷")
     max_requests, interval_ms = _limits(b)
+    try:
+        boundary = validate_boundary(b.get("boundary"))
+    except ProbeError:
+        raise
     sender = sender or _default_sender
     sleep = sleep or time.sleep
     token = planned.get("token") or catalog.new_token()
@@ -638,6 +774,7 @@ def execute(db, actor, b, sender=None, sleep=None):
                     "cve": cve_id,
                     "target": target,
                     "gate": GATE,
+                    "waiver": waiver,
                     "token": token,
                     "payload_ids": [p["id"] for p in payloads],
                 }
@@ -656,13 +793,22 @@ def execute(db, actor, b, sender=None, sleep=None):
         if sent >= max_requests:
             stop_reason = "max_requests"
             break
-        decision = security.authorize_action(db, auth_id, target, ACTION, gate=GATE)
+        if waiver:
+            decision = {
+                "allowed": True,
+                "gate": GATE,
+                "reason": "composite_waiver",
+                "authorization_id": auth_id,
+                "target": target,
+            }
+        else:
+            decision = security.authorize_action(db, auth_id, target, ACTION, gate=GATE)
         if not decision.get("allowed"):
             stop_reason = str(decision.get("reason") or "authorization_denied")
             break
         if sent and interval_ms > 0:
             sleep(interval_ms / 1000.0)
-        request = _request_for(payload, host)
+        request = _apply_boundary(_request_for(payload, host), host, boundary)
         started = time.perf_counter()
         response = None
         error = ""
@@ -786,6 +932,7 @@ def execute(db, actor, b, sender=None, sleep=None):
         "token": token,
         "marker": f"atlasec-{token}",
         "results": results,
+        "boundary": boundary,
     }
 
 

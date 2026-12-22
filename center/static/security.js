@@ -3,7 +3,7 @@ let secProject = "",
   secAsset = "",
   secData,
   // The open view of every page that has tabs.
-  secTabs = { 0: "overview", 3: "events", 6: "sources", 9: "layers", 10: "requests" },
+  secTabs = { 0: "overview", 3: "events", 6: "sources", 9: "layers", 10: "requests", 15: "engagements" },
   secLogView = "issues",
   secLogMark = "",
   secProbe = {
@@ -1740,8 +1740,8 @@ function poolPanel(d) {
 // Interface checks and client-address checks look at the same requests, so they
 // share one page. The test views appear once something has been registered.
 const guardViews = {
-  requests: ["请求记录", null, () => '<div id="requestRows">' + requestRows(secLog, secLogQuery) + "</div>"],
-  xff: ["防伪造核验", null, (d) =>
+  requests: ["tab.guard.requests", null, () => '<div id="requestRows">' + requestRows(secLog, secLogQuery) + "</div>"],
+  xff: ["tab.guard.xff", null, (d) =>
     panel(
       "一键核验",
       '<p class="note">自动匹配监控解析与 CDN 地址池，核对近 7 天的 XFF、应用取值和放行记录。仅读取已有证据。</p>',
@@ -1749,11 +1749,12 @@ const guardViews = {
         (secAsset || secProject ? btn("核验当前范围", "secReviewScope") : "") +
         btn("一键核验全部域名", "secReviewAll", "", "primary"),
     ) +
+    denialPanel(d.denials) +
     xffPanel(d.addresses.xff) +
     (d.addresses.items.length
       ? panel("代理链日志汇总", addressTable(d.addresses), link("请求链路", "accessAll"))
       : "")],
-  policy: ["可信代理", null, (d) =>
+  policy: ["tab.guard.policy", null, (d) =>
     '<div class="info line"><span>' +
     esc(d.proxyError || "全局可信代理 " + d.proxyCount + " 个网段，各域名另计生效策略与所用 CDN 的地址池") +
     '</span><div class="actions">' +
@@ -1761,10 +1762,10 @@ const guardViews = {
     "</div></div>" +
     policyPanel(d) +
     nginxAuditPanel(d)],
-  cdn: ["CDN 地址池", null, poolPanel],
-  trials: ["接口测试", (d) => d.routes.length || d.trials.length, (d) =>
+  cdn: ["tab.guard.cdn", null, poolPanel],
+  trials: ["tab.guard.trials", (d) => d.routes.length || d.trials.length, (d) =>
     keep("taskLive", taskLive("trial")) + trialView(d)],
-  lab: ["隔离验证", (d) => d.labProfiles.length || d.labRuns.length, (d) =>
+  lab: ["tab.guard.lab", (d) => d.labProfiles.length || d.labRuns.length, (d) =>
     keep("taskLive", taskLive("lab")) +
     panel("隔离验证 · 最近 7 天", labRunTable(d), btn("CVE 组合验证", "v3LabOpen", "", "primary"))],
 };
@@ -1797,12 +1798,12 @@ function securityBody() {
     return (
       tabsBar(
         [
-          ["layers", secAsset ? "目标扫描" : "项目报告"],
-          ["domains", "域名", projectAssets(secProject).length || undefined],
-          ["tiers", "扫描档位"],
-          ["combo", "组合"],
-          ["sched", "定时"],
-          ["reports", "复核", suspected],
+          ["layers", secAsset ? t("tab.scan.target") : t("tab.scan.report")],
+          ["domains", t("tab.scan.domains"), projectAssets(secProject).length || undefined],
+          ["tiers", t("tab.scan.tiers")],
+          ["combo", t("tab.scan.combo")],
+          ["sched", t("tab.scan.sched")],
+          ["reports", t("tab.scan.review"), suspected],
         ],
         sub,
         "secTab",
@@ -1820,7 +1821,7 @@ function securityBody() {
     tabsBar(
       Object.entries(guardViews)
         .filter(([k, [, has]]) => !has || has(d) || k === view)
-        .map(([k, [label]]) => [k, label]),
+        .map(([k, [label]]) => [k, t(label)]),
       view,
       "secTab",
     ) +
@@ -1921,7 +1922,7 @@ async function securityPage() {
     root,
     String(args),
     async () => {
-      const [data, log, combos] = await Promise.all([
+      const [data, log, combos, denials] = await Promise.all([
         api("security?" + args),
         (view === 10 || (view === 9 && secProject)) && !paged
           ? api(
@@ -1939,11 +1940,15 @@ async function securityPage() {
             )
           : null,
         view === 9 ? api("cve-poc/combos?" + args).catch(() => null) : null,
+        view === 10
+          ? api("denials?" + new URLSearchParams({ project: secProject, asset: secAsset })).catch(() => null)
+          : null,
       ]);
-      return { data, log, combos };
+      return { data, log, combos, denials };
     },
-    ({ data, log, combos }) => {
+    ({ data, log, combos, denials }) => {
       secData = data;
+      secData.denials = denials;
       if (combos) secData.combos = combos;
       if (log) {
         secLog = log;
@@ -2080,7 +2085,7 @@ async function securityAction(action, id) {
       "白帽交叉 · " + preset,
       "<p>对项目 <b>" +
         esc(preset) +
-        "</b> 排队多策略组合：网络与传输（IP/XFF/CDN）、系统与环境、中间件注入、Web 全注入。只发送只读检测。</p>" +
+        "</b> 排队多策略组合：网络与传输（IP/XFF/CDN）、系统与环境、中间件注入、Web 全注入，以及边界 × 载荷交叉（Host 主机头字典 / CDN 节点 / 内网段 XFF 绕过变体，仅对绕过成功的变体升级注入载荷）。只发送只读检测。</p>" +
         '<p class="note">这是最高档。开始后不会再跑 CVE 全量，也不会跑基础检查。命中只作为候选；应用默认包一层 404 的 200 不算高危。</p>' +
         '<label class="check"><input name="confirm" type="checkbox" required>我确认上述目标已获书面授权，且仅发送非破坏性检测请求。</label>',
       "开始白帽交叉",
@@ -2132,6 +2137,7 @@ async function securityAction(action, id) {
           ? options(projectChoices(), secProject || projectChoices()[0])
           : '<option value="">还没有项目</option>') +
         '</select></label><label>跨层数（2–4）<input name="depth" type="number" min="2" max="4" value="2"></label><label>分布窗口（小时，1–168，可自定义缩短）<input name="window_hours" type="number" min="1" max="168" value="168"></label></div>' +
+        '<label class="check"><input name="cross_boundary" type="checkbox">叠加边界变体交叉（先探 Host 字典 / CDN 节点 / 内网段 XFF 绕过，仅在绕过成功的变体上重放已核准 CVE 载荷）</label>' +
         preview +
         '<p class="note">系统自动把<b>不同层</b>的已核准 CVE（只读检测载荷）按高危搭配，在窗口内分布探测。单成员命中由 CVE 探测记录；一个组合有 ≥2 个成员命中即作为「跨层可达候选」进复核队列并告警。真实串联复现仍需人工在隔离靶场确认（§6）。排序预留 AI 关联钩子。</p>',
       "启动深度探测",
@@ -2140,6 +2146,7 @@ async function securityAction(action, id) {
           project: v.project.trim(),
           depth: +v.depth || 2,
           window_hours: +v.window_hours || 168,
+          cross_boundary: !!v.cross_boundary,
         });
         dlg.close();
         toast(
@@ -2346,6 +2353,7 @@ async function securityAction(action, id) {
     secTabs[page] = id;
     syncHash();
     if (page === 0) return redrawOverview();
+    if (page === 15) return pentestPage();
     if (page < 9) return render();
     patch($("#secBody"), securityBody());
     secSlide = 0;
@@ -2789,6 +2797,11 @@ async function securityAction(action, id) {
   if (action === "secImport") return xffImport();
   if (action === "secXffAsset" || action === "secXffReport") {
     dlg.close();
+    // The home page holds a reduced state, which the other pages cannot draw from.
+    if (state.compact) {
+      state = await api("state");
+      openPage(10, "xff");
+    }
     const asset = state.assets.find((r) => r.id === id);
     secProject = asset ? asset.project : reportProject || "";
     secAsset = asset?.id || "";
@@ -3055,8 +3068,10 @@ async function securityAction(action, id) {
   }
   if (action === "secComboRun") {
     const [kind, comboId] = id.split("/");
-    const cat = (secData.combos && secData.combos.catalog) || { cve: [], layers: [] };
-    const combo = (kind === "cve" ? cat.cve : cat.layers).find((c) => c.id === comboId);
+    const cat = (secData.combos && secData.combos.catalog) || { cve: [], layers: [], cross: [] };
+    const comboList =
+      kind === "cve" ? cat.cve : kind === "layer" ? cat.layers : cat.cross || [];
+    const combo = comboList.find((c) => c.id === comboId);
     const targets = secScanTargets();
     if (!targets.length) throw Error("该项目暂无已授权域名，请先登记并授权");
     const steps = (combo?.steps || []).map((s) => s.label).join(" → ");
@@ -3070,6 +3085,16 @@ async function securityAction(action, id) {
         "</b></p><p>组合环节：" +
         esc(steps || "—") +
         "</p><p class=\"note\">将在 L2 授权范围内发送只读检测载荷。命中项仅作为<b>候选证据</b>进入复核队列，<b>人工复核后方可确认漏洞</b>；不执行利用、不做真实串联复现。</p>" +
+        (kind === "cross"
+          ? '<label class="full">附带已核准 CVE 只读载荷（可选，逗号分隔，最多 2 个；例如 CVE-2021-41773）<input name="cve_ids" placeholder="留空则只做边界 × 注入载荷交叉"></label>'
+            + '<details class="full"><summary>可选：主动双身份越权差分（仅对绕过成功的边界变体）</summary>' +
+              '<p class="note">在绕过变体上，用低/高两个身份对同一授权资源发只读 GET 并对比响应指纹。请求头值必须写环境变量引用（如 <code>Authorization: Bearer ${ATLAS_LOW_TOKEN}</code>、<code>Cookie: ${ATLAS_LOW_COOKIE}</code>），不接受明文凭据，服务端只在执行时于内存解析；未设置的变量会返回 needs_evidence。启用后只升级 1 个绕过变体以控制请求预算。</p>' +
+              '<label class="full">低权限身份请求头（每行 Name: value）<textarea name="identity_low" placeholder="Authorization: Bearer ${ATLAS_LOW_TOKEN}"></textarea></label>' +
+              '<label class="full">高权限身份请求头（每行 Name: value）<textarea name="identity_high" placeholder="Authorization: Bearer ${ATLAS_HIGH_TOKEN}"></textarea></label>' +
+              '<label class="full">待对比资源路径（每行一个，最多 8 个，以 / 开头）<textarea name="identity_resources" placeholder="/api/admin/users"></textarea></label>' +
+              '<label class="check"><input name="identity_same_tenant" type="checkbox" checked>两个身份属于同一租户（同租户低权限获得高权限响应记为越权候选）</label>' +
+              "</details>"
+          : "") +
         '<label class="check"><input name="confirm" type="checkbox" required>我确认上述目标已获书面授权，且仅发送非破坏性检测请求。</label>',
       "确认并开始组合扫描",
       async (v) => {
@@ -3078,6 +3103,39 @@ async function securityAction(action, id) {
           ok = 0,
           fail = 0,
           reason = "";
+        const cveIds = (v.cve_ids || "")
+          .split(/[,\s，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const parseHeaderLines = (text) => {
+          const out = {};
+          for (const line of String(text || "").split(/\r?\n/)) {
+            const at = line.indexOf(":");
+            if (at < 1) continue;
+            const name = line.slice(0, at).trim(),
+              value = line.slice(at + 1).trim();
+            if (name && value) out[name] = value;
+          }
+          return out;
+        };
+        const identityLow = parseHeaderLines(v.identity_low);
+        const identityHigh = parseHeaderLines(v.identity_high);
+        const identityResources = String(v.identity_resources || "")
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const identityTest =
+          kind === "cross" &&
+          (Object.keys(identityLow).length ||
+            Object.keys(identityHigh).length ||
+            identityResources.length)
+            ? {
+                low: { label: "低权限", headers: identityLow },
+                high: { label: "高权限", headers: identityHigh },
+                resources: identityResources,
+                same_tenant: v.identity_same_tenant === "on",
+              }
+            : undefined;
         for (const aid of targets) {
           try {
             const res = await api("cve-poc/combos/run", {
@@ -3085,6 +3143,8 @@ async function securityAction(action, id) {
               combo_id: comboId,
               asset_id: aid,
               confirmed: true,
+              ...(kind === "cross" && cveIds.length ? { cve_ids: cveIds } : {}),
+              ...(identityTest ? { identity_test: identityTest } : {}),
             });
             planned += res.planned || 0;
             ok++;

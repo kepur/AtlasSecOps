@@ -392,7 +392,7 @@ class ApiV3Tests(unittest.TestCase):
         self.assertGreaterEqual(data["cve"]["count"], 1)
         self.assertTrue(data["cve"]["integrity"]["ok"])
         self.assertTrue(data["chains"])
-        self.assertEqual(data["permissions"], ["auth:read", "campaign:read"])
+        self.assertEqual(data["permissions"], ["auth:read", "campaign:read", "pentest:read"])
         self.assertNotIn("api_key", json.dumps(data))
         # viewer cannot create authorizations or campaigns
         self.assertEqual(self.call("viewer", "POST", "authorizations", {}).status_code, 403)

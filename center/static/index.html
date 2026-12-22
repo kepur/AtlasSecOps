@@ -3,21 +3,26 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>AtlasSecOps · 监控中心</title>
-    <link rel="stylesheet" href="/static/style.css?v=30" />
-    <link rel="stylesheet" href="/static/console.css?v=30" />
-    <script src="/static/ui.js?v=30" defer></script>
-    <script src="/static/projects.js?v=30" defer></script>
-    <script src="/static/access.js?v=30" defer></script>
-    <script src="/static/reports.js?v=30" defer></script>
-    <script src="/static/intel.js?v=30" defer></script>
-    <script src="/static/security.js?v=30" defer></script>
-    <script src="/static/xff.js?v=30" defer></script>
-    <script src="/static/scan.js?v=30" defer></script>
-    <script src="/static/lab-checks.js?v=30" defer></script>
-    <script src="/static/v3.js?v=30" defer></script>
-    <script src="/static/delivery.js?v=30" defer></script>
-    <script src="/static/app.js?v=30" defer></script>
+    <title>AtlasSecOps · 安全运维控制台</title>
+    <link rel="stylesheet" href="/static/style.css?v=34" />
+    <link rel="stylesheet" href="/static/console.css?v=32" />
+    <script src="/static/i18n.js?v=34" defer></script>
+    <script src="/static/ui.js?v=32" defer></script>
+    <script src="/static/heavy.js?v=1" defer></script>
+    <script src="/static/projects.js?v=33" defer></script>
+    <script src="/static/access.js?v=32" defer></script>
+    <script src="/static/reports.js?v=33" defer></script>
+    <script src="/static/intel.js?v=32" defer></script>
+    <script src="/static/security.js?v=35" defer></script>
+    <script src="/static/xff.js?v=35" defer></script>
+    <script src="/static/scan.js?v=33" defer></script>
+    <script src="/static/lab-checks.js?v=32" defer></script>
+    <script src="/static/v3.js?v=33" defer></script>
+    <script src="/static/pentest.js?v=33" defer></script>
+    <script src="/static/delivery.js?v=33" defer></script>
+    <link rel="stylesheet" href="/static/home.css?v=1" />
+    <script src="/static/home.js?v=4" defer></script>
+    <script src="/static/app.js?v=35" defer></script>
   </head>
   <body>
     <template id="mark"
@@ -42,64 +47,66 @@
           <svg id="globe" viewBox="0 0 540 380"></svg>
         </div>
         <div class="intro">
-          <small>ATLAS &nbsp; / &nbsp; OPERATIONS</small>
-          <h1>监控与安全运维中心</h1>
-          <p>按项目查看服务状态、证书风险与告警投递。</p>
+          <small data-i18n="login.kicker">ATLAS &nbsp; / &nbsp; OPERATIONS</small>
+          <h1 data-i18n="product">安全运维控制台</h1>
+          <p data-i18n="login.lead">按项目查看服务状态、证书、告警和扫描结论。</p>
         </div>
       </article>
       <div class="access">
         <form id="auth">
           <div class="logo"></div>
-          <small>WORKSPACE &nbsp; / &nbsp; 01</small>
-          <h1>登录工作台</h1>
-          <p id="loginHint">使用管理员账号或企业身份登录</p>
+          <div class="langRow" id="loginLang"></div>
+          <small data-i18n="login.workspace">WORKSPACE &nbsp; / &nbsp; 01</small>
+          <h1 data-i18n="login.title">登录控制台</h1>
+          <p id="loginHint" data-i18n="login.hint.local">使用管理员账号登录</p>
           <label
-            >用户名<input
+            ><span data-i18n="login.user">用户名</span><input
               name="username"
               autocomplete="username"
               value="ainerops"
               required
           /></label>
           <label
-            >密码<input
+            ><span data-i18n="login.password">密码</span><input
               name="password"
               type="password"
               autocomplete="current-password"
+              data-i18n-ph="login.passwordPh"
               placeholder="输入密码"
               required
           /></label>
-          <button class="primary">登录工作台　→</button
-          ><button type="button" data-do="sso">企业 SSO 登录</button>
+          <button class="primary"><span data-i18n="login.submit">登录控制台</span>　→</button
+          ><button type="button" data-do="sso"><span data-i18n="login.sso">企业 SSO 登录</span></button>
         </form>
         <form id="rotate" hidden>
-          <h1>更新初始密码</h1>
-          <p>设置至少 12 位的新密码后进入工作台</p>
+          <h1 data-i18n="rotate.title">更新初始密码</h1>
+          <p data-i18n="rotate.lead">设置至少 12 位的新密码后进入控制台</p>
           <label
-            >新密码<input
+            ><span data-i18n="rotate.new">新密码</span><input
               type="password"
               name="password"
               autocomplete="new-password"
               minlength="12"
               required /></label
           ><label
-            >确认密码<input
+            ><span data-i18n="rotate.confirm">确认密码</span><input
               type="password"
               name="confirm"
               autocomplete="new-password"
               required /></label
-          ><button class="primary">保存并进入</button>
+          ><button class="primary"><span data-i18n="rotate.save">保存并进入</span></button>
         </form>
       </div>
     </section>
     <section id="shell" hidden>
       <aside>
         <div class="logo"></div>
-        <nav aria-label="主导航"></nav>
+        <nav data-i18n-aria="chrome.nav" aria-label="主导航"></nav>
         <div id="identity"></div>
       </aside>
       <main>
         <header>
-          <button type="button" id="menu" data-do="menu" aria-label="打开菜单">
+          <button type="button" id="menu" data-do="menu" data-i18n-aria="chrome.menu" aria-label="打开菜单">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
           </button>
           <div id="crumb"></div>
@@ -116,7 +123,7 @@
       <form id="modal">
         <div class="heading">
           <h2></h2>
-          <button type="button" data-do="close" aria-label="关闭">✕</button>
+          <button type="button" data-do="close" data-i18n-aria="chrome.close" aria-label="关闭">✕</button>
         </div>
         <div id="fields"></div>
         <footer></footer>

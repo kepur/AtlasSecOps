@@ -116,7 +116,7 @@ function domainModal(batch = false, asset = null) {
       ">我已获授权，允许定期访问以上域名的健康检查路径</label>" +
       (asset
         ? ""
-        : '<label class="check full"><input type="checkbox" name="start_scan"> 保存后立即开始扫描（仅对已授权的新域名创建可追踪任务）</label>');
+        : page === HOME ? "" : '<label class="check full"><input type="checkbox" name="start_scan"> 保存后立即开始扫描（仅对已授权的新域名创建可追踪任务）</label>');
   const hint = !admin
     ? "运维员可登记域名，定期检查需管理员授权。"
     : !state.siteAllowed
@@ -146,7 +146,8 @@ function domainModal(batch = false, asset = null) {
         start_scan: admin && !asset && !!v.start_scan ? true : undefined,
       });
       currentProject = result.project;
-      page = 1;
+      if (page === HOME) resetAssessment(result.project);
+      else page = 1;
       domainQuery = "";
       dlg.close();
       await reload();

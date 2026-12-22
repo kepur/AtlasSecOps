@@ -348,7 +348,8 @@ def asset_id(a):
     )
 
 
-def merged(db):
+def merged(db, availability=True):
+    """Every asset with its last observation. ``availability`` adds the last hour's average."""
     _, assets = config(db)
     result = {}
     opts = get(db, "source_config", {})
@@ -367,13 +368,15 @@ def merged(db):
         if key.startswith("a-"):
             result.setdefault(key, dict(a, id=key, ts=0))
     current = {sample_id(key, a): a for key, a in result.items() if key.startswith("a-")}
-    if current:
-        for sample in db.execute(
-            "SELECT id, AVG(ok)*100 FROM samples WHERE ts>=? AND id LIKE 'a-%' GROUP BY id",
-            (now() - 3600,),
+    if availability and current:
+        # One index range per target. A GROUP BY here would walk a whole day of samples.
+        for key, value in db.execute(
+            """SELECT j.value,(SELECT AVG(ok)*100 FROM samples WHERE id=j.value AND ts>=?)
+               FROM json_each(?) j""",
+            (now() - 3600, json.dumps(list(current))),
         ):
-            if sample[0] in current and current[sample[0]]["ts"]:
-                current[sample[0]]["availability"] = sample[1]
+            if value is not None and current[key]["ts"]:
+                current[key]["availability"] = value
     for row in result.values():
         old = now() - row["ts"] > max(120, 3 * row.get("interval", interval))
         row["stale"] = old or not row.get("enabled", True)

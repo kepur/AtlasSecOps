@@ -40,6 +40,7 @@ from atlasec.scanners import cve_verifier
 ROOT = Path(__file__).resolve().parents[4]
 MAX_FILES = 20000
 MAX_REVIEW_BATCH = 200
+BATCH_FILES = 50
 EPSS_HIGH = 0.1
 REVIEW_DECISIONS = ("approve", "reject")
 APPROVE_LAB_STATUSES = ("passed", "not_applicable")
@@ -87,8 +88,38 @@ def _library_payload_index():
     return index
 
 
-def import_nuclei(db, actor, source_dir=None, cve_ids=None, limit=None, dry_run=False):
-    """Scan a Nuclei template directory and store translated drafts."""
+def _existing(db):
+    return {(r["cve_id"], r["payload_id"]) for r in db.execute("SELECT cve_id, payload_id FROM cve_template_drafts")}
+
+
+def _store(db, actor, drafts):
+    """Insert drafts and return the ones that were new."""
+    added = []
+    for translated, payload in drafts:
+        origin = payload.get("origin") or {}
+        cur = db.execute(
+            """INSERT OR IGNORE INTO cve_template_drafts(
+               ts,actor,source,cve_id,template_id,template_path,template_sha256,
+               payload_id,payload,severity,title,state,lab_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                now(), actor, "nuclei", payload["cve"], translated["template_id"], translated["path"],
+                origin.get("template_sha256") or "", payload["id"], dump(payload),
+                str(origin.get("severity") or ""), str(origin.get("title") or "")[:200], "draft", "pending",
+            ),
+        )
+        if cur.rowcount:
+            added.append((translated, payload))
+    return added
+
+
+def _scan(existing, source_dir, cve_ids, limit, dry_run, store, resume=None, batch=BATCH_FILES):
+    """Translate templates and hand them to ``store`` in batches.
+
+    ``store(drafts, state)`` commits one batch and returns the drafts that were new.
+    ``state`` holds the counters and the last finished file, so that an interrupted
+    import continues there. Translation itself needs no database connection.
+    """
     source = Path(source_dir).expanduser() if source_dir else default_source_dir()
     if not source.is_dir():
         raise ImportError_(
@@ -106,119 +137,119 @@ def import_nuclei(db, actor, source_dir=None, cve_ids=None, limit=None, dry_run=
         max_import = max(1, min(int(limit), MAX_FILES)) if limit not in (None, "") else 0
     except (TypeError, ValueError) as exc:
         raise ImportError_("limit 无效") from exc
-    existing = set()
-    for row in db.execute("SELECT cve_id, payload_id FROM cve_template_drafts"):
-        existing.add((row["cve_id"], row["payload_id"]))
     library = _library_payload_index()
     source_ref = nuclei._git_ref(source)
-    scanned = 0
-    eligible_templates = 0
-    eligible_payloads = 0
-    imported = 0
-    duplicates = 0
-    filtered = 0
-    skipped = {}
-    sample = []
+    state = dict(files=len(files), last="", scanned=0, eligible_templates=0, eligible_payloads=0,
+                 imported=0, duplicates=0, filtered=0, skipped={}, sample=[])
+    state.update(resume or {}, files=len(files))
+    pending = []
+
+    def full():
+        return max_import and state["imported"] + len(pending) >= max_import
+
+    def flush():
+        added = [] if dry_run else store(pending, state)
+        fresh = pending if dry_run else added
+        state["imported"] += len(fresh)
+        state["duplicates"] += len(pending) - len(fresh)
+        for translated, payload in fresh[: 5 - len(state["sample"])]:
+            state["sample"].append(
+                {
+                    "cve": payload["cve"],
+                    "payload_id": payload["id"],
+                    "template_id": translated["template_id"],
+                    "template_path": translated["path"],
+                    "method": payload["request"].get("method"),
+                    "path": payload["request"].get("path"),
+                }
+            )
+        pending.clear()
+
     for path in files:
-        if max_import and imported >= max_import:
+        name = path.relative_to(source).as_posix()
+        if state["last"] and path <= source / state["last"]:
+            continue
+        if full():
             break
-        scanned += 1
+        state["scanned"] += 1
         try:
             translated = nuclei.translate_template(path, root=source, source_ref=source_ref)
         except nuclei.NucleiSkip as exc:
             reason = str(exc.reason or "skipped").split(":", 1)[0]
-            skipped[reason] = skipped.get(reason, 0) + 1
-            continue
+            state["skipped"][reason] = state["skipped"].get(reason, 0) + 1
+            translated = None
         except Exception:  # noqa: BLE001 - one bad template must not abort the batch
-            skipped["error"] = skipped.get("error", 0) + 1
-            continue
-        eligible_templates += 1
-        for payload in translated["payloads"]:
-            cve_id = payload["cve"]
+            state["skipped"]["error"] = state["skipped"].get("error", 0) + 1
+            translated = None
+        if translated:
+            state["eligible_templates"] += 1
+        for payload in (translated or {}).get("payloads", ()):
+            cve_id, payload_id = payload["cve"], payload["id"]
             if wanted and cve_id not in wanted:
-                filtered += 1
+                state["filtered"] += 1
                 continue
-            payload_id = payload["id"]
             sha = (payload.get("origin") or {}).get("template_sha256") or ""
             lib = library.get(cve_id) or {"ids": set(), "shas": set()}
             if (cve_id, payload_id) in existing or payload_id in lib["ids"] or (sha and sha in lib["shas"]):
-                duplicates += 1
+                state["duplicates"] += 1
                 continue
-            eligible_payloads += 1
-            if max_import and imported >= max_import:
+            state["eligible_payloads"] += 1
+            if full():
                 break
-            if dry_run:
-                imported += 1
-                existing.add((cve_id, payload_id))
-                if len(sample) < 5:
-                    sample.append(
-                        {
-                            "cve": cve_id,
-                            "payload_id": payload_id,
-                            "template_id": translated["template_id"],
-                            "template_path": translated["path"],
-                            "method": payload["request"].get("method"),
-                            "path": payload["request"].get("path"),
-                        }
-                    )
-                continue
-            cur = db.execute(
-                """INSERT OR IGNORE INTO cve_template_drafts(
-                   ts,actor,source,cve_id,template_id,template_path,template_sha256,
-                   payload_id,payload,severity,title,state,lab_status)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    now(),
-                    actor,
-                    "nuclei",
-                    cve_id,
-                    translated["template_id"],
-                    translated["path"],
-                    sha,
-                    payload_id,
-                    dump(payload),
-                    str((payload.get("origin") or {}).get("severity") or ""),
-                    str((payload.get("origin") or {}).get("title") or "")[:200],
-                    "draft",
-                    "pending",
-                ),
-            )
-            if cur.rowcount:
-                imported += 1
-                existing.add((cve_id, payload_id))
-                if len(sample) < 5:
-                    sample.append(
-                        {
-                            "cve": cve_id,
-                            "payload_id": payload_id,
-                            "template_id": translated["template_id"],
-                            "template_path": translated["path"],
-                            "method": payload["request"].get("method"),
-                            "path": payload["request"].get("path"),
-                        }
-                    )
-            else:
-                duplicates += 1
-    result = {
+            existing.add((cve_id, payload_id))
+            pending.append((translated, payload))
+        state["last"] = name
+        if state["scanned"] % batch == 0:
+            flush()
+    flush()
+    return {
         "source": str(source),
         "source_ref": source_ref,
         "dry_run": bool(dry_run),
-        "scanned": scanned,
-        "eligible_templates": eligible_templates,
-        "eligible_payloads": eligible_payloads,
-        "imported": imported,
-        "duplicates": duplicates,
-        "filtered": filtered,
-        "skipped": dict(sorted(skipped.items(), key=lambda kv: (-kv[1], kv[0]))),
-        "sample": sample,
+        **{k: state[k] for k in ("scanned", "eligible_templates", "eligible_payloads", "imported",
+                                 "duplicates", "filtered")},
+        "skipped": dict(sorted(state["skipped"].items(), key=lambda kv: (-kv[1], kv[0]))),
+        "sample": state["sample"],
     }
+
+
+def _record(db, actor, result):
+    audit(
+        db,
+        actor,
+        "Nuclei 模板导入：扫描 %d，可翻译 %d，新增草稿 %d，重复 %d，跳过 %d"
+        % (result["scanned"], result["eligible_templates"], result["imported"], result["duplicates"],
+           sum(result["skipped"].values())),
+    )
+
+
+def import_nuclei(db, actor, source_dir=None, cve_ids=None, limit=None, dry_run=False):
+    """Scan a Nuclei template directory and store translated drafts in one transaction."""
+    result = _scan(_existing(db), source_dir, cve_ids, limit, dry_run, lambda drafts, _: _store(db, actor, drafts))
     if not dry_run:
-        audit(
-            db,
-            actor,
-            "Nuclei 模板导入：扫描 %d，可翻译 %d，新增草稿 %d，重复 %d，跳过 %d"
-            % (scanned, eligible_templates, imported, duplicates, sum(skipped.values())),
-        )
+        _record(db, actor, result)
+    return result
+
+
+def import_directory(actor, source_dir=None, cve_ids=None, limit=None, dry_run=False, resume=None, saved=None):
+    """The same import, committed in small batches so monitoring can write in between.
+
+    ``saved(db, state)`` runs inside the transaction of each batch.
+    """
+    def store(drafts, state):
+        with database(True) as db:
+            added = _store(db, actor, drafts)
+            if saved:
+                saved(db, dict(state, imported=state["imported"] + len(added),
+                               duplicates=state["duplicates"] + len(drafts) - len(added)))
+        return added
+
+    with database() as db:
+        existing = _existing(db)
+    result = _scan(existing, source_dir, cve_ids, limit, dry_run, store, resume)
+    if not dry_run:
+        with database(True) as db:
+            _record(db, actor, result)
     return result
 
 

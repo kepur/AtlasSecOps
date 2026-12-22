@@ -24,6 +24,10 @@ from atlasec.core.db import audit, clean, config, database, now
 from atlasec.core.taxonomy import LAYER_BY_TAG, LAYER_NAMES, LAYERS
 from atlasec.cve_poc.payloads import catalog
 from atlasec.modules.delivery import ops as delivery_ops
+from atlasec.modules.cdn_xff import boundary as boundary_variants
+from atlasec.modules.cdn_xff import catalog as cdn_nodes
+from atlasec.modules.web_audit import cross as boundary_cross
+from atlasec.modules.web_audit import lab as web_lab
 from atlasec.scanners import cve_probe, cve_sweep
 from atlasec.scanners import importer as findings_queue
 
@@ -34,6 +38,8 @@ MAX_TASKS = 500  # safety cap on scheduled combinations per sweep
 GEN_CAP = 5000  # stop generating raw combinations past this (then rank + cap)
 MIN_OBSERVED = 2  # observed members for a combination to count as reachable candidate
 STALE = 1800  # seconds before a stuck running task is recovered
+CROSS_BOUNDARY_INTERVAL = 0.5  # seconds between boundary discovery requests
+CROSS_SWEEP_MAX_VARIANTS = 2
 
 SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0, "": 0}
 LAYER_ORDER = [layer for layer, _, _ in LAYERS]
@@ -184,6 +190,7 @@ def start(db, actor, b):
         raise ValueError("必须指定项目")
     window = _clamp((b or {}).get("window_hours", WINDOW_DEFAULT), WINDOW_MIN, WINDOW_MAX, WINDOW_DEFAULT)
     depth = _clamp((b or {}).get("depth", DEPTH_DEFAULT), DEPTH_MIN, DEPTH_MAX, DEPTH_DEFAULT)
+    cross_boundary = 1 if (b or {}).get("cross_boundary") is True else 0
     asset_ids = b.get("asset_ids") if isinstance(b.get("asset_ids"), list) else None
     if db.execute(
         "SELECT id FROM combo_sweeps WHERE project=? AND state='active'", (project,)
@@ -196,8 +203,8 @@ def start(db, actor, b):
     ts = now()
     state = "active" if combos else "done"
     sweep_id = db.execute(
-        """INSERT INTO combo_sweeps(ts,actor,project,window_hours,depth,state,total,done,observed,assets,candidates,summary,finished)
-           VALUES(?,?,?,?,?,?,?,0,0,?,0,?,?)""",
+        """INSERT INTO combo_sweeps(ts,actor,project,window_hours,depth,state,total,done,observed,assets,candidates,summary,finished,cross_boundary)
+           VALUES(?,?,?,?,?,?,?,0,0,?,0,?,?,?)""",
         (
             ts,
             actor,
@@ -209,6 +216,7 @@ def start(db, actor, b):
             len(assets),
             "" if combos else "无可组合的已核准 CVE（需 SBOM 命中且已核准载荷，且跨至少两层）",
             0 if combos else ts,
+            cross_boundary,
         ),
     ).lastrowid
     if combos:
@@ -238,6 +246,7 @@ def start(db, actor, b):
         "assets": len(assets),
         "tasks": len(combos),
         "state": state,
+        "cross_boundary": bool(cross_boundary),
     }
 
 
@@ -267,12 +276,16 @@ def claim(db, ts=None):
     ).fetchone()
     if not row:
         return None
-    sweep = db.execute("SELECT state FROM combo_sweeps WHERE id=?", (row["sweep_id"],)).fetchone()
+    sweep = db.execute(
+        "SELECT state, cross_boundary FROM combo_sweeps WHERE id=?", (row["sweep_id"],)
+    ).fetchone()
     if not sweep or sweep["state"] != "active":
         db.execute("UPDATE combo_sweep_tasks SET state='skipped' WHERE id=?", (row["id"],))
         return None
     db.execute("UPDATE combo_sweep_tasks SET state='running',started=? WHERE id=?", (ts, row["id"]))
-    return {k: row[k] for k in row.keys()}
+    claimed = {k: row[k] for k in row.keys()}
+    claimed["cross_boundary"] = int(sweep["cross_boundary"] or 0)
+    return claimed
 
 
 def _refresh(db, sweep_id):
@@ -293,6 +306,39 @@ def _refresh(db, sweep_id):
     )
 
 
+def _discover_boundary(db, task):
+    """Boundary discovery for an opt-in deep sweep (vhost dict / CDN node / XFF)."""
+    target = str(task.get("target") or "")
+    if not target.startswith(("http://", "https://")):
+        target = "https://" + target
+    profile = {
+        "asset_id": task.get("asset_id", ""),
+        "project": task.get("project", ""),
+        "target": target,
+        "name": "边界交叉发现",
+        "method": "GET",
+        "path": "/",
+        "query": {},
+        "form": None,
+        "json": None,
+        "headers": {},
+        "login": None,
+        "ip": web_lab._ip_spec({"enabled": True, "cdn_hosts": []}),
+        "params": [],
+        "profile": "combo-sweep-cross",
+    }
+    nodes = cdn_nodes.active_for_profile(db, task.get("project", ""))
+    try:
+        nodes = boundary_cross.official_edge_nodes(
+            db, target, task.get("asset_id", ""), limit=2
+        ) + list(nodes)
+    except Exception:  # noqa: BLE001 - optional official-edge enrichment
+        pass
+    prober = web_lab.Prober(profile, interval=CROSS_BOUNDARY_INTERVAL)
+    found = boundary_cross.probe_boundary(prober, profile, nodes)
+    return found.get("bypass_variants") or []
+
+
 def run(task):
     """Worker entry point: probe one cross-layer combination. Opens its own connection."""
     task_id = task["id"]
@@ -301,14 +347,62 @@ def run(task):
     layer_label = " × ".join(LAYER_NAMES.get(L, L).split(" · ")[0] for L in layers) or "跨层"
     observed_members, state, err, reachable = 0, "done", "", 0
     hit_cves = []
+    cross_hits = []
     try:
         with database(True) as db:
             auth_id = cve_sweep._auto_auth(db, task["project"], task["target"])
             if not auth_id:
                 state, err = "skipped", "无有效授权"
             else:
+                bypass_variants = []
+                if int(task.get("cross_boundary") or 0):
+                    try:
+                        bypass_variants = _discover_boundary(db, task)
+                    except Exception:  # noqa: BLE001 - discovery failure falls back to base probing
+                        bypass_variants = []
                 for cve in cve_ids:
                     try:
+                        if bypass_variants:
+                            for variant in bypass_variants[:CROSS_SWEEP_MAX_VARIANTS]:
+                                res = cve_probe.execute(
+                                    db,
+                                    "combo-sweep",
+                                    {
+                                        "confirm": True,
+                                        "mode": "detect",
+                                        "cve_id": cve,
+                                        "target": task["target"],
+                                        "authorization_id": auth_id,
+                                        "project": task["project"],
+                                        "asset_id": task["asset_id"],
+                                        "max_requests": 10,
+                                        "boundary": boundary_variants.to_cve_boundary(variant),
+                                        "log_kind": "combo",
+                                        "log_scan_id": task["sweep_id"],
+                                        "log_combo": {
+                                            "name": "深度跨层组合 · 边界交叉",
+                                            "layers_label": layer_label,
+                                            "cve_ids": cve_ids,
+                                            "steps": "边界变体 " + variant.get("label", ""),
+                                        },
+                                    },
+                                )
+                                if int(res.get("observed") or 0) > 0:
+                                    observed_members += 1
+                                    hit_cves.append(cve)
+                                    cross_hits.append(
+                                        {
+                                            "cve": cve,
+                                            "variant": variant.get("label", ""),
+                                            "kind": variant.get("kind", ""),
+                                            "host": variant.get("host", ""),
+                                            "connect_ip": variant.get("connect_ip", ""),
+                                            "segment": variant.get("segment", ""),
+                                            "xff_ip": variant.get("xff_ip", ""),
+                                        }
+                                    )
+                                    break
+                            continue
                         res = cve_probe.execute(
                             db,
                             "combo-sweep",
@@ -336,9 +430,14 @@ def run(task):
                         continue
                     except Exception:  # noqa: BLE001 - one bad member must not abort the combination
                         continue
-                reachable = 1 if observed_members >= MIN_OBSERVED else 0
+                reachable = (
+                    1
+                    if observed_members >= MIN_OBSERVED
+                    or (cross_hits and observed_members >= 1)
+                    else 0
+                )
             if reachable:
-                _record_candidate(db, task, layers, hit_cves)
+                _record_candidate(db, task, layers, hit_cves, cross_hits)
             db.execute(
                 "UPDATE combo_sweep_tasks SET state=?,observed=?,reachable=?,error=?,finished=? WHERE id=?",
                 (state, observed_members, reachable, err, now(), task_id),
@@ -349,10 +448,14 @@ def run(task):
     return {"id": task_id, "state": state, "observed": observed_members, "reachable": reachable}
 
 
-def _record_candidate(db, task, layers, hit_cves):
+def _record_candidate(db, task, layers, hit_cves, cross_hits=None):
     """A cross-layer combination with enough observed members: candidate for review + alert."""
     label = " × ".join(LAYER_NAMES.get(L, L).split(" · ")[0] for L in layers) or "跨层"
     members = "、".join(hit_cves)
+    cross_hits = list(cross_hits or [])
+    cross_labels = list(dict.fromkeys(str(h.get("variant") or "") for h in cross_hits if h.get("variant")))
+    cross_note = ("；边界绕过变体：" + "、".join(cross_labels[:4])) if cross_labels else ""
+    cross_flag = bool(cross_hits)
     crit = any(
         SEVERITY_RANK.get(str(s or "").lower(), 0) >= 4
         for (s,) in db.execute(
@@ -367,14 +470,22 @@ def _record_candidate(db, task, layers, hit_cves):
             asset_id=task["asset_id"],
             project=task.get("project", ""),
             target=task.get("target", ""),
-            rule=f"combo-deep:{task['sweep_id']}:{'+'.join(hit_cves)}",
-            name=f"[深度跨层组合 {label}] {members} 同点可达候选",
+            rule=(
+                f"combo-deep-cross:{task['sweep_id']}:{'+'.join(hit_cves)}"
+                if cross_flag
+                else f"combo-deep:{task['sweep_id']}:{'+'.join(hit_cves)}"
+            ),
+            name=f"[深度跨层组合 {label}] {members} 同点可达候选"
+            + ("（边界绕过变体上）" if cross_flag else ""),
             severity="risk" if crit else "review",
             category="跨层组合",
             location=task.get("target", ""),
             parameter=label,
-            evidence=f"同一资产上 {label} 多层 CVE 均观测到可达候选：{members}；跨层串联复现需人工在隔离靶场确认。",
-            tags=["深度跨层组合", label],
+            evidence=(
+                f"同一资产上 {label} 多层 CVE 均观测到可达候选：{members}{cross_note}；"
+                "跨层串联复现需人工在隔离靶场确认。"
+            ),
+            tags=["深度跨层组合", label] + (["边界×CVE"] if cross_flag else []),
             actor="combo-sweep",
         )
     except Exception:  # noqa: BLE001
@@ -387,9 +498,15 @@ def _record_candidate(db, task, layers, hit_cves):
             source="cve-poc",
             project=task.get("project", ""),
             target=task.get("target", ""),
-            category="cve-combo-deep",
-            fingerprint=f"combo-deep:{task['asset_id']}:{'+'.join(sorted(hit_cves))}",
-            summary=f"深度跨层组合「{label}」可达候选命中（{members}）· 待人工复核",
+            category="cve-combo-cross-deep" if cross_flag else "cve-combo-deep",
+            fingerprint=(
+                f"combo-deep-cross:{task['asset_id']}:{'+'.join(sorted(hit_cves))}:{'+'.join(cross_labels[:2])}"
+                if cross_flag
+                else f"combo-deep:{task['asset_id']}:{'+'.join(sorted(hit_cves))}"
+            ),
+            summary=f"深度跨层组合「{label}」可达候选命中（{members}）"
+            + ("· 边界绕过变体上" if cross_flag else "")
+            + " · 待人工复核",
             severity="critical" if crit else "high",
         )
     except Exception:  # noqa: BLE001

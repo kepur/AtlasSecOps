@@ -1,0 +1,39 @@
+#shell.simple {grid-template-columns: minmax(0,1fr)}
+.simple aside,.simple #menu,.simple #title,.simple #veil {display:none}
+.simple #workspace {max-width:920px;padding-top:clamp(24px,7vh,88px)}
+.simple #crumb .logo {color:#162744;letter-spacing:-.6px}
+.simple #crumb .logo span {color:var(--brand)}
+.homeBox {background:white;border:1px solid var(--line);border-radius:18px;padding:clamp(18px,4vw,36px);margin-bottom:20px;box-shadow:0 8px 32px #172f5c06;overflow-wrap:anywhere}
+.homeBox p,.homeLine span {color:#56657e;line-height:1.7;font-size:14px}
+.homeBox p {margin-top:8px}
+.homeIntro,.homeLine,.homeReport {display:flex;align-items:center;gap:14px}
+.homeIntro>span {display:grid;place-items:center;background:#eef4ff;color:var(--brand);border-radius:16px;flex:none;width:56px;height:56px}
+.homeLine,.homeReport {flex-wrap:wrap;justify-content:space-between}
+.homeLine {margin-top:26px;border-top:1px solid var(--line);padding-top:24px}
+.homeLine select {max-width:100%;flex:1;min-width:140px}
+.homeLine .primary {min-height:44px;padding:10px 22px}
+.homeBox ul {padding:0;margin:14px 0;list-style:none}
+.homeBox li {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:12px;padding:13px 0;border-top:1px solid var(--line);break-inside:avoid}
+.homeBox h3,.homeBox details {margin-top:18px}
+.homeBox summary {cursor:pointer;color:var(--brand)}
+@media(max-width:620px){
+ .simple header {padding:10px 14px;gap:8px}
+ .simple #workspace {padding:18px 12px}
+ .homeLine .primary,.homeLine select {flex-basis:100%;width:100%}
+ .homeBox li {grid-template-columns:1fr;gap:4px}
+ .homeIntro>span {display:none}
+}
+@media print {
+ .simple header,.simple .homeIntro,.simple .homeLine,.simple .homeReport button,.simple #content>.homeBox,.simple #toast {display:none}
+ .simple #workspace,.simple .homeBox {padding:0;box-shadow:none;border:0}
+ .simple details {display:block}
+ .simple details::details-content {content-visibility:visible}
+}
+.homeBox em {font-style:normal;font-size:12px;padding:2px 8px;border-radius:999px;background:#eef4ff;color:var(--brand)}
+.homeBox small {color:#6b7890;font-size:12px}
+.homeBox .step {padding:0;min-height:0;text-align:left;white-space:normal}
+.homeMore {text-align:center}
+@media print {
+ .simple .homeBox .noPrint,.simple .homeMore,.simple .homeBox button[data-do=assessDismiss] {display:none}
+ .simple .homeBox .step {color:inherit;border:0;background:none}
+}

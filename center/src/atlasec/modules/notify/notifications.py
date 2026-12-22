@@ -497,6 +497,108 @@ def _route_for(db, sup, e):
     return route
 
 
+_RULE_LABELS = {
+    "cve-probe": "CVE 探测",
+    "cve-combo": "CVE 组合检查",
+    "layer-combo": "分层组合检查",
+    "boundary-cross": "边界组合检查",
+    "cve-combo-deep": "深度组合检查",
+    "cve-combo-cross-deep": "深度边界组合检查",
+    "sbom-exposure": "组件漏洞",
+    "xff-real": "来源 IP 伪造",
+}
+_LIFECYCLE_LABELS = {
+    "first_seen": "首次发现",
+    "escalated": "风险升级",
+    "ongoing": "持续异常",
+    "relapse": "复发",
+    "recovered": "恢复",
+    "closed": "已关闭",
+}
+# These sources report candidates that a person still has to confirm.
+_REVIEW_SOURCES = ("cve-poc", "sbom-scan", "real-probe", "scan-alert", "inventory")
+_TIME_LINES = re.compile(r"\n(?:开始时间|结束时间|持续时间)：[^\n]*")
+
+
+def _stamp(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _elapsed(start, end):
+    """Length between two message timestamps as 2h 5m 0s, or an empty string."""
+    try:
+        gap = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+    except (TypeError, ValueError):
+        return ""
+    seconds = int(gap.total_seconds())
+    if seconds < 0:
+        return ""
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m {seconds}s"
+    return f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
+
+
+def _message(info, start, end, targets):
+    firing = info["status"] == "firing"
+    lifecycle = info["lifecycle"]
+    label = _LIFECYCLE_LABELS.get(lifecycle) or ("告警" if firing else "恢复")
+    mark = "❌" if firing else ("➖" if lifecycle == "closed" else "✅")
+    project = info["project"] + (f" / {info['env']}" if info["env"] else "")
+    lines = [
+        f"[{mark}] 告警通知",
+        f"项目：{project}",
+        f"监控类别：{label}  级别：{info['severity']}",
+        f"规则：{_RULE_LABELS.get(info['category'], info['category'])}",
+        f"描述：{info['summary']}",
+    ]
+    if info["note"]:
+        lines.append(("关闭说明：" if lifecycle == "closed" else "恢复说明：") + info["note"])
+    if start:
+        lines.append(f"开始时间：{start}")
+    if end:
+        lines.append(f"结束时间：{end}")
+    lasted = _elapsed(start, end or _stamp(now()))
+    # A first alert has not lasted yet, so only repeats and recoveries say how long.
+    if lasted and (not firing or "m" in lasted):
+        lines.append(f"持续时间：{lasted}")
+    if firing:
+        lines += ["", "请及时复核" if info["source"] in _REVIEW_SOURCES else "请及时修复"]
+    lines.append("")
+    if info["report_link"]:
+        lines.append(f"报告链接：{info['report_link']}")
+    if info["evidence_status"]:
+        lines.append(f"证据状态：{info['evidence_status']}")
+    lines.append(f"实例数：{len(targets)}")
+    return "\n".join(lines + targets)
+
+
+def _merge_pending(db, channel, live, info, start, end, targets, limit):
+    """Add targets to a waiting message about the same fault. True when merged."""
+    wanted = _TIME_LINES.sub("", _message(info, start, end, targets)).split("\n实例数：")[0]
+    for row in db.execute(
+        """SELECT id,body FROM outbox WHERE state='pending' AND tries=0 AND channel=?
+           AND live=? AND due>? ORDER BY id DESC LIMIT 50""",
+        (channel, live, now()),
+    ).fetchall():
+        head, found, tail = row["body"].partition("\n实例数：")
+        if not found or _TIME_LINES.sub("", head) != wanted:
+            continue
+        count, *known = tail.split("\n")
+        if count != str(len(known)):
+            continue  # one part of a long, split message
+        times = dict(re.findall(r"\n(开始时间|结束时间)：([^\n]*)", head))
+        first = min(filter(None, (start, times.get("开始时间"))), default="")
+        last = max(filter(None, (end, times.get("结束时间"))), default="")
+        body = _message(info, first, last, known + [t for t in targets if t not in known])
+        if len(body) > limit:
+            continue
+        db.execute("UPDATE outbox SET body=? WHERE id=?", (body, row["id"]))
+        return True
+    return False
+
+
 def enqueue(db, events):
     groups = defaultdict(list)
     sup = suppression_config(db)
@@ -507,13 +609,39 @@ def enqueue(db, events):
             "SELECT status,ts,summary,severity,route FROM events WHERE fingerprint=? ORDER BY id DESC LIMIT 1",
             (e["fingerprint"],),
         ).fetchone()
+        # The open episode: every firing record since the last recovery.
+        opened = db.execute(
+            """SELECT MIN(ts) AS since, MAX(route!='') AS pushed FROM events
+               WHERE fingerprint=? AND status='firing' AND id>COALESCE(
+                 (SELECT MAX(id) FROM events WHERE fingerprint=? AND status='resolved'),0)""",
+            (e["fingerprint"], e["fingerprint"]),
+        ).fetchone()
+        external = e["source"] == "alertmanager"
+        note = ""
+        shown = e["summary"]
+        if e["status"] == "resolved" and not external:
+            if opened["since"] is None and prev:
+                continue  # already closed
+            if opened["since"] is not None:
+                # Recovery keeps the level and description people saw in the alert.
+                e = dict(e, severity=prev["severity"])
+                shown, note = prev["summary"], e["summary"]
         route = _route_for(db, sup, e)
+        if e["status"] == "resolved":
+            if opened["since"] is not None:
+                if not opened["pushed"]:
+                    route = ""  # nobody was told, so there is nothing to call off
+            elif prev:
+                route = prev["route"]
+            elif not external:
+                route = ""
         if (
             prev
             and prev["status"] == e["status"]
             and prev["severity"] == e["severity"]
             and (e["source"] != "inventory" or prev["summary"] == e["summary"])
             and prev["route"] == route
+            and not e.get("changed")
         ):
             cooldown = repeat_sec
             if e["status"] == "firing" and sup["enabled"]:
@@ -536,72 +664,81 @@ def enqueue(db, events):
             dict(e, ts=now(), route=route),
         ).lastrowid
         if route:
+            start, end = e.get("start") or "", e.get("end") or ""
+            if not external:
+                since = opened["since"]
+                if not start and (since is not None or e["status"] == "firing"):
+                    start = _stamp(since if since is not None else now())
+                if not end and e["status"] == "resolved":
+                    end = _stamp(now())
             group = tuple(
-                e.get(k, "")
+                e.get(k) or ""
                 for k in (
+                    "source",
                     "project",
                     "category",
                     "env",
                     "severity",
                     "status",
-                    "summary",
-                    "start",
-                    "end",
                     "lifecycle",
                     "report_link",
                     "evidence_status",
                 )
-            )
-            groups[(group, route)].append((eid, e["target"]))
+            ) + (shown, note)
+            groups[(group, route)].append((eid, e["target"], start, end))
+    limit = max(200, min(4000, int(os.getenv("MESSAGE_LIMIT", "800"))))
+    live = int(os.getenv("ATLAS_LIVE") == "1")
     for (group, route), items in groups.items():
-        (
-            project,
-            category,
-            env,
-            severity,
-            status,
-            summary,
-            start,
-            end,
-            lifecycle,
-            report_link,
-            evidence_status,
-        ) = group
+        info = dict(
+            zip(
+                (
+                    "source",
+                    "project",
+                    "category",
+                    "env",
+                    "severity",
+                    "status",
+                    "lifecycle",
+                    "report_link",
+                    "evidence_status",
+                    "summary",
+                    "note",
+                ),
+                group,
+                strict=True,
+            )
+        )
         # Alert window: defer non-urgent pushes to the next active hour; critical
         # findings go out immediately (紧急修复).
-        if sup["urgent_bypass"] and severity == "critical":
+        if sup["urgent_bypass"] and info["severity"] == "critical":
             due = now()
         else:
             _, due = _window_due(sup)
-        label = {
-            "first_seen": "首次发现",
-            "escalated": "风险升级",
-            "ongoing": "持续异常",
-            "relapse": "复发",
-            "recovered": "恢复",
-        }.get(lifecycle or "") or ("告警" if status == "firing" else "恢复")
-        time_info = (f"\n开始时间：{start}" if start else "") + (
-            f"\n结束时间：{end}" if end else ""
-        )
-        msg = f"告警通知 · {label}\n项目：{project} / {env or '—'}\n分类：{category} · {severity}\n描述：{summary}{time_info}\n实例数：{len(items)}\n"
-        if report_link:
-            msg += f"\n报告链接：{report_link}"
-        if evidence_status:
-            msg += f"\n证据状态：{evidence_status}"
-        msg += "\n".join(target for _, target in items)
-        limit = max(200, min(4000, int(os.getenv("MESSAGE_LIMIT", "800"))))
-        while msg:
-            cut = (
-                len(msg)
-                if len(msg) <= limit
-                else msg.rfind("\n", 0, limit) + 1 or limit
-            )
-            chunk, msg = msg[:cut], msg[cut:]
-            for c in route.split(","):
+        # Health checks finish one by one. Wait briefly so that targets which fail
+        # or recover together share one message. Webhooks arrive already grouped.
+        wait = max(0, min(300, int(os.getenv("ALERT_GROUP_SECONDS", "30"))))
+        waiting = info["source"] == "atlas" and wait > 0
+        if waiting:
+            due = max(due, now() + wait)
+        targets = [item[1] for item in items]
+        start = min(filter(None, (item[2] for item in items)), default="")
+        end = max(filter(None, (item[3] for item in items)), default="")
+        text = _message(info, start, end, targets)
+        for c in route.split(","):
+            if waiting and _merge_pending(db, c, live, info, start, end, targets, limit):
+                continue
+            msg = text
+            while msg:
+                cut = (
+                    len(msg)
+                    if len(msg) <= limit
+                    else msg.rfind("\n", 0, limit) + 1 or limit
+                )
+                chunk, msg = msg[:cut], msg[cut:]
                 db.execute(
                     """INSERT INTO outbox(event_id,channel,body,state,tries,due,live)
                    VALUES(?,?,?,'pending',0,?,?)""",
-                    (items[0][0], c, chunk, due, int(os.getenv("ATLAS_LIVE") == "1")),
+                    (items[0][0], c, chunk, due, live),
                 )
 
 

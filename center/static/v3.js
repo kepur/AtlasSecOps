@@ -741,11 +741,11 @@ const v3Panels = {
 };
 // Related panels share a tab. v3State.tab may name any panel; its group opens.
 const v3Groups = [
-  ["access", "授权与任务", ["access", "campaign"], (d) => d.authorizations?.length],
-  ["cve", "复现与验证", ["cve", "replay", "lab"], (d) => d.cve?.count],
-  ["assess", "发现与边界", ["assess"], (d) => d.routes?.length],
-  ["release", "发布与配置", ["release", "ai", "notify"], (d) => d.releases?.length],
-  ["tools", "引擎注册表", ["tools"], (d) => d.tools?.length],
+  ["access", "tab.v3.access", ["access", "campaign"], (d) => d.authorizations?.length],
+  ["cve", "tab.v3.cve", ["cve", "replay", "lab"], (d) => d.cve?.count],
+  ["assess", "tab.v3.assess", ["assess"], (d) => d.routes?.length],
+  ["release", "tab.v3.release", ["release", "ai", "notify"], (d) => d.releases?.length],
+  ["tools", "tab.v3.tools", ["tools"], (d) => d.tools?.length],
 ];
 const v3Group = () => v3Groups.find(([, , list]) => list.includes(v3State.tab)) || v3Groups[0];
 function v3Body(d) {
@@ -759,7 +759,7 @@ function v3Body(d) {
     kpi("扫描引擎", d.registry?.tools ?? 0, "待核验或已降级 " + down + " 款", down ? "warn" : "", "v3Tab", "tools") +
     "</div>" +
     tabsBar(
-      v3Groups.map(([k, label, , count]) => [k, label, count(d) || null]),
+      v3Groups.map(([k, label, , count]) => [k, t(label), count(d) || null]),
       current,
       "v3Tab",
     ) +
@@ -771,7 +771,7 @@ function v3Body(d) {
   );
 }
 async function v3Page() {
-  titleActions(btn("交付与探测", "deliveryOpen", "probe"));
+  titleActions(btn(t("page.14"), "deliveryOpen", "probe"));
   mount($("#content"), "13", keep("v3Body", skeleton()));
   await fillFrom($("#v3Body"), "v3", () => api("v3/overview"), (d) => {
     v3State.overview = d;
@@ -1088,21 +1088,32 @@ async function v3Action(action, id) {
           dry_run: v.dry_run === "true",
           cve_ids: v3Lines(v.cve_ids),
         };
+        const summary = (res) =>
+          (res.dry_run ? "预览" : "导入") +
+          "完成：扫描 " +
+          res.scanned +
+          "，可翻译 " +
+          res.eligible_templates +
+          "，" +
+          (res.dry_run ? "可导入 " : "新增草稿 ") +
+          res.imported +
+          "，重复 " +
+          res.duplicates;
+        if (!content) {
+          // A template directory can hold thousands of files, so it always runs in the background.
+          const here = page;
+          return heavyStart("nuclei_import", payload, async (j) => {
+            const waiting = $("#heavyJob")?.dataset.id === String(j.id);
+            if (dlg.open && waiting) dlg.close();
+            if (page !== here || dlg.open) return toast(summary(j.result));
+            await v3LoadCveCoverage();
+            await v3Refresh(summary(j.result));
+          });
+        }
         const res = await api("cve-poc/import/nuclei", payload);
         dlg.close();
         await v3LoadCveCoverage();
-        await v3Refresh(
-          (res.dry_run ? "预览" : "导入") +
-            "完成：扫描 " +
-            res.scanned +
-            "，可翻译 " +
-            res.eligible_templates +
-            "，" +
-            (res.dry_run ? "可导入 " : "新增草稿 ") +
-            res.imported +
-            "，重复 " +
-            res.duplicates,
-        );
+        await v3Refresh(summary(res));
       },
     );
     return;

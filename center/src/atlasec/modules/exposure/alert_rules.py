@@ -6,6 +6,7 @@ These rules do not rewrite the report's penetration verdict.
 """
 
 import json
+import re
 
 from atlasec.core.db import audit, digest, get, put
 from atlasec.modules.assets.projects import InputError
@@ -93,15 +94,28 @@ def notify(db, kind, scan_id, project="", target=""):
     rule = rules.get(kind)
     if not rule or not rule.get("enabled") or not scan_id:
         return 0
-    fingerprint = digest(f"scan-alert/{kind}/{scan_id}")
-    prev = db.execute(
-        "SELECT status FROM events WHERE fingerprint=? ORDER BY id DESC LIMIT 1",
-        (fingerprint,),
-    ).fetchone()
-    if prev and prev["status"] == "firing":
+    # Every baseline scan repeats the same checks, so one target keeps one alert
+    # until it recovers. Other scans cover different payloads and stay separate.
+    repeats = kind == "baseline"
+    key = f"{kind}/{digest(f'{project}|{target}')}" if repeats else f"{kind}/{scan_id}"
+    # Scans that raised or repeated the alert since it was last closed.
+    earlier = []
+    for row in db.execute(
+        "SELECT status,summary FROM events WHERE fingerprint=? ORDER BY id DESC",
+        (digest(f"scan-alert/{key}"),),
+    ):
+        if row["status"] != "firing":
+            break
+        found = re.search(r"扫描 #(\d+)", row["summary"])
+        earlier.append(int(found[1]) if found else 0)
+    firing = bool(earlier)
+    if firing and (not repeats or int(scan_id) in earlier):
         return 0
-    hits = _hits(db, kind, int(scan_id), rule)
+    asset = {"project": project or "", "target": target or project or "—", "env": ""}
+    hits = _hits(db, kind, int(scan_id), rule, 2000 if repeats else 50)
     if not hits:
+        if firing:
+            _recover(db, kind, int(scan_id), earlier, rule, asset, key)
         return 0
     sample = hits[0]
     label = {"baseline": "基础检查", "cve_global": "CVE全量", "whitehat": "白帽交叉", "combo": "白帽交叉"}.get(kind, "扫描")
@@ -115,11 +129,60 @@ def notify(db, kind, scan_id, project="", target=""):
         f"{label}扫描 #{scan_id} 有 {len(hits)} 条满足「{desc}」，"
         f"例如 {sample['method']} {sample['path']} → {sample['status']}{extra}"
     )
-    asset = {"project": project or "", "target": target or project or "—", "env": ""}
-    ev = event(asset, "请求告警", summary[:500], f"{kind}/{scan_id}", "firing", "scan-alert")
+    # A newly matching path is news even while the alert is still open.
+    fresh = []
+    known, kept = _known(db, kind, earlier, rule)
+    if kept:
+        fresh = sorted(_paths(hits) - known)
+        if fresh:
+            names = "、".join(" ".join(item) for item in fresh[:5])
+            summary += f"；新增 {len(fresh)} 个：{names}"
+    ev = event(asset, "请求告警", summary[:500], key, "firing", "scan-alert")
     ev["severity"] = "high"
+    ev["changed"] = bool(fresh)
     enqueue(db, [ev])
     return len(hits)
+
+
+def _paths(records):
+    return {(item["method"], item["path"]) for item in records}
+
+
+def _known(db, kind, scans, rule):
+    """Paths that matched during the open alert, and how many of its scans are kept."""
+    paths, kept = set(), 0
+    for number in scans:
+        if _count_requests(db, kind, number):
+            kept += 1
+            paths |= _paths(_hits(db, kind, number, rule, 2000))
+    return paths, kept
+
+
+def _recover(db, kind, scan_id, earlier, rule, asset, key):
+    """Close an open alert only when the paths that raised it answered again."""
+    answered, silent = set(), set()
+    for row in db.execute(
+        "SELECT method,path,status FROM scan_requests WHERE kind=? AND scan_id=? LIMIT 2000",
+        (kind, scan_id),
+    ):
+        (answered if isinstance(row["status"], int) and row["status"] else silent).add(
+            (row["method"], row["path"])
+        )
+    answered -= silent
+    known, kept = _known(db, kind, earlier, rule)
+    if kept < len(earlier) and (silent or not answered):
+        return  # some earlier records are gone, so require a complete scan
+    if kept:
+        if not known and kept == len(earlier):
+            ev = event(asset, "请求告警", "告警条件已调整，原记录不再满足", key, "resolved", "scan-alert")
+            enqueue(db, [dict(ev, lifecycle="closed")])
+            return
+        if not known <= answered:
+            return
+    enqueue(
+        db,
+        [event(asset, "请求告警", f"扫描 #{scan_id} 复查，原请求已不再满足告警条件", key, "resolved", "scan-alert")],
+    )
 
 
 def recent_runs(db, project, limit=40):
@@ -268,7 +331,7 @@ def _request_counts(db, kind, ids):
     return {row["scan_id"]: row["n"] for row in found}
 
 
-def _hits(db, kind, scan_id, rule):
+def _hits(db, kind, scan_id, rule, cap=50):
     found = db.execute(
         """SELECT method,path,status,ms,level,detail FROM scan_requests
            WHERE kind=? AND scan_id=? LIMIT 2000""",
@@ -286,7 +349,7 @@ def _hits(db, kind, scan_id, rule):
         }
         if _matches(record, rule):
             hits.append(record)
-            if len(hits) >= 50:
+            if len(hits) >= cap:
                 break
     return hits
 
@@ -477,13 +540,16 @@ def _resolve(db, rows):
         enqueue(
             db,
             [
-                event(
-                    {"project": row.get("project", ""), "target": row.get("target") or "—", "env": ""},
-                    "暴露面基线",
-                    "选定的基线扫描记录已清除",
-                    f"baseline/{row['asset_id']}",
-                    "resolved",
-                    "baseline",
+                dict(
+                    event(
+                        {"project": row.get("project", ""), "target": row.get("target") or "—", "env": ""},
+                        "暴露面基线",
+                        "选定的基线扫描记录已清除，不代表问题已修复",
+                        f"baseline/{row['asset_id']}",
+                        "resolved",
+                        "baseline",
+                    ),
+                    lifecycle="closed",
                 )
             ],
         )

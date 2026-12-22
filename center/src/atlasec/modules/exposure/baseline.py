@@ -10,6 +10,7 @@ import ssl
 import time
 from urllib.parse import urlsplit
 
+from atlasec import VERSION
 from atlasec.core import probe_identity
 import atlasec.modules.cdn_xff.catalog as cdn_nodes
 import atlasec.modules.cdn_xff.pools as cdn_pools
@@ -228,7 +229,7 @@ class ScanObserver(Observer):
     def __init__(self, scan):
         super().__init__()
         self.scan = scan
-        self.progress.update(queued=scan.get("ts", 0), started=now())
+        self.progress.update(queued=scan.get("ts", 0), started=now(), version=VERSION)
 
     def save(self, closing=False):
         count = {level: sum(f["level"] == level for f in self.findings) for level in ("pass", "warn", "fail")}
@@ -1032,13 +1033,16 @@ def clear_history(db, actor: str, project: str = "", asset_id: str = "") -> dict
         enqueue(
             db,
             [
-                event(
-                    {"project": row["project"], "target": row["target"], "env": ""},
-                    "暴露面基线",
-                    "历史基线扫描记录已清除",
-                    f"baseline/{row['asset_id']}",
-                    "resolved",
-                    "baseline",
+                dict(
+                    event(
+                        {"project": row["project"], "target": row["target"], "env": ""},
+                        "暴露面基线",
+                        "历史基线扫描记录已清除，不代表问题已修复",
+                        f"baseline/{row['asset_id']}",
+                        "resolved",
+                        "baseline",
+                    ),
+                    lifecycle="closed",
                 )
             ],
         )
@@ -1245,7 +1249,8 @@ def finish(db, scan: dict, result: dict):
         )
         ev["severity"] = "critical"
         enqueue(db, [ev])
-    elif result["state"] == "done":
+    elif result["state"] == "done" and scan.get("layer", "all") == "all":
+        # A single-layer scan cannot show that findings of other layers are gone.
         _, assets = config(db)
         asset = assets.get(scan["asset_id"], {"project": scan["project"], "target": scan["target"]})
         prev = db.execute(

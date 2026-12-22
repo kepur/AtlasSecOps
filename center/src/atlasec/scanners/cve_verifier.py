@@ -162,8 +162,12 @@ def load_cve(cve_id):
     }
 
 
-def verification_plan(cve_id, db, authorization_id, target, mode="detect"):
-    """Plan an L2 detect or L3 lab PoC; never sends requests by itself."""
+def verification_plan(cve_id, db, authorization_id, target, mode="detect", waiver=False):
+    """Plan an L2 detect or L3 lab PoC; never sends requests by itself.
+
+    ``waiver``（一键复合）passes the gate decision without a ledger/L3 approval;
+    payload safety checks (no_safe_verification, payload availability) still apply.
+    """
     item = load_cve(cve_id)
     meta = item["meta"]
     verification = meta.get("verification") or item["probe"].get("verification") or {}
@@ -189,7 +193,17 @@ def verification_plan(cve_id, db, authorization_id, target, mode="detect"):
             }
     else:
         raise ValueError("verification mode 只能是 detect 或 poc")
-    decision = security.authorize_action(db, authorization_id, target, action, gate=gate)
+    if waiver:
+        decision = {
+            "allowed": True,
+            "gate": gate,
+            "action": action,
+            "reason": "composite_waiver",
+            "authorization_id": authorization_id,
+            "target": target,
+        }
+    else:
+        decision = security.authorize_action(db, authorization_id, target, action, gate=gate)
     reasons = [] if decision["allowed"] else [decision["reason"]]
     try:
         from atlasec.cve_poc.payloads import catalog as payload_catalog

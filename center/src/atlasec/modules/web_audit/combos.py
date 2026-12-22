@@ -15,15 +15,19 @@ runs, so the same stop / cooldown / rate-limit guarantees apply.
 
 from __future__ import annotations
 
+import json
+
 import atlasec.modules.cdn_xff.catalog as cdn_nodes
+from atlasec.modules.cdn_xff import boundary as boundary_variants
 import atlasec.modules.web_audit.lab as lab
 import atlasec.scanners.importer as findings_queue
 from atlasec.core import security
 from atlasec.core.db import audit, config, database, dump, now
 from atlasec.modules.assets import projects
 from atlasec.modules.assets.projects import InputError
-from atlasec.modules.web_audit import chain_engine
-from atlasec.cve_poc.payloads import CVE_PROFILES
+from atlasec.modules.web_audit import chain_engine, cross, identity_cross
+from atlasec.scanners import cve_probe
+from atlasec.cve_poc.payloads import CVE_PROFILES, catalog as payload_catalog
 
 # --- catalog -------------------------------------------------------------
 
@@ -63,6 +67,9 @@ STEP_LABEL = {
     "ip_spoof": "IP / XFF 伪造",
     "uri_ip": "URI IP 伪造",
     "cdn_host": "CDN 节点 Host 边界",
+    "boundary": "边界变体（Host / CDN 节点 / 内网 XFF）",
+    "cve": "CVE 检测载荷",
+    "identity": "主动双身份越权差分（边界变体上）",
 }
 
 # Layered deep-scan combos, aligned to the 4-layer taxonomy. Each is one click.
@@ -103,6 +110,29 @@ LAYER_COMBOS = {
     },
 }
 
+# Boundary × payload cross-scan (phase 1). Baseline gate → boundary discovery
+# (vhost dictionary / CDN node binding / internal XFF segments) → only variants
+# judged a bypass get the injection payload replay on the SAME request.
+CROSS_COMBOS = {
+    "boundary": {
+        "name": "边界 × 载荷交叉 · Host 字典 / CDN 节点 / 内网 XFF",
+        "description": (
+            "先探出 403/WAF 边界并生成主机头字典、CDN 节点绑定与内网段 XFF 变体，"
+            "仅对绕过成功的变体在同一请求上升级注入/CVE 只读检测载荷；"
+            "可选对绕过变体做低/高双身份主动越权差分。命中仅入复核队列"
+        ),
+        "steps": [
+            {"type": "sqli", "parameter": "id"},
+            {"type": "xss", "parameter": "q"},
+            {"type": "ssti", "parameter": "template"},
+            {"type": "lfi", "parameter": "file"},
+            {"type": "cmdi", "parameter": "cmd"},
+        ],
+    }
+}
+CROSS_CVE_MAX_IDS = 2
+CROSS_CVE_MAX_VARIANTS = 2
+
 
 def _cve_combo(combo_id):
     profile = CVE_PROFILES.get(combo_id)
@@ -131,8 +161,28 @@ def _layer_combo(layer):
     }
 
 
+def _cross_combo(combo_id):
+    combo = CROSS_COMBOS.get(combo_id)
+    if not combo:
+        return None
+    return {
+        "id": combo_id,
+        "kind": "cross",
+        "name": combo["name"],
+        "description": combo["description"],
+        "steps": list(combo.get("steps") or []),
+    }
+
+
 def resolve_combo(kind, combo_id):
-    combo = _cve_combo(combo_id) if kind == "cve" else _layer_combo(combo_id)
+    if kind == "cve":
+        combo = _cve_combo(combo_id)
+    elif kind == "layer":
+        combo = _layer_combo(combo_id)
+    elif kind == "cross":
+        combo = _cross_combo(combo_id)
+    else:
+        combo = None
     if not combo:
         raise InputError("组合不存在")
     return combo
@@ -156,7 +206,13 @@ def catalog():
     for key in LAYER_COMBOS:
         combo = _layer_combo(key)
         layer.append({"id": combo["id"], "layer": combo["layer"], "name": combo["name"], "description": combo["description"], "steps": steps_of(combo)})
-    return {"cve": cve, "layers": layer}
+    cross_items = []
+    for key in CROSS_COMBOS:
+        combo = _cross_combo(key)
+        cross_items.append(
+            {"id": combo["id"], "name": combo["name"], "description": combo["description"], "steps": steps_of(combo)}
+        )
+    return {"cve": cve, "layers": layer, "cross": cross_items}
 
 
 # --- asset / authorization resolution ------------------------------------
@@ -215,12 +271,19 @@ def _ephemeral_profile(combo, asset, asset_id):
 def submit(db, actor, b):
     if not isinstance(b, dict):
         raise InputError("请求格式无效")
-    extra = set(b) - {"kind", "combo_id", "asset_id", "authorization_id", "confirmed"}
+    extra = set(b) - {
+        "kind", "combo_id", "asset_id", "authorization_id", "confirmed",
+        "cve_ids", "identity_test",
+    }
     if extra or b.get("confirmed") is not True:
         raise InputError("请确认仅在已获授权范围内执行组合扫描")
     kind = b.get("kind")
-    if kind not in ("cve", "layer"):
+    if kind not in ("cve", "layer", "cross"):
         raise InputError("未知组合类型")
+    if kind != "cross" and "cve_ids" in b:
+        raise InputError("仅边界交叉扫描支持 cve_ids")
+    if kind != "cross" and b.get("identity_test") not in (None, {}, []):
+        raise InputError("仅边界交叉扫描支持 identity_test")
     combo = resolve_combo(kind, str(b.get("combo_id") or ""))
     asset_id = str(b.get("asset_id") or "")
     asset = _asset(db, asset_id)
@@ -233,7 +296,38 @@ def submit(db, actor, b):
     if not decision["allowed"]:
         raise InputError(f"授权门禁拒绝组合扫描：{decision['reason']}")
     profile = _ephemeral_profile(combo, asset, asset_id)
-    planned = lab._planned(profile, "input") + (lab._planned(profile, "ip") if profile["ip"]["enabled"] else 0)
+    cve_ids = ""
+    identity_cfg = ""
+    if kind == "cross":
+        raw_ids = b.get("cve_ids") or []
+        if not isinstance(raw_ids, list) or len(raw_ids) > CROSS_CVE_MAX_IDS:
+            raise InputError(f"交叉 CVE 载荷最多 {CROSS_CVE_MAX_IDS} 个")
+        cleaned_ids = []
+        for cve in raw_ids:
+            cve = str(cve or "").strip()
+            if cve in cleaned_ids:
+                continue
+            if not cve.startswith("CVE-") or len(cve) > 40:
+                raise InputError("CVE 编号无效")
+            try:
+                approved = payload_catalog.payloads_for_cve(cve, approved_only=True)
+            except Exception:  # noqa: BLE001
+                approved = []
+            if not approved:
+                raise InputError(f"{cve} 没有已核准的只读检测载荷")
+            cleaned_ids.append(cve)
+        cve_ids = ",".join(cleaned_ids)
+        try:
+            validated_identity = identity_cross.validate_config(b.get("identity_test"))
+        except identity_cross.IdentityConfigError as exc:
+            raise InputError(f"双身份配置无效：{exc}") from exc
+        identity_cfg = dump(validated_identity) if validated_identity else ""
+        db_nodes = cdn_nodes.active_for_profile(db, asset.get("project", ""))
+        planned = cross.plan_cross(
+            profile, db_nodes, identity_config=validated_identity
+        )
+    else:
+        planned = lab._planned(profile, "input") + (lab._planned(profile, "ip") if profile["ip"]["enabled"] else 0)
     if planned < 1 or planned > lab.MAX_PLANNED:
         raise InputError("组合扫描请求数量超出上限")
     if db.execute(
@@ -241,14 +335,20 @@ def submit(db, actor, b):
         (now() - 30,),
     ).fetchone():
         raise InputError("已有组合扫描任务或尚在 30 秒冷却期")
-    return _insert_combo_run(db, actor, kind, combo, asset_id, asset, authorization_id, planned)
+    return _insert_combo_run(
+        db, actor, kind, combo, asset_id, asset, authorization_id,
+        planned, cve_ids, identity_cfg,
+    )
 
 
-def _insert_combo_run(db, actor, kind, combo, asset_id, asset, authorization_id, planned):
+def _insert_combo_run(
+    db, actor, kind, combo, asset_id, asset, authorization_id, planned,
+    cve_ids="", identity_cfg="",
+):
     run_id = db.execute(
         """INSERT INTO combo_runs(ts,actor,kind,combo_id,title,asset_id,project,target,
-           authorization_id,gate,state,summary,planned,sent)
-           VALUES(?,?,?,?,?,?,?,?,?,?,'queued','等待调度执行',?,0)""",
+           authorization_id,gate,state,summary,planned,sent,cve_ids,identity_cfg)
+           VALUES(?,?,?,?,?,?,?,?,?,?,'queued','等待调度执行',?,0,?,?)""",
         (
             now(),
             actor,
@@ -261,6 +361,8 @@ def _insert_combo_run(db, actor, kind, combo, asset_id, asset, authorization_id,
             authorization_id,
             "L2",
             planned,
+            cve_ids,
+            identity_cfg,
         ),
     ).lastrowid
     audit(db, actor, f"提交一键组合扫描 #{run_id} · {combo['name']} · {asset['target']}")
@@ -296,9 +398,9 @@ def start_whitehat(db, actor, b):
         raise InputError("项目下没有已授权且已启用的 https 域名")
     queued = []
     for asset_id, asset in chosen:
+        authorization_id = _auto_authorization(db, project, asset["target"])
         for layer in LAYER_COMBOS:
             combo = resolve_combo("layer", layer)
-            authorization_id = _auto_authorization(db, project, asset["target"])
             if not authorization_id:
                 continue
             decision = security.authorize_action(db, authorization_id, asset["target"], "active_safe", gate="L2")
@@ -310,6 +412,24 @@ def start_whitehat(db, actor, b):
                 continue
             row = _insert_combo_run(db, actor, "layer", combo, asset_id, asset, authorization_id, planned)
             queued.append(row)
+        # Whitehat one-click must also include the boundary × payload cross track:
+        # Host dictionary / CDN node binding / internal-segment XFF variants,
+        # upgrading injection payloads only on variants that proved a bypass.
+        if authorization_id:
+            decision = security.authorize_action(
+                db, authorization_id, asset["target"], "active_safe", gate="L2"
+            )
+            if decision["allowed"]:
+                cross_combo = resolve_combo("cross", "boundary")
+                profile = _ephemeral_profile(cross_combo, asset, asset_id)
+                db_nodes = cdn_nodes.active_for_profile(db, project)
+                planned = cross.plan_cross(profile, db_nodes)
+                if 1 <= planned <= lab.MAX_PLANNED:
+                    row = _insert_combo_run(
+                        db, actor, "cross", cross_combo, asset_id, asset,
+                        authorization_id, planned,
+                    )
+                    queued.append(row)
     if not queued:
         raise InputError("白帽交叉没有可执行的组合，请先确认项目授权")
     return {"project": project, "queued": len(queued), "runs": queued}
@@ -408,6 +528,244 @@ def _synth_chain(combo):
     }
 
 
+_BOUNDARY_TECHNIQUES = {
+    "boundary_vhost",
+    "boundary_xff_internal",
+    "boundary_node",
+    "boundary_node_xff",
+}
+
+
+def _steps_from_findings(combo, findings):
+    steps_out = []
+    for idx, step in enumerate(combo["steps"], 1):
+        step_type = step.get("type", "")
+        step_state, hits = _step_state(step_type, findings)
+        steps_out.append(
+            {
+                "ref": f"{step_type}:{idx}",
+                "type": step_type,
+                "label": STEP_LABEL.get(step_type, step_type),
+                "parameter": step.get("parameter", STEP_PARAM.get(step_type, "")),
+                "state": step_state,
+                "evidence": [h.get("evidence", "") for h in hits][:3],
+            }
+        )
+    return steps_out
+
+
+def _run_cross(task, run_id, combo, prober, profile, db_nodes):
+    """Boundary × payload cross: discover bypass, then upgrade payload on SAME request."""
+    cve_ids = [c for c in str(task.get("cve_ids") or "").split(",") if c]
+    identity_config = None
+    identity_cfg_raw = str(task.get("identity_cfg") or "").strip()
+    if identity_cfg_raw:
+        try:
+            identity_config = json.loads(identity_cfg_raw)
+        except (TypeError, ValueError):
+            identity_config = None
+    xres = cross.execute_cross(
+        prober, profile, db_nodes, identity_config=identity_config
+    )
+    findings = list(xres["findings"])
+    boundary = xres["boundary"]
+    bypass = boundary.get("bypass_variants") or []
+    identity = xres.get("identity") or {
+        "state": "not_tested", "results": [], "candidates": [], "checked": 0
+    }
+    identity_candidates = list(identity.get("candidates") or [])
+    cve_attempts = []
+    cve_hits = {}
+    for variant in bypass[:CROSS_CVE_MAX_VARIANTS]:
+        for cve in cve_ids[:CROSS_CVE_MAX_IDS]:
+            attempt = {
+                "cve": cve,
+                "variant": variant.get("label", ""),
+                "state": "not_observed",
+                "observed": 0,
+            }
+            try:
+                with database(True) as db:
+                    cres = cve_probe.execute(
+                        db,
+                        task.get("actor") or "atlas-combo",
+                        {
+                            "confirm": True,
+                            "mode": "detect",
+                            "cve_id": cve,
+                            "target": profile["target"],
+                            "authorization_id": task["authorization_id"],
+                            "project": task.get("project", ""),
+                            "asset_id": task["asset_id"],
+                            "max_requests": 10,
+                            "boundary": boundary_variants.to_cve_boundary(variant),
+                            "log_kind": "combo",
+                            "log_scan_id": run_id,
+                            "log_combo": {
+                                "name": combo["name"],
+                                "steps": "边界变体 " + variant.get("label", ""),
+                                "cve_ids": [cve],
+                            },
+                        },
+                    )
+                attempt["state"] = str(cres.get("state") or "not_observed")
+                attempt["observed"] = int(cres.get("observed") or 0)
+                attempt["run_id"] = cres.get("run_id")
+                if attempt["observed"] > 0:
+                    cve_hits.setdefault(cve, []).append(variant.get("label", ""))
+                    findings.append(
+                        {
+                            "seq": 0,
+                            "category": "边界 × CVE 只读检测",
+                            "item": f"{cve} · {variant.get('label', '')}"[:120],
+                            "state": "risk",
+                            "evidence": (
+                                f"边界绕过变体上 {cve} 已核准只读检测载荷命中 "
+                                f"{attempt['observed']} 项签名（run #{attempt['run_id']}），待人工复核"
+                            )[:300],
+                            "technique": "cross_cve",
+                            "cross": True,
+                            "variant": variant.get("label", ""),
+                            "boundary_kind": variant.get("kind", ""),
+                            "bypass": True,
+                        }
+                    )
+            except cve_probe.ProbeError as exc:
+                attempt["state"] = "error"
+                attempt["error"] = str(exc)[:120]
+            except Exception:  # noqa: BLE001 - one CVE variant must not abort the run
+                attempt["state"] = "error"
+            cve_attempts.append(attempt)
+
+    steps_out = [
+        {
+            "ref": "boundary:1",
+            "type": "boundary",
+            "label": STEP_LABEL["boundary"],
+            "parameter": f"边界变体 {max(0, int(boundary.get('checked') or 1) - 1)} 个",
+            "state": "observed" if bypass else "not_reproduced",
+            "evidence": [
+                v.get("label", "") for v in bypass[:4]
+            ],
+            "bypass_count": len(bypass),
+        }
+    ]
+    for idx, step in enumerate(combo["steps"], 1):
+        step_type = step.get("type", "")
+        ref = f"{step_type}:{idx}"
+        if bypass:
+            step_state, hits = _step_state(step_type, findings)
+        else:
+            step_state, hits = "not_tested", []
+        steps_out.append(
+            {
+                "ref": ref,
+                "type": step_type,
+                "label": STEP_LABEL.get(step_type, step_type),
+                "parameter": step.get("parameter", STEP_PARAM.get(step_type, "")),
+                "state": step_state,
+                "evidence": [h.get("evidence", "") for h in hits][:3],
+            }
+        )
+    for idx, cve in enumerate(cve_ids[:CROSS_CVE_MAX_IDS], 1):
+        hits = cve_hits.get(cve, [])
+        steps_out.append(
+            {
+                "ref": f"cve:{idx}",
+                "type": "cve",
+                "label": f"CVE {cve}",
+                "parameter": "已核准只读检测载荷",
+                "state": (
+                    "observed"
+                    if hits
+                    else ("not_reproduced" if bypass else "not_tested")
+                ),
+                "evidence": hits[:3],
+            }
+        )
+    if identity_config is not None:
+        if identity_candidates:
+            identity_state = "observed"
+        elif bypass and identity.get("state") in ("not_reproduced", "observed"):
+            identity_state = "not_reproduced"
+        else:
+            identity_state = "not_tested"
+        identity_evidence = [
+            item.get("statement", "") for item in identity_candidates[:3]
+        ] or ([str(identity.get("reason") or "")] if identity.get("reason") else [])
+        steps_out.append(
+            {
+                "ref": "identity:1",
+                "type": "identity",
+                "label": STEP_LABEL["identity"],
+                "parameter": (
+                    f"{identity.get('resources', 0)} 个资源 · "
+                    f"{identity.get('variants', 0)} 个绕过变体"
+                ),
+                "state": identity_state,
+                "evidence": [e for e in identity_evidence if e][:3],
+                "candidate_count": len(identity_candidates),
+            }
+        )
+    payload_hits = [
+        f
+        for f in findings
+        if f.get("state") == "risk"
+        and f.get("technique") not in _BOUNDARY_TECHNIQUES
+        and f.get("technique") != "cross_identity"
+    ]
+    impact_hits = bool(payload_hits or identity_candidates)
+    chain = {
+        "id": f"cross:{combo['id']}",
+        "title": combo["name"],
+        "steps": [
+            {"ref": "boundary:1", "kind": "boundary"},
+            {"ref": "payload:1", "kind": "payload"},
+        ],
+        "evaluation": {"mode": "assessment"},
+    }
+    step_states = {
+        "boundary:1": {
+            "state": "observed" if bypass else "not_reproduced",
+            "evidence_refs": [f"combo:{run_id}:boundary"] if bypass else [],
+            "note": "、".join(v.get("label", "") for v in bypass[:3]),
+        },
+        "payload:1": {
+            "state": (
+                "observed" if impact_hits else ("not_reproduced" if bypass else "not_tested")
+            ),
+            "evidence_refs": [f"combo:{run_id}:payload"] if impact_hits else [],
+            "note": (
+                f"绕过变体上载荷命中候选 {len(payload_hits)} 项 · "
+                f"双身份越权候选 {len(identity_candidates)} 项"
+            ),
+        },
+    }
+    evaluation = chain_engine.evaluate_chain(chain, step_states)
+    result = {
+        "combo": {
+            "id": combo["id"],
+            "kind": combo["kind"],
+            "name": combo["name"],
+            "description": combo["description"],
+        },
+        "steps": steps_out,
+        "conclusion": evaluation["conclusion"],
+        "statement": evaluation["statement"],
+        "reachable_candidate": evaluation["reachable_candidate"],
+        "graph": chain_engine.graph(chain, evaluation),
+        "needs_review": True,
+        "boundary": boundary,
+        "variant_runs": xres["variant_runs"],
+        "promoted_variants": [v.get("label", "") for v in bypass],
+        "cve_ids": cve_ids[:CROSS_CVE_MAX_IDS],
+        "cve_attempts": cve_attempts,
+        "cve_hit_variants": cve_hits,
+        "identity": identity,
+    }
+    return findings, result, evaluation["conclusion"]
+
+
 def execute(task):
     """Worker entry point: run the combo, funnel candidates, evaluate reachability."""
     run_id = task["id"]
@@ -422,6 +780,10 @@ def execute(task):
             combo = resolve_combo(task["kind"], task["combo_id"])
             profile = _ephemeral_profile(combo, asset, task["asset_id"])
             db_nodes = cdn_nodes.active_for_profile(db, profile["project"])
+            if task["kind"] == "cross":
+                db_nodes = cross.official_edge_nodes(
+                    db, profile["target"], task.get("asset_id", ""), limit=2
+                ) + list(db_nodes)
             decision = security.authorize_action(
                 db, task["authorization_id"], profile["target"], "active_safe", gate="L2"
             )
@@ -479,45 +841,37 @@ def execute(task):
         prober = lab.Prober(profile, before=before)
         prober.observer = observe
         prober.login()
-        input_result = lab.probe_input(prober, profile)
-        findings = list(input_result["findings"])
-        if profile["ip"]["enabled"]:
-            ip_result = lab.probe_ip(prober, profile, db_nodes=db_nodes)
-            findings += list(ip_result["findings"])
-
-        steps_out = []
-        for idx, step in enumerate(combo["steps"], 1):
-            step_type = step.get("type", "")
-            step_state, hits = _step_state(step_type, findings)
-            steps_out.append(
-                {
-                    "ref": f"{step_type}:{idx}",
-                    "type": step_type,
-                    "label": STEP_LABEL.get(step_type, step_type),
-                    "parameter": step.get("parameter", STEP_PARAM.get(step_type, "")),
-                    "state": step_state,
-                    "evidence": [h.get("evidence", "") for h in hits][:3],
-                }
+        if task["kind"] == "cross":
+            findings, result, conclusion = _run_cross(
+                task, run_id, combo, prober, profile, db_nodes
             )
-        chain = _synth_chain(combo)
-        step_states = {
-            s["ref"]: {
-                "state": s["state"],
-                "evidence_refs": [f"combo:{run_id}:{s['ref']}"] if s["state"] == "observed" else [],
+            steps_out = result.get("steps", [])
+        else:
+            input_result = lab.probe_input(prober, profile)
+            findings = list(input_result["findings"])
+            if profile["ip"]["enabled"]:
+                ip_result = lab.probe_ip(prober, profile, db_nodes=db_nodes)
+                findings += list(ip_result["findings"])
+            steps_out = _steps_from_findings(combo, findings)
+            chain = _synth_chain(combo)
+            step_states = {
+                s["ref"]: {
+                    "state": s["state"],
+                    "evidence_refs": [f"combo:{run_id}:{s['ref']}"] if s["state"] == "observed" else [],
+                }
+                for s in steps_out
             }
-            for s in steps_out
-        }
-        evaluation = chain_engine.evaluate_chain(chain, step_states)
-        conclusion = evaluation["conclusion"]
-        result = {
-            "combo": {"id": combo["id"], "kind": combo["kind"], "name": combo["name"], "description": combo["description"]},
-            "steps": steps_out,
-            "conclusion": conclusion,
-            "statement": evaluation["statement"],
-            "reachable_candidate": evaluation["reachable_candidate"],
-            "graph": chain_engine.graph(chain, evaluation),
-            "needs_review": True,
-        }
+            evaluation = chain_engine.evaluate_chain(chain, step_states)
+            conclusion = evaluation["conclusion"]
+            result = {
+                "combo": {"id": combo["id"], "kind": combo["kind"], "name": combo["name"], "description": combo["description"]},
+                "steps": steps_out,
+                "conclusion": conclusion,
+                "statement": evaluation["statement"],
+                "reachable_candidate": evaluation["reachable_candidate"],
+                "graph": chain_engine.graph(chain, evaluation),
+                "needs_review": True,
+            }
     except lab.ProbeStop as exc:
         reason, state = str(exc), "stopped"
     except InputError as exc:
@@ -581,12 +935,17 @@ def execute(task):
         if state == "done" and (risk or observed):
             from atlasec.modules.notify import notifications
 
+            alert_category = {
+                "cve": "cve-combo",
+                "layer": "layer-combo",
+                "cross": "boundary-cross",
+            }.get(task.get("kind"), "layer-combo")
             notifications.alert_candidate(
                 db,
                 source="cve-poc",
                 project=task.get("project", ""),
                 target=task.get("target", ""),
-                category="cve-combo" if task.get("kind") == "cve" else "layer-combo",
+                category=alert_category,
                 fingerprint=f"combo:{task['asset_id']}:{task['combo_id']}",
                 summary=(
                     f"一键组合「{task.get('title', '')}」可达候选命中"
