@@ -504,8 +504,33 @@ class SecurityTests(unittest.TestCase):
         cdn_items = {f["item"]: f for f in cdn_rep["findings"]}
         self.assertEqual(cdn_items["CDN 边缘响应识别"]["level"], "pass")
         self.assertIn("Cloudflare", cdn_items["CDN 边缘响应识别"]["actual"])
-        self.assertEqual(cdn_items["CORS 策略 (ACAO / ACAC)"]["level"], "fail")
+        # 通配符 ACAO:* + credentials 属配置异常而非可利用漏洞（浏览器拦截带凭据的通配响应），仅 warn。
+        self.assertEqual(cdn_items["CORS 策略 (ACAO / ACAC)"]["level"], "warn")
+        # 服务端固定回 ACAO:*，不回显探测 Origin，反射探测不应产生误报。
+        self.assertFalse(any("动态 Origin 反射" in k for k in cdn_items))
         self.assertEqual(cdn_items["Set-Cookie 安全属性"]["level"], "warn")
+
+        # 动态反射任意 Origin + 携带凭据：这才是真正可利用的高危 CORS，应定级 fail。
+        def reflect_req(_addr, _host, _netloc, _scheme, _port, method, path, _extra=None):
+            origin = (_extra or {}).get("Origin", "")
+            if path == "/":
+                hdrs = {"content-type": "text/html"}
+                if origin:  # 把请求 Origin 原样回显，模拟不安全的动态反射配置
+                    hdrs["access-control-allow-origin"] = origin
+                    hdrs["access-control-allow-credentials"] = "true"
+                return 200, hdrs, "<html>ok</html>", "TLSv1.3"
+            return 404, {"content-type": "text/plain"}, "not found", ""
+
+        with (
+            patch.object(baseline_audit, "_resolve_public", return_value=(2, 1, 6, "", ("93.184.216.34", 443))),
+            patch.object(baseline_audit, "_single_request", side_effect=reflect_req),
+        ):
+            reflect_rep = baseline_audit.run_probe("https://reflect.example.org/", "web")
+        reflect_items = {f["item"]: f for f in reflect_rep["findings"]}
+        hit = next((f for k, f in reflect_items.items() if "动态 Origin 反射" in k), None)
+        self.assertIsNotNone(hit, reflect_items.keys())
+        self.assertEqual(hit["level"], "fail")
+        self.assertIn("credentials", hit["actual"])
 
         # Enqueue and finish CDN layer scan, checking DB XFF/policy correlation
         with database(True) as db:

@@ -306,7 +306,10 @@ def _check_headers(scheme: str, tls_ver: str, hdrs: dict[str, str], wanted: set[
         acao = hdrs.get("access-control-allow-origin", "").strip()
         acac = hdrs.get("access-control-allow-credentials", "").strip().lower()
         if acao == "*" and acac == "true":
-            items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO / ACAC)", "fail", f"{acao} + credentials=true", "存在高危通配符跨域且允许携带凭据，请收敛可信 Origin 白名单"))
+            # 浏览器规范：ACAO 为通配符 * 时会拒绝向发起方暴露带凭据的跨域响应，
+            # 该组合属于配置异常而非可利用漏洞，不定级为风险(fail)，仅告警收敛。
+            # 真正可利用的是「任意 Origin 被反射 + 携带凭据」，由 _cors_reflection_probe 主动核验。
+            items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO / ACAC)", "warn", f"{acao} + credentials=true", "通配符 Origin 与 credentials=true 组合不规范（浏览器会拦截带凭据的通配响应，无法读取敏感数据），建议改为可信 Origin 白名单"))
         elif acao == "*":
             items.append(("web", "access", "跨域访问边界", "CORS 策略 (ACAO)", "warn", acao, "CORS 允许任意来源访问，如非纯公开静态资源建议收敛白名单"))
 
@@ -454,6 +457,8 @@ def _stages(layer: str, wanted: set[str], paths) -> list:
         stages.append(("sourcemap", "前端源码映射", 1))
     if "web" in wanted:
         stages.append(("methods", "危险 HTTP 方法", 2))
+    if "web" in wanted or "cdn" in wanted:
+        stages.append(("cors", "跨域 Origin 反射", 1))
     if paths:
         stages.append(("fallback", "不存在路径对照", 1))
         for key in dict.fromkeys(p[0] for p in paths):
@@ -648,6 +653,45 @@ def _xff_bypass_probe(fetch, path):
     return None
 
 
+_CORS_PROBE_ORIGIN = "https://atlassec-cors-probe.example"
+
+
+def _cors_reflection_probe(fetch):
+    """主动核验服务端是否把任意请求 Origin 反射进 Access-Control-Allow-Origin。
+
+    仅凭 ACAO:* 不构成可利用漏洞：浏览器拒绝向发起方暴露带凭据的通配跨域响应。
+    真正高危的是「任意 Origin 被动态反射 + 允许携带凭据」——此时恶意站点可带着
+    受害者的登录态跨域读取敏感响应。该探测发送一个不可信 Origin 的只读 GET，依据
+    服务端是否原样回显来二次定级，避免把配置不规范直接误报为严重漏洞。
+    """
+    try:
+        _s, hdrs, _b, _t = fetch(
+            "cors", "GET", "/", "跨域任意 Origin 反射探测",
+            extra_headers={"Origin": _CORS_PROBE_ORIGIN},
+        )
+    except REQUEST_ERRORS:
+        return []
+    acao = hdrs.get("access-control-allow-origin", "").strip()
+    acac = hdrs.get("access-control-allow-credentials", "").strip().lower()
+    if acao != _CORS_PROBE_ORIGIN:
+        return []
+    if acac == "true":
+        return [{
+            "layer": "web", "tag": "access", "category": "跨域访问边界",
+            "item": "CORS 动态 Origin 反射 (反射 + credentials)",
+            "level": "fail",
+            "actual": f"反射 {_CORS_PROBE_ORIGIN} + credentials=true",
+            "detail": "服务端将任意请求 Origin 反射到 Access-Control-Allow-Origin 且允许携带凭据，恶意站点可跨域读取已登录用户的敏感响应，请改为可信 Origin 白名单",
+        }]
+    return [{
+        "layer": "web", "tag": "access", "category": "跨域访问边界",
+        "item": "CORS 动态 Origin 反射 (反射)",
+        "level": "warn",
+        "actual": f"反射 {_CORS_PROBE_ORIGIN}",
+        "detail": "服务端反射任意请求 Origin 但未允许携带凭据，暂不能读取登录态数据，仍建议收敛为可信 Origin 白名单",
+    }]
+
+
 def run_probe(target: str, layer: str = "all", observer: Observer | None = None) -> dict:
     observer = observer or Observer()
     label = LAYER_LABELS.get(layer, LAYER_LABELS["all"])
@@ -733,6 +777,8 @@ def _run_probe(target: str, layer: str, observer: Observer) -> dict:
         findings.append(
             {"layer": flayer, "tag": ftag, "category": cat, "item": item, "level": level, "actual": actual, "detail": detail}
         )
+    if "web" in wanted or "cdn" in wanted:
+        findings.extend(_cors_reflection_probe(fetch))
     for flayer, ftag, cat, item, level, actual, detail in _inspect_home_html(home_body, wanted):
         findings.append(
             {"layer": flayer, "tag": ftag, "category": cat, "item": item, "level": level, "actual": actual, "detail": detail}
