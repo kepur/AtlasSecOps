@@ -51,8 +51,6 @@ def evaluate(tool):
         reasons.append("invalid_gate")
     if mode == "lab_only" and item.get("gate") != "L3":
         reasons.append("lab_only_requires_l3")
-    if item.get("gate") == "L3" and mode not in ("lab_only", "disabled", "metadata_import"):
-        reasons.append("l3_requires_lab_only")
     reasons.extend(_verified(item))
     item["verification_issues"] = reasons
     if mode == "disabled":
@@ -136,7 +134,8 @@ def select_engines(capability, profile=None, gate=None, registry=None, matrix=No
     if not isinstance(rule, dict) or rule.get("gate") not in GATES:
         return []
     cap_gate = rule["gate"]
-    if gate is not None and gate != cap_gate:
+    # 任务门禁可以高于能力档（L3 任务跑 L2 引擎）；低于能力档才拒绝。
+    if gate is not None and gate != cap_gate and GATES.index(gate) < GATES.index(cap_gate):
         return []
     profiles = set(rule.get("profiles") or [])
     if profile is not None and profile not in profiles:

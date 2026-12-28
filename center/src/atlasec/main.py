@@ -353,7 +353,6 @@ def authorize():
                     "/api/cve-poc/lab/review",
                     "/api/cve-poc/import/review",
                     "/api/delivery/dispositions",
-                    "/api/pentest/review",
                 },
             }
             # Exports are open to every role that can read; heavy.py checks each kind and owner.
@@ -3338,20 +3337,6 @@ def pentest_complete():
         with database(True) as db:
             return jsonify(
                 pentest_engine.complete_engagement(db, g.actor, str(b.get("engagement_id") or ""))
-            )
-    except pentest_engine.PentestError as exc:
-        return v3_fail(exc)
-
-
-@app.post("/api/pentest/review")
-def pentest_review():
-    b = body()
-    try:
-        with database(True) as db:
-            return jsonify(
-                pentest_engine.review_engagement(
-                    db, g.actor, str(b.get("engagement_id") or ""), str(b.get("decision") or "")
-                )
             )
     except pentest_engine.PentestError as exc:
         return v3_fail(exc)

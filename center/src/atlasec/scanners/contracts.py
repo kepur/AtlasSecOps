@@ -63,8 +63,6 @@ class ScanTask:
                 host = security.target_host(self.target)
             except security.ScopeError as exc:
                 raise ContractError(str(exc)) from exc
-            if self.gate == "L3" and not self.parameters.get("sandbox"):
-                raise ContractError("L3 任务必须显式标记 sandbox=true")
             if self.gate == "L2" and not host:
                 raise ContractError("目标为空")
         if set(self.parameters) & {"cookie", "authorization", "password", "raw_body"}:

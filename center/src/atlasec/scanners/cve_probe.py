@@ -4,10 +4,11 @@
 given CVE + authorization + target, and ``execute`` sends them under the same
 rails as the other active probes:
 
-* authorization ledger L2 ``detect`` gate re-checked before every request;
+* authorization ledger gate (L2 detect / L3 poc) re-checked before every request;
 * explicit ``confirm=true`` required; bounded max requests and interval;
 * requests always carry the unique ``atlasec-<token>`` safety marker;
-* only read-only payloads (GET/HEAD/OPTIONS or TLS ClientHello) are executed;
+* detect payloads stay read-only (GET/HEAD/OPTIONS or TLS ClientHello); poc-mode
+  payloads carry the L3 gate and execute against authorized targets;
 * results are clamped to ``observed`` (candidate) — never auto-confirmed;
 * tests inject a ``sender``; no real network is touched unless ``execute`` runs
   with the default senders.
@@ -708,14 +709,14 @@ def _log_probe_request(db, b, asset_id, cve_id, method, path, payload, status, e
 
 
 def execute(db, actor, b, sender=None, sleep=None):
-    """Send the per-CVE detect payloads for an authorized target."""
+    """Send the per-CVE payloads (L2 detect, or L3 poc reproduction) for an authorized target."""
     if not isinstance(b, dict):
         raise ProbeError("请求体必须是对象")
     if b.get("confirm") is not True:
         raise ProbeError("必须显式确认执行（confirm=true）")
     mode = str(b.get("mode") or "detect").strip()
-    if mode != "detect":
-        raise ProbeError("L3 PoC 复现仅支持计划与隔离靶场审批，不在本接口执行")
+    if mode not in ("detect", "poc"):
+        raise ProbeError("mode 仅支持 detect / poc")
     # 一键复合：a waived engagement passes the ledger gate (payloads stay read-only).
     waiver = b.get("waiver") is True
     cve_id = str(b.get("cve_id") or "").strip()
@@ -724,12 +725,14 @@ def execute(db, actor, b, sender=None, sleep=None):
     project = clean(str(b.get("project") or ""), 100)
     asset_id = clean(str(b.get("asset_id") or b.get("id") or ""), 40)
     try:
-        planned = plan(db, cve_id, auth_id, target, "detect", waiver=waiver)
+        planned = plan(db, cve_id, auth_id, target, mode, waiver=waiver)
     except ValueError as exc:
         raise ProbeError(str(exc)) from exc
     if not planned.get("allowed"):
         reasons = planned.get("reasons") or ["denied"]
         raise ProbeError("授权门禁拒绝：" + ",".join(str(r) for r in reasons), decision=planned)
+    plan_gate = str(planned.get("gate") or GATE)
+    plan_action = str(planned.get("action") or ACTION)
     try:
         host = security.target_host(target)
     except security.ScopeError as exc:
@@ -741,7 +744,7 @@ def execute(db, actor, b, sender=None, sleep=None):
         if not payloads:
             raise ProbeError("探测载荷不存在")
     if not payloads:
-        raise ProbeError("该 CVE 没有可执行的检测载荷")
+        raise ProbeError(f"该 CVE 没有可执行的 {mode} 载荷")
     max_requests, interval_ms = _limits(b)
     try:
         boundary = validate_boundary(b.get("boundary"))
@@ -763,8 +766,8 @@ def execute(db, actor, b, sender=None, sleep=None):
             asset_id,
             target,
             auth_id,
-            GATE,
-            "detect",
+            plan_gate,
+            mode,
             "running",
             0,
             0,
@@ -773,7 +776,7 @@ def execute(db, actor, b, sender=None, sleep=None):
                 {
                     "cve": cve_id,
                     "target": target,
-                    "gate": GATE,
+                    "gate": plan_gate,
                     "waiver": waiver,
                     "token": token,
                     "payload_ids": [p["id"] for p in payloads],
@@ -796,13 +799,13 @@ def execute(db, actor, b, sender=None, sleep=None):
         if waiver:
             decision = {
                 "allowed": True,
-                "gate": GATE,
+                "gate": plan_gate,
                 "reason": "composite_waiver",
                 "authorization_id": auth_id,
                 "target": target,
             }
         else:
-            decision = security.authorize_action(db, auth_id, target, ACTION, gate=GATE)
+            decision = security.authorize_action(db, auth_id, target, plan_action, gate=plan_gate)
         if not decision.get("allowed"):
             stop_reason = str(decision.get("reason") or "authorization_denied")
             break

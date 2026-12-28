@@ -695,6 +695,15 @@ const submit = (s) =>
     click("v3Tab", tab);
     for (const name of [tab, ...panels]) assert.ok($("#v3-" + name + " .panel"), name);
   }
+  click("v3Tab", "access");
+  if ($("#v3-access [data-do=v3NewCampaign]")) {
+    click("v3NewCampaign");
+    await until(() => $("dialog h2").textContent.includes("创建完整 Campaign"));
+    assert.equal($("#fields [name=target]"), null);
+    assert.ok($("#fields [name=authorization_id]"));
+    assert.ok($("#campaignScope"));
+    click("close");
+  }
   click("v3Tab", "cve");
   assert.equal($("#v3-cve [data-do=v3LabPreset]"), null);
   assert.ok($("#v3-cve [data-do=v3CvePayloads]"));

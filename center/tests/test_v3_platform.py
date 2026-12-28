@@ -769,6 +769,76 @@ class ApiV3Tests(unittest.TestCase):
         # AI annotations never become formal findings
         self.assertEqual(self.call("viewer", "GET", "v3/overview").json["scanner_tasks"], [])
 
+    def test_campaign_project_scope_defaults_to_whole_project(self):
+        r = self.call(
+            "admin",
+            "POST",
+            "authorizations",
+            {
+                "id": "AUTH-PROJ",
+                "project": "p1",
+                "project_scope": True,
+                "environment": "production",
+                "written_ref": "WO-2026-2",
+                "approved_by": "bob",
+                "expires_at": now() + 3600,
+            },
+        )
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.json["targets"], ["*"])
+        # No target field needed; without project assets the gate fails closed.
+        created = self.call(
+            "security_analyst",
+            "POST",
+            "campaigns",
+            {"project": "p1", "authorization_id": "AUTH-PROJ", "capabilities": ["recon"]},
+        )
+        self.assertEqual(created.status_code, 200, created.data)
+        self.assertEqual(created.json["target"], "*")
+        self.assertFalse(created.json["steps"][0]["allowed"])
+        self.assertEqual(created.json["steps"][0]["reason"], "project_has_no_assets")
+        # With registered project assets the whole project is covered.
+        with database(True) as db:
+            db.execute(
+                "UPDATE revisions SET body=?",
+                (
+                    json.dumps(
+                        {
+                            "a-1": {"project": "p1", "target": "shop.example.org"},
+                            "a-2": {"project": "p1", "target": "api.example.org"},
+                            "a-3": {"project": "p2", "target": "other.example.org"},
+                        }
+                    ),
+                ),
+            )
+        created = self.call(
+            "security_analyst",
+            "POST",
+            "campaigns",
+            {"project": "p1", "authorization_id": "AUTH-PROJ", "capabilities": ["recon", "cve_detect"]},
+        )
+        self.assertEqual(created.status_code, 200, created.data)
+        cid = created.json["campaign_id"]
+        self.assertEqual(created.json["target"], "*")
+        self.assertTrue(all(s["allowed"] for s in created.json["steps"]))
+        started = self.call("security_analyst", "POST", "campaigns/start", {"campaign_id": cid})
+        self.assertEqual(started.status_code, 200, started.data)
+        self.assertEqual(started.json["state"], "running")
+        done = self.call("security_analyst", "POST", "campaigns/complete", {"campaign_id": cid, "step_results": {}})
+        self.assertEqual(done.status_code, 200, done.data)
+        report = done.json["report"]
+        self.assertTrue(report["scope"]["project_wide"])
+        self.assertEqual(report["scope"]["targets"], ["api.example.org", "shop.example.org"])
+        self.assertEqual(report["scope"]["target"], "*")
+        # A concrete target outside the project is still rejected.
+        denied = self.call(
+            "security_analyst",
+            "POST",
+            "campaigns",
+            {"project": "p1", "target": "other.example.org", "authorization_id": "AUTH-PROJ"},
+        )
+        self.assertEqual(denied.status_code, 400)
+
     def test_campaign_api_full_flow(self):
         self.make_auth("AUTH-P", targets=["shop.example.org"])
         denied = self.call("security_analyst", "POST", "campaigns", {"project": "p1", "target": "other.example.org", "authorization_id": "AUTH-P"})

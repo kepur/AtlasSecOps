@@ -26,7 +26,6 @@ PERMISSIONS = {
         "cve:review",
         "l3:approve",
         "pentest:read",
-        "pentest:review",
     },
     "security_analyst": {
         "auth:read",

@@ -106,10 +106,12 @@ class GateTests(unittest.TestCase):
     def test_register_validation(self):
         with self.assertRaises(security.ScopeError):
             self.auth(approved="alice")
-        with self.assertRaises(security.ScopeError):
-            self.auth(targets=["10.0.0.1"])
-        with self.assertRaises(security.ScopeError):
-            self.auth(env="staging", targets=["127.0.0.1"])
+        # 私网/回环目标随台账配置直接登记：信任边界＝授权范围。
+        priv = self.auth("AUTH-PRIV", targets=["10.0.0.1"])
+        self.assertEqual(priv["targets"], ["10.0.0.1"])
+        self.assertEqual(
+            self.auth("AUTH-STG", env="staging", targets=["127.0.0.1"])["environment"], "staging"
+        )
         lab = self.auth("AUTH-LAB", env="lab", targets=["127.0.0.1", "*.lab.example.org"])
         self.assertEqual(lab["environment"], "lab")
         self.assertEqual(self.auth()["id"], "AUTH-1")
@@ -125,25 +127,37 @@ class GateTests(unittest.TestCase):
         self.assertEqual(security.authorize_action(self.db, "AUTH-1", "shop.example.org", "unknown")["reason"], "unknown_action")
         self.assertEqual(security.authorize_action(self.db, "AUTH-1", "shop.example.org", "recon", gate="L3")["reason"], "gate_mismatch")
         self.assertTrue(security.authorize_action(self.db, "", "x", "import")["allowed"])
-        self.assertEqual(security.authorize_action(self.db, "AUTH-1", "shop.example.org", "poc", gate="L3")["reason"], "l3_requires_lab_environment")
+        poc = security.authorize_action(self.db, "AUTH-1", "shop.example.org", "poc", gate="L3")
+        self.assertTrue(poc["allowed"])
+        self.assertEqual(poc["reason"], "l3_direct_pass")
+        for action in ("chain_reproduce", "exploit"):
+            deep = security.authorize_action(self.db, "AUTH-1", "shop.example.org", action, gate="L3")
+            self.assertTrue(deep["allowed"])
+            self.assertEqual(deep["reason"], "l3_direct_pass")
+        self.auth("AUTH-PRIV", targets=["10.0.0.1"])
+        inner = security.authorize_action(self.db, "AUTH-PRIV", "10.0.0.1", "recon", gate="L2")
+        self.assertTrue(inner["allowed"])
+        self.assertEqual(inner["reason"], "authorized_non_destructive")
         security.revoke_authorization(self.db, "AUTH-1", "carol")
         self.assertEqual(security.authorize_action(self.db, "AUTH-1", "shop.example.org", "recon")["reason"], "authorization_revoked")
 
-    def test_l3_dual_approval(self):
+    def test_l3_direct_pass_and_manual_ledger(self):
         self.auth("AUTH-LAB", env="lab", targets=["127.0.0.1"])
-        rid = security.request_l3(self.db, "alice", "AUTH-LAB", "127.0.0.1", "poc")
-        self.assertEqual(security.authorize_action(self.db, "AUTH-LAB", "127.0.0.1", "poc", gate="L3")["reason"], "l3_approval_required")
+        for action in ("poc", "chain_reproduce", "exploit"):
+            decision = security.authorize_action(self.db, "AUTH-LAB", "127.0.0.1", action, gate="L3")
+            self.assertTrue(decision["allowed"])
+            self.assertEqual(decision["reason"], "l3_direct_pass")
+        # 审批台账仅作手工/历史记录：双人确认与自批限制仍在。
+        rid = security.request_l3(self.db, "alice", "AUTH-LAB", "127.0.0.1", "exploit")
         with self.assertRaises(security.ScopeError):
             security.decide_l3(self.db, rid, "alice", True)
         security.decide_l3(self.db, rid, "bob", True)
-        self.assertEqual(security.authorize_action(self.db, "AUTH-LAB", "127.0.0.1", "poc", gate="L3")["reason"], "l3_approval_required")
         security.decide_l3(self.db, rid, "carol", True)
-        decision = security.authorize_action(self.db, "AUTH-LAB", "127.0.0.1", "poc", gate="L3")
-        self.assertTrue(decision["allowed"])
-        self.assertEqual(decision["reason"], "l3_dual_approved")
-        self.assertEqual(len(security.get_l3_request(self.db, rid)["approvers"]), 2)
+        req = security.get_l3_request(self.db, rid)
+        self.assertEqual(req["state"], "approved")
+        self.assertEqual(len(req["approvers"]), 2)
         with self.assertRaises(security.ScopeError):
-            security.request_l3(self.db, "alice", "AUTH-LAB", "10.9.9.9", "poc")
+            security.request_l3(self.db, "alice", "AUTH-LAB", "10.9.9.9", "exploit")
         with self.assertRaises(security.ScopeError):
             security.request_l3(self.db, "alice", "AUTH-LAB", "127.0.0.1", "recon")
 
@@ -182,7 +196,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in selected], ["sqlmap"])
         self.assertEqual(selected[0]["effective_mode"], "report_import")
         self.assertEqual(registry.select_engines("sqli", profile="wrong", registry=reg, matrix=matrix), [])
-        self.assertEqual(registry.select_engines("sqli", gate="L3", registry=reg, matrix=matrix), [])
+        # 任务门禁可高于能力档：L3 任务可选 L2 引擎；低于能力档才拒绝。
+        self.assertEqual(
+            [s["id"] for s in registry.select_engines("sqli", gate="L3", registry=reg, matrix=matrix)],
+            ["sqlmap"],
+        )
+        self.assertEqual(registry.select_engines("auxiliary_scan", gate="L2", registry=reg, matrix=matrix), [])
 
     def test_verified_registry_evaluation(self):
         tool = {
@@ -202,6 +221,8 @@ class RegistryTests(unittest.TestCase):
         lab_bad = registry.evaluate(dict(tool, execution_mode="lab_only", modes=["lab_only"], gate="L2"))
         self.assertEqual(lab_bad["effective_mode"], "disabled")
         self.assertIn("lab_only_requires_l3", lab_bad["verification_issues"])
+        l3 = registry.evaluate(dict(tool, gate="L3"))
+        self.assertEqual(l3["effective_mode"], "sandboxed_active")
 
 
 class ContractsNormalizerTests(unittest.TestCase):
@@ -219,8 +240,7 @@ class ContractsNormalizerTests(unittest.TestCase):
         contracts.ScanTask(**base).validate()
         with self.assertRaises(contracts.ContractError):
             contracts.ScanTask(**dict(base, authorization_id="")).validate()
-        with self.assertRaises(contracts.ContractError):
-            contracts.ScanTask(**dict(base, gate="L3", parameters={})).validate()
+        contracts.ScanTask(**dict(base, gate="L3", parameters={})).validate()
         contracts.ScanTask(**dict(base, gate="L3", parameters={"sandbox": True})).validate()
         with self.assertRaises(contracts.ContractError):
             contracts.ScanTask(**dict(base, parameters={"cookie": "x"})).validate()

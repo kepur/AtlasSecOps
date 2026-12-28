@@ -2085,7 +2085,7 @@ async function securityAction(action, id) {
       "白帽交叉 · " + preset,
       "<p>对项目 <b>" +
         esc(preset) +
-        "</b> 排队多策略组合：网络与传输（IP/XFF/CDN）、系统与环境、中间件注入、Web 全注入，以及边界 × 载荷交叉（Host 主机头字典 / CDN 节点 / 内网段 XFF 绕过变体，仅对绕过成功的变体升级注入载荷）。只发送只读检测。</p>" +
+        "</b> 排队多策略组合：网络与传输（IP/XFF/CDN）、系统与环境、中间件注入、Web 全注入，边界 × 载荷交叉（Host 主机头字典 / CDN 节点 / 内网段 XFF 绕过变体，仅对绕过成功的变体升级注入载荷），以及横向信息收集（首页/JS 端点、同站链接与证书透明子域；候选线索不自动扩面）。只发送只读检测。</p>" +
         '<p class="note">这是最高档。开始后不会再跑 CVE 全量，也不会跑基础检查。命中只作为候选；应用默认包一层 404 的 200 不算高危。</p>' +
         '<label class="check"><input name="confirm" type="checkbox" required>我确认上述目标已获书面授权，且仅发送非破坏性检测请求。</label>',
       "开始白帽交叉",
@@ -3070,7 +3070,13 @@ async function securityAction(action, id) {
     const [kind, comboId] = id.split("/");
     const cat = (secData.combos && secData.combos.catalog) || { cve: [], layers: [], cross: [] };
     const comboList =
-      kind === "cve" ? cat.cve : kind === "layer" ? cat.layers : cat.cross || [];
+      kind === "cve"
+        ? cat.cve
+        : kind === "layer"
+          ? cat.layers
+          : kind === "recon"
+            ? cat.recon || []
+            : cat.cross || [];
     const combo = comboList.find((c) => c.id === comboId);
     const targets = secScanTargets();
     if (!targets.length) throw Error("该项目暂无已授权域名，请先登记并授权");
@@ -3085,6 +3091,9 @@ async function securityAction(action, id) {
         "</b></p><p>组合环节：" +
         esc(steps || "—") +
         "</p><p class=\"note\">将在 L2 授权范围内发送只读检测载荷。命中项仅作为<b>候选证据</b>进入复核队列，<b>人工复核后方可确认漏洞</b>；不执行利用、不做真实串联复现。</p>" +
+        (kind === "recon"
+          ? '<p class="note">只读采集首页/响应头/JS/同站链接及 crt.sh 证书透明子域；发现的子域与端点只作为<b>未审核候选</b>保存，<b>不会自动纳入授权或扫描范围</b>，也不会主动请求这些子域。</p>'
+          : "") +
         (kind === "cross"
           ? '<label class="full">附带已核准 CVE 只读载荷（可选，逗号分隔，最多 2 个；例如 CVE-2021-41773）<input name="cve_ids" placeholder="留空则只做边界 × 注入载荷交叉"></label>'
             + '<details class="full"><summary>可选：主动双身份越权差分（仅对绕过成功的边界变体）</summary>' +
@@ -3205,8 +3214,87 @@ function showComboDetail(item) {
             ]),
           )
         : '<p class="muted">' + esc(item.summary || item.reason || "无结果") + "</p>") +
+      reconInfoBlock(r.info) +
       '<p class="muted">命中项已进入「报告与复核」队列，请在那里人工复核后确认漏洞或标记误报。</p>',
   );
+}
+function reconInfoBlock(info) {
+  if (!info || !info.counts) return "";
+  const c = info.counts || {},
+    root = info.root || {};
+  const parts = [
+    "<h3>横向信息侦察（候选线索，需人工审核；不自动扩面）</h3>",
+    "<p>首页 HTTP " +
+      esc(root.status == null ? "—" : root.status) +
+      " · 标题 " +
+      esc(root.title || "—") +
+      " · Server " +
+      esc(root.server || "—") +
+      " · 类型 " +
+      esc(root.content_type || "—") +
+      "</p>",
+    "<p>端点 " +
+      esc(c.endpoints ?? 0) +
+      " · 横向候选主机 " +
+      esc(c.related_hosts ?? 0) +
+      " · JS " +
+      esc(c.js_files ?? 0) +
+      " · 表单 " +
+      esc(c.forms ?? 0) +
+      " · 技术线索 " +
+      esc(c.tech ?? 0) +
+      " · CT " +
+      esc((info.ct && info.ct.state) || "not_tested") +
+      "</p>",
+    "<p>技术线索：" +
+      esc((info.tech || []).map((t) => t.name).join("、") || "—") +
+      "</p>",
+  ];
+  if ((info.endpoints || []).length)
+    parts.push(
+      table(
+        ["发现的端点（未审核）", "来源"],
+        info.endpoints.map((p) => [
+          esc(p),
+          esc(((info.endpoint_sources || {})[p] || []).join("、") || "—"),
+        ]),
+      ),
+    );
+  if ((info.related_hosts || []).length)
+    parts.push(
+      table(
+        ["横向候选主机（未审核，未主动请求）", "来源", "状态"],
+        info.related_hosts.map((h) => [
+          esc(h.host),
+          esc((h.sources || []).join("、")),
+          esc(h.state || "unreviewed"),
+        ]),
+      ),
+    );
+  if ((info.forms || []).length)
+    parts.push(
+      table(
+        ["表单路径", "方法", "参数名"],
+        info.forms.map((f) => [
+          esc(f.action || "/"),
+          esc(f.method || "get"),
+          esc((f.params || []).join("、") || "—"),
+        ]),
+      ),
+    );
+  if ((info.js_files || []).length)
+    parts.push(
+      table(
+        ["JS 静态文件", "状态", "字节", "新端点"],
+        info.js_files.map((f) => [
+          esc(f.path),
+          esc(f.status == null ? "—" : f.status),
+          esc(f.bytes ?? 0),
+          esc(f.endpoint_count ?? 0),
+        ]),
+      ),
+    );
+  return parts.join("");
 }
 function labKindBadge(kind) {
   return badge(kind === "ip" ? "IP 伪造" : "注入验证", "blue");

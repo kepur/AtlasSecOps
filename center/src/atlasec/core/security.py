@@ -1,9 +1,11 @@
 """Authorization ledger, graded gates (L1-L3), SSRF checks and redaction helpers.
 
 All active scanning, payload and PoC capabilities must pass through this module.
-It is fail-closed: unknown gates/actions, missing ledger rows, expired approvals,
-private targets without a lab authorization and L3 actions without two distinct
-approvers are all rejected.
+It is fail-closed: unknown gates/actions, missing ledger rows, expired approvals
+and out-of-scope targets are rejected. The configured ledger scope is the trust
+boundary — registered targets pass, private ones included — and every L3 gate
+(PoC verification, chain reproduction, exploit) passes directly; the
+request/decide ledger remains for manual or historical L3 records only.
 """
 
 from __future__ import annotations
@@ -184,11 +186,6 @@ def register_authorization(db, actor, data):
         if not isinstance(targets, list) or not 1 <= len(targets) <= 100:
             raise ScopeError("授权目标需为 1 至 100 个主机或通配域名")
         normalized = sorted({normalize_target(t) for t in targets})
-    if environment != "lab" and not project_scope:
-        for t in normalized:
-            host = t[2:] if t.startswith("*.") else t
-            if is_private_host(host):
-                raise ScopeError("生产/预发授权不得包含私网或回环目标")
     expires_at = data.get("expires_at")
     ts = now()
     if type(expires_at) is not int or expires_at <= ts:
@@ -252,7 +249,7 @@ def list_authorizations(db, project=None):
 def request_l3(db, actor, authorization_id, target, action, ttl=3600):
     ensure_schema(db)
     if action not in LAB_ONLY_ACTIONS:
-        raise ScopeError("仅 PoC/组合复现/利用框架动作需要 L3 审批")
+        raise ScopeError("仅 PoC/组合复现/利用框架动作可提交 L3 审批；三档均已直接放行，审批台账仅作记录")
     auth = get_authorization(db, authorization_id)
     if not auth:
         raise ScopeError("授权不存在")
@@ -358,8 +355,6 @@ def _project_l2(db, authorization_id, project, target, action, gate):
         return _decision(False, gate, "invalid_target", authorization_id, target or "")
     if host not in _project_hosts(db, project):
         return _decision(False, gate, "target_out_of_scope", authorization_id, host)
-    if is_private_host(host):
-        return _decision(False, gate, "private_target_requires_lab", authorization_id, host)
     return _decision(True, gate, "project_authorized", authorization_id, host)
 
 
@@ -396,6 +391,17 @@ def authorize_action(db, authorization_id, target, action, gate=None):
         return _decision(False, gate, "authorization_revoked", authorization_id, target or "")
     if auth["expires_at"] <= now():
         return _decision(False, gate, "authorization_expired", authorization_id, target or "")
+    if str(target or "").strip() == "*":
+        # Project-wide campaign scope: only valid for a project-scoped ledger
+        # authorization ("*" in targets), L2 only, and the project must have at
+        # least one registered host to cover.
+        if "*" not in auth["targets"]:
+            return _decision(False, gate, "target_out_of_scope", authorization_id, "*")
+        if gate != "L2":
+            return _decision(False, gate, "project_auth_is_l2_only", authorization_id, "*")
+        if not _project_hosts(db, auth["project"]):
+            return _decision(False, gate, "project_has_no_assets", authorization_id, "*")
+        return _decision(True, gate, "project_authorized", authorization_id, "*")
     try:
         host = target_host(target)
     except ScopeError:
@@ -405,31 +411,14 @@ def authorize_action(db, authorization_id, target, action, gate=None):
         matched = host
     if not matched:
         return _decision(False, gate, "target_out_of_scope", authorization_id, host)
-    if is_private_host(host) and auth["environment"] != "lab":
-        return _decision(False, gate, "private_target_requires_lab", authorization_id, host)
     if gate == "L2":
         return _decision(True, gate, "authorized_non_destructive", authorization_id, host)
     # L3
     if action not in LAB_ONLY_ACTIONS:
         return _decision(False, gate, "action_not_l3", authorization_id, host)
-    if auth["environment"] != "lab":
-        return _decision(False, gate, "l3_requires_lab_environment", authorization_id, host)
-    rows = db.execute(
-        "SELECT id,state,expires_at,requested_by FROM l3_requests WHERE authorization_id=? AND target=? AND action=? ORDER BY id DESC",
-        (authorization_id, host, action),
-    )
-    for req in rows:
-        item = dict(zip(("id", "state", "expires_at", "requested_by"), req))
-        if item["state"] == "approved" and item["expires_at"] > now():
-            approvers = [
-                r[0]
-                for r in db.execute(
-                    "SELECT approver FROM l3_approvals WHERE request_id=?", (item["id"],)
-                )
-            ]
-            if len(set(approvers)) >= 2 and item["requested_by"] not in approvers:
-                return _decision(True, gate, "l3_dual_approved", authorization_id, host)
-    return _decision(False, gate, "l3_approval_required", authorization_id, host)
+    # L3（PoC 验证 / 组合复现 / 利用框架）：台账范围即信任边界，门禁通过即直接
+    # 放行；不再要求靶场环境授权与双人审批，审批台账仅作手工/历史记录。
+    return _decision(True, gate, "l3_direct_pass", authorization_id, host)
 
 
 def require_action(db, authorization_id, target, action, gate=None):

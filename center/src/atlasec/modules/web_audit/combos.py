@@ -26,6 +26,7 @@ from atlasec.core.db import audit, config, database, dump, now
 from atlasec.modules.assets import projects
 from atlasec.modules.assets.projects import InputError
 from atlasec.modules.web_audit import chain_engine, cross, identity_cross
+from atlasec.modules.recon import collect as recon_collect
 from atlasec.scanners import cve_probe
 from atlasec.cve_poc.payloads import CVE_PROFILES, catalog as payload_catalog
 
@@ -70,6 +71,7 @@ STEP_LABEL = {
     "boundary": "边界变体（Host / CDN 节点 / 内网 XFF）",
     "cve": "CVE 检测载荷",
     "identity": "主动双身份越权差分（边界变体上）",
+    "recon": "横向信息侦察（首页 / JS / 链接 / 证书透明）",
 }
 
 # Layered deep-scan combos, aligned to the 4-layer taxonomy. Each is one click.
@@ -133,6 +135,18 @@ CROSS_COMBOS = {
 CROSS_CVE_MAX_IDS = 2
 CROSS_CVE_MAX_VARIANTS = 2
 
+# Lateral-information recon track: passive/read-only leads, never a vulnerability.
+RECON_COMBOS = {
+    "surface": {
+        "name": "横向信息收集 · 子域 / 端点 / 技术指纹",
+        "description": (
+            "只读采集首页标题与响应头技术线索、HTML/JS 端点与参数名、同站链接主机名，"
+            "以及 crt.sh 证书透明同站子域；全部作为未审核候选，不自动纳入扫描范围"
+        ),
+        "steps": [{"type": "recon"}],
+    }
+}
+
 
 def _cve_combo(combo_id):
     profile = CVE_PROFILES.get(combo_id)
@@ -174,6 +188,19 @@ def _cross_combo(combo_id):
     }
 
 
+def _recon_combo(combo_id):
+    combo = RECON_COMBOS.get(combo_id)
+    if not combo:
+        return None
+    return {
+        "id": combo_id,
+        "kind": "recon",
+        "name": combo["name"],
+        "description": combo["description"],
+        "steps": list(combo.get("steps") or []),
+    }
+
+
 def resolve_combo(kind, combo_id):
     if kind == "cve":
         combo = _cve_combo(combo_id)
@@ -181,6 +208,8 @@ def resolve_combo(kind, combo_id):
         combo = _layer_combo(combo_id)
     elif kind == "cross":
         combo = _cross_combo(combo_id)
+    elif kind == "recon":
+        combo = _recon_combo(combo_id)
     else:
         combo = None
     if not combo:
@@ -212,7 +241,13 @@ def catalog():
         cross_items.append(
             {"id": combo["id"], "name": combo["name"], "description": combo["description"], "steps": steps_of(combo)}
         )
-    return {"cve": cve, "layers": layer, "cross": cross_items}
+    recon_items = []
+    for key in RECON_COMBOS:
+        combo = _recon_combo(key)
+        recon_items.append(
+            {"id": combo["id"], "name": combo["name"], "description": combo["description"], "steps": steps_of(combo)}
+        )
+    return {"cve": cve, "layers": layer, "cross": cross_items, "recon": recon_items}
 
 
 # --- asset / authorization resolution ------------------------------------
@@ -278,7 +313,7 @@ def submit(db, actor, b):
     if extra or b.get("confirmed") is not True:
         raise InputError("请确认仅在已获授权范围内执行组合扫描")
     kind = b.get("kind")
-    if kind not in ("cve", "layer", "cross"):
+    if kind not in ("cve", "layer", "cross", "recon"):
         raise InputError("未知组合类型")
     if kind != "cross" and "cve_ids" in b:
         raise InputError("仅边界交叉扫描支持 cve_ids")
@@ -326,6 +361,8 @@ def submit(db, actor, b):
         planned = cross.plan_cross(
             profile, db_nodes, identity_config=validated_identity
         )
+    elif kind == "recon":
+        planned = recon_collect.PLAN_REQUESTS
     else:
         planned = lab._planned(profile, "input") + (lab._planned(profile, "ip") if profile["ip"]["enabled"] else 0)
     if planned < 1 or planned > lab.MAX_PLANNED:
@@ -430,6 +467,12 @@ def start_whitehat(db, actor, b):
                         authorization_id, planned,
                     )
                     queued.append(row)
+                recon_combo = resolve_combo("recon", "surface")
+                row = _insert_combo_run(
+                    db, actor, "recon", recon_combo, asset_id, asset,
+                    authorization_id, recon_collect.PLAN_REQUESTS,
+                )
+                queued.append(row)
     if not queued:
         raise InputError("白帽交叉没有可执行的组合，请先确认项目授权")
     return {"project": project, "queued": len(queued), "runs": queued}
@@ -766,6 +809,110 @@ def _run_cross(task, run_id, combo, prober, profile, db_nodes):
     return findings, result, evaluation["conclusion"]
 
 
+def _run_recon(task, run_id, combo, prober, profile):
+    """Lateral-information recon: leads only, never auto-expands authorization."""
+    info = recon_collect.collect_surface(
+        prober, profile["target"], ct_fetcher=recon_collect.ct_crt_sh
+    )
+    host = info["host"]
+    counts = info["counts"]
+    summary_text = recon_collect.summary_text(info)
+    with database(True) as db:
+        ts = now()
+        for path in info["endpoints"]:
+            sources = ",".join(info["endpoint_sources"].get(path) or [])
+            db.execute(
+                """INSERT INTO recon_routes(project,asset_id,target,path,level,kind,review_state,signature,source,actor,ts)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(project,target,path) DO UPDATE SET asset_id=excluded.asset_id,
+                   kind=excluded.kind,signature=excluded.signature,source=excluded.source,ts=excluded.ts""",
+                (
+                    task.get("project", ""),
+                    task.get("asset_id", ""),
+                    host,
+                    path,
+                    1,
+                    "candidate_route",
+                    "unreviewed",
+                    dump({"host": host, "sources": sources.split(",") if sources else []}),
+                    "recon:" + (sources or "html"),
+                    task.get("actor", "atlas-combo"),
+                    ts,
+                ),
+            )
+        for item in info["related_hosts"]:
+            db.execute(
+                """INSERT INTO recon_hosts(project,asset_id,base,host,source,relation,state,evidence,first_seen,last_seen)
+                   VALUES(?,?,?,?,?,?,'unreviewed',?,?,?)
+                   ON CONFLICT(project,asset_id,host) DO UPDATE SET base=excluded.base,
+                   source=excluded.source,relation=excluded.relation,evidence=excluded.evidence,
+                   last_seen=excluded.last_seen""",
+                (
+                    task.get("project", ""),
+                    task.get("asset_id", ""),
+                    host,
+                    item["host"],
+                    ",".join(item.get("sources") or []),
+                    item.get("relation", "same_site"),
+                    "same-site candidate; unreviewed; not fetched",
+                    ts,
+                    ts,
+                ),
+            )
+    findings = []
+    has_leads = bool(
+        counts.get("endpoints")
+        or counts.get("related_hosts")
+        or counts.get("tech")
+        or counts.get("forms")
+        or counts.get("js_files")
+    )
+    if has_leads:
+        findings.append(
+            {
+                "seq": 0,
+                "category": "横向信息",
+                "item": f"{host} · 端点 {counts.get('endpoints', 0)} · 横向主机 {counts.get('related_hosts', 0)} · 技术 {counts.get('tech', 0)}",
+                "state": "info",
+                "evidence": security.redact_text(summary_text, 300),
+                "technique": "recon_surface",
+                "recon": True,
+            }
+        )
+    root_status = info["root"]["status"]
+    observed = root_status is not None and (
+        has_leads or (isinstance(root_status, int) and 200 <= root_status < 400)
+    )
+    step = {
+        "ref": "recon:1",
+        "type": "recon",
+        "label": STEP_LABEL["recon"],
+        "parameter": "只读侦察，不扩面",
+        "state": "observed" if observed else "not_tested",
+        "evidence": [security.redact_text(summary_text, 300)] if observed else [],
+        "counts": counts,
+    }
+    conclusion = "observed" if observed else "not_tested"
+    result = {
+        "combo": {
+            "id": combo["id"],
+            "kind": combo["kind"],
+            "name": combo["name"],
+            "description": combo["description"],
+        },
+        "steps": [step],
+        "conclusion": conclusion,
+        "statement": (
+            "横向信息收集结果仅为候选线索，不代表漏洞；"
+            "发现的同站主机与端点标记为未审核，不自动纳入授权或扫描范围。"
+        ),
+        "reachable_candidate": False,
+        "needs_review": True,
+        "info": info,
+    }
+    return findings, result, conclusion
+
+
 def execute(task):
     """Worker entry point: run the combo, funnel candidates, evaluate reachability."""
     run_id = task["id"]
@@ -846,6 +993,12 @@ def execute(task):
                 task, run_id, combo, prober, profile, db_nodes
             )
             steps_out = result.get("steps", [])
+        elif task["kind"] == "recon":
+            prober.max_body = recon_collect.MAX_BODY_BYTES
+            findings, result, conclusion = _run_recon(
+                task, run_id, combo, prober, profile
+            )
+            steps_out = result.get("steps", [])
         else:
             input_result = lab.probe_input(prober, profile)
             findings = list(input_result["findings"])
@@ -882,11 +1035,19 @@ def execute(task):
     sent = prober.sent if prober else 0
     risk = sum(1 for f in findings if f.get("state") == "risk")
     observed = sum(1 for s in result.get("steps", []) if s["state"] == "observed")
-    summary = (
-        f"已发送 {sent} 次请求 · 命中候选 {risk} · 可达环节 {observed}/{len(result.get('steps', []))} · 待人工复核"
-        if state == "done"
-        else (reason or "组合扫描未完成")
-    )
+    if state == "done" and task.get("kind") == "recon":
+        counts = (result.get("info") or {}).get("counts") or {}
+        summary = (
+            f"已发送 {sent} 次请求 · 端点 {counts.get('endpoints', 0)}"
+            f" · 横向主机 {counts.get('related_hosts', 0)}"
+            f" · 技术线索 {counts.get('tech', 0)} · 待人工审核"
+        )
+    else:
+        summary = (
+            f"已发送 {sent} 次请求 · 命中候选 {risk} · 可达环节 {observed}/{len(result.get('steps', []))} · 待人工复核"
+            if state == "done"
+            else (reason or "组合扫描未完成")
+        )
 
     with database(True) as db:
         # Funnel every per-step hit into the shared review queue as a candidate.
@@ -939,7 +1100,22 @@ def execute(task):
                 "cve": "cve-combo",
                 "layer": "layer-combo",
                 "cross": "boundary-cross",
+                "recon": "recon-info",
             }.get(task.get("kind"), "layer-combo")
+            if task.get("kind") == "recon":
+                counts = (result.get("info") or {}).get("counts") or {}
+                alert_summary = (
+                    f"横向信息收集完成 · 端点 {counts.get('endpoints', 0)}"
+                    f" · 横向主机 {counts.get('related_hosts', 0)}"
+                    f" · 技术线索 {counts.get('tech', 0)} · 待人工审核"
+                )
+                alert_severity = "info"
+            else:
+                alert_summary = (
+                    f"一键组合「{task.get('title', '')}」可达候选命中"
+                    f"（命中候选 {risk}·可达环节 {observed}）· 待人工复核"
+                )
+                alert_severity = "high"
             notifications.alert_candidate(
                 db,
                 source="cve-poc",
@@ -947,10 +1123,7 @@ def execute(task):
                 target=task.get("target", ""),
                 category=alert_category,
                 fingerprint=f"combo:{task['asset_id']}:{task['combo_id']}",
-                summary=(
-                    f"一键组合「{task.get('title', '')}」可达候选命中"
-                    f"（命中候选 {risk}·可达环节 {observed}）· 待人工复核"
-                ),
-                severity="high",
+                summary=alert_summary,
+                severity=alert_severity,
             )
     return {"id": run_id, "state": state, "conclusion": conclusion, "sent": sent}

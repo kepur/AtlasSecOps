@@ -85,8 +85,6 @@ def plan_task(task, db=None, registry=None, matrix=None):
             reasons.append("l1_requires_import_mode")
     elif mode != "sandboxed_active" and not (task.gate == "L3" and mode == "lab_only"):
         reasons.append(f"engine_not_active:{mode}")
-    if task.gate == "L3" and mode != "lab_only":
-        reasons.append("l3_requires_lab_only_engine")
     if engine and engine.get("verification_issues"):
         reasons.append("engine_artifact_unverified")
     decision = None

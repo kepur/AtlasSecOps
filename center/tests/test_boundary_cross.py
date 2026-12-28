@@ -331,12 +331,16 @@ class CrossComboTests(unittest.TestCase):
             rows = db.execute(
                 "SELECT kind,combo_id,state FROM combo_runs ORDER BY id"
             ).fetchall()
-        self.assertEqual(res["queued"], 5)
+        self.assertEqual(res["queued"], 6)
         kinds = [r["kind"] for r in rows]
         self.assertEqual(kinds.count("layer"), 4)
         self.assertEqual(kinds.count("cross"), 1)
+        self.assertEqual(kinds.count("recon"), 1)
         self.assertEqual(
             [r["combo_id"] for r in rows if r["kind"] == "cross"], ["boundary"]
+        )
+        self.assertEqual(
+            [r["combo_id"] for r in rows if r["kind"] == "recon"], ["surface"]
         )
         self.assertTrue(all(r["state"] == "queued" for r in rows))
 

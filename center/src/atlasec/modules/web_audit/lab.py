@@ -626,6 +626,7 @@ class Prober:
         self.seq = 0
         self.observer = None
         self.limit = MAX_PLANNED
+        self.max_body = MAX_BODY
         self._addr_info = None
 
     def _env(self, value):
@@ -718,8 +719,8 @@ class Prober:
                 trace.request(headers, req["body"])
                 with conn.getresponse() as response:
                     trace.response(response)
-                    raw = response.read(MAX_BODY)
-                    trace.body(len(raw), MAX_BODY, raw.decode("utf-8", "replace"))
+                    raw = response.read(self.max_body)
+                    trace.body(len(raw), self.max_body, raw.decode("utf-8", "replace"))
                     headers_out = {}
                     set_cookie = []
                     for k, v in response.getheaders():

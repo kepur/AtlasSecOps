@@ -98,20 +98,50 @@ def scope_filter(authorization, targets):
     return kept, dropped
 
 
+def _resolve_target(db, project, auth, raw_target):
+    """Resolve the campaign target from the authorization ledger.
+
+    Explicit hosts are kept. Without a target (or with "*") a project-scoped
+    authorization covers the whole project: target "*" means every registered
+    host of the project. Non-project authorizations fall back to their single
+    concrete target, or the first project host covered by a wildcard.
+    """
+    text = str(raw_target or "").strip()
+    if text and text != "*":
+        try:
+            return security.target_host(text)
+        except security.ScopeError as exc:
+            raise CampaignError(str(exc)) from exc
+    if "*" in auth["targets"]:
+        return "*"
+    concrete = []
+    for item in auth["targets"]:
+        if str(item).startswith("*."):
+            continue
+        try:
+            concrete.append(security.target_host(item))
+        except security.ScopeError:
+            continue
+    if len(concrete) == 1:
+        return concrete[0]
+    for item in auth["targets"]:
+        if item == "*":
+            continue
+        for host in sorted(security._project_hosts(db, project)):
+            if security._matches(item, host):
+                return host
+    raise CampaignError("该授权不是项目级授权，无法自动确定 Campaign 目标；请登记项目级授权（整个项目）")
+
+
 def create_campaign(db, actor, data):
     if not isinstance(data, dict):
         raise CampaignError("Campaign 参数必须是对象")
     project = str(data.get("project") or "").strip()
-    target = str(data.get("target") or "").strip()
     authorization_id = str(data.get("authorization_id") or "").strip()
     if not project or len(project) > 100:
         raise CampaignError("缺少项目")
     if not authorization_id:
         raise CampaignError("Campaign 必须绑定 authorization_id")
-    try:
-        host = security.target_host(target)
-    except security.ScopeError as exc:
-        raise CampaignError(str(exc)) from exc
     auth = security.get_authorization(db, authorization_id)
     if not auth:
         raise CampaignError("授权记录不存在")
@@ -121,8 +151,13 @@ def create_campaign(db, actor, data):
         raise CampaignError("授权已过期")
     if auth["project"] != project:
         raise CampaignError("授权不属于该项目")
-    if not any(security._matches(t, host) for t in auth["targets"]):
-        raise CampaignError("目标不在授权白名单内，不可创建主动 Campaign")
+    host = _resolve_target(db, project, auth, data.get("target"))
+    if host != "*":
+        if "*" in auth["targets"]:
+            if host not in security._project_hosts(db, project):
+                raise CampaignError("目标不在授权白名单内，不可创建主动 Campaign")
+        elif not any(security._matches(t, host) for t in auth["targets"]):
+            raise CampaignError("目标不在授权白名单内，不可创建主动 Campaign")
     capabilities = _clean_list(data.get("capabilities"), CAPABILITIES, "capabilities") or ["recon"]
     engines = _clean_list(data.get("engines"), ("zap", "nuclei", "wapiti", "nikto", "ffuf", "sqlmap", "openvas", "burp", "nessus", "metasploit", "beef"), "engines")
     stop = data.get("stop_conditions") or {}
@@ -179,7 +214,7 @@ def create_campaign(db, actor, data):
                 now(),
             ),
         )
-    audit(db, actor, f"创建 Campaign {campaign_id}（{host}，授权 {authorization_id}）")
+    audit(db, actor, f"创建 Campaign {campaign_id}（{'整个项目' if host == '*' else host}，授权 {authorization_id}）")
     return get_campaign(db, campaign_id)
 
 
@@ -291,6 +326,10 @@ def build_report(db, campaign_id, tool_refs=None):
         },
         "scope": {
             "target": item["target"],
+            "project_wide": item["target"] == "*",
+            "targets": sorted(security._project_hosts(db, item["project"]))
+            if item["target"] == "*"
+            else [item["target"]],
             "capabilities": item["capabilities"],
             "engines": item["engines"],
             "stop_conditions": item["stop_conditions"],

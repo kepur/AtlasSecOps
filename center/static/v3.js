@@ -99,7 +99,7 @@ function v3AuthTable(d) {
     ? table(["授权编号", "项目", "环境", "白名单", "书面依据", "审批人", "到期", "操作"], rows)
     : '<p class="note">暂无生效授权。授权按项目生效，覆盖该项目里已登记的全部域名。</p>';
   return panel(
-    "授权台账与分级门禁（L1 导入 / L2 授权探测 / L3 靶场复现）",
+    "授权台账与分级门禁（L1 导入 / L2 授权探测 / L3 复现直接放行）",
     body,
     v3Role() === "admin" ? btn("登记授权", "v3NewAuth", "", "primary") : "",
   );
@@ -121,10 +121,10 @@ function v3L3Table(d) {
       : tm(r.expires_at),
   ]);
   return panel(
-    "L3 逐次审批（双人确认，申请人不得自批）",
+    "L3 逐次审批（历史与手工请求；双人确认，申请人不得自批）",
     rows.length
       ? table(["请求", "授权", "目标", "动作", "申请人", "状态", "已批准", "操作"], rows)
-      : '<p class="note">暂无 L3 审批请求。L3 仅允许 sandbox=true 的隔离靶场或书面授权同构环境。</p>',
+      : '<p class="note">暂无 L3 审批请求。PoC/组合复现/利用框架均已直接放行；L3 审批请求仅作历史与手工记录。</p>',
   );
 }
 
@@ -135,7 +135,7 @@ function v3CampaignPanel(d) {
   const rows = items.map((c) => [
     esc(c.campaign_id),
     esc(c.project),
-    esc(c.target),
+    c.target === "*" ? "整个项目" : esc(c.target),
     v3Badge(c.state),
     c.review_state === "pending" ? badge("待复核") : v3Badge(c.review_state),
     tm(c.created),
@@ -880,19 +880,34 @@ async function v3Action(action, id) {
     return;
   }
   if (action === "v3NewCampaign") {
-    const auths = (v3State.overview?.authorizations || [])
-      .map((a) => '<option value="' + esc(a.id) + '">' + esc(a.id + " · " + a.project + " · " + a.targets.join(",")) + "</option>")
-      .join("");
-    return modal(
+    const allAuths = v3State.overview?.authorizations || [];
+    const authScope = (a) => {
+      const targets = a?.targets || [];
+      if (!a) return "请选择授权台账";
+      return targets.length === 1 && targets[0] === "*"
+        ? "范围：整个项目（覆盖该项目已登记的全部域名）"
+        : "范围：" + targets.join(", ");
+    };
+    const authOptions = (project, selected) => {
+      const list = allAuths
+        .filter((a) => !project || a.project === project)
+        .sort((a, b) => (((b.targets || []).join(",") === "*") ? 1 : 0) - (((a.targets || []).join(",") === "*") ? 1 : 0));
+      if (!list.length) return '<option value="">（该项目无生效授权，请先登记）</option>';
+      return list
+        .map((a) => {
+          const targets = a.targets || [];
+          const scope = targets.length === 1 && targets[0] === "*" ? "整个项目" : targets.join(",");
+          return '<option value="' + esc(a.id) + '"' + (a.id === selected ? " selected" : "") + ">" + esc(a.id + " · " + a.project + " · " + scope) + "</option>";
+        })
+        .join("");
+    };
+    modal(
       "创建完整 Campaign",
-      '<div class="grid">' + v3ProjectField(secProject) + '<label>目标域名<input name="target" required></label><label class="full">授权台账<select name="authorization_id" required>' +
-        (auths || '<option value="">（无生效授权，请先登记）</option>') +
-        '</select></label><label class="full">能力（逗号分隔：recon, fingerprint, xff_boundary, cdn_origin, cve_detect, web_audit, api_lab）<input name="capabilities" value="recon"></label><label>最大请求数<input name="max_requests" type="number" min="1" max="100000" value="120"></label><label>WAF 拦截即停<select name="waf_block_stop"><option value="true">是</option><option value="false">否</option></select></label></div>',
+      '<div class="grid">' + v3ProjectField(secProject) + '<label class="full">授权台账<select name="authorization_id" required></select></label><div class="full note" id="campaignScope"></div><label class="full">能力（逗号分隔：recon, fingerprint, xff_boundary, cdn_origin, cve_detect, web_audit, api_lab）<input name="capabilities" value="recon"></label><label>最大请求数<input name="max_requests" type="number" min="1" max="100000" value="120"></label><label>WAF 拦截即停<select name="waf_block_stop"><option value="true">是</option><option value="false">否</option></select></label></div><p class="note">无需填写目标域名：默认跟随授权台账范围，项目级授权覆盖整个项目内已登记的全部域名。</p>',
       "创建",
       async (v) => {
         const item = await api("campaigns", {
           project: v.project.trim(),
-          target: v.target.trim(),
           authorization_id: v.authorization_id,
           capabilities: v3Lines(v.capabilities),
           stop_conditions: { max_requests: +v.max_requests || 120, waf_block_stop: v.waf_block_stop === "true" },
@@ -901,6 +916,20 @@ async function v3Action(action, id) {
         await v3Refresh("已创建 " + item.campaign_id);
       },
     );
+    const projSel = $('#fields [name="project"]');
+    const authSel = $('#fields [name="authorization_id"]');
+    const scopeEl = $('#campaignScope');
+    const syncScope = () => {
+      scopeEl.textContent = authScope(allAuths.find((a) => a.id === authSel.value));
+    };
+    const syncAuth = (selected) => {
+      authSel.innerHTML = authOptions(projSel.value, selected || "");
+      syncScope();
+    };
+    projSel.onchange = () => syncAuth("");
+    authSel.onchange = syncScope;
+    syncAuth("");
+    return;
   }
   if (action === "v3CampaignStart") {
     await api("campaigns/start", { campaign_id: id });

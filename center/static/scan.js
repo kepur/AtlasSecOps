@@ -574,7 +574,9 @@ function comboHistory(history) {
           ? "CVE 组合"
           : r.kind === "cross"
             ? "边界 × 载荷交叉"
-            : "分层组合",
+            : r.kind === "recon"
+              ? "横向信息"
+              : "分层组合",
         "blue",
       ),
       badge(
@@ -661,6 +663,9 @@ function comboPanel(d) {
         "</div>" +
         '<div class="chips layerChips"><span>边界 × 载荷交叉（Host 字典 / CDN 节点 / 内网 XFF）</span>' +
         comboButtons(cat.cross || [], "cross", busy) +
+        "</div>" +
+        '<div class="chips layerChips"><span>横向信息收集（子域 / 端点 / 技术指纹）</span>' +
+        comboButtons(cat.recon || [], "recon", busy) +
         "</div>"
       : '<p class="muted">仅管理员或安全分析员可发起组合扫描。</p>') +
     comboHistory(history);
