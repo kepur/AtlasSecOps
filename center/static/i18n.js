@@ -100,6 +100,7 @@ const I18N = {
   "tab.v3.tools": { "zh-CN": "引擎注册表", "zh-TW": "引擎註冊表", en: "Engines" },
   "tab.pt.engagements": { "zh-CN": "任务", "zh-TW": "任務", en: "Engagements" },
   "tab.pt.findings": { "zh-CN": "发现", "zh-TW": "發現", en: "Findings" },
+  "tab.pt.lateral": { "zh-CN": "横向入侵", "zh-TW": "橫向入侵", en: "Lateral" },
   "chrome.cancel": { "zh-CN": "取消", "zh-TW": "取消", en: "Cancel" },
   "chrome.close": { "zh-CN": "关闭", "zh-TW": "關閉", en: "Close" },
   "chrome.refresh": { "zh-CN": "刷新", "zh-TW": "重新整理", en: "Refresh" },

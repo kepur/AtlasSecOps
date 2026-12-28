@@ -319,6 +319,9 @@ const submit = (s) =>
   click("close");
   click("secTab", "findings");
   await until(() => settled() && $("#content").textContent.includes("发现清单"));
+  click("secTab", "lateral");
+  await until(() => settled() && $("#content").textContent.includes("横向入侵观察"));
+  assert.ok($("#content").textContent.includes("不会仅因发现子域就自动扩面"));
   visit("pentest");
   await until(() => w.location.hash === "#pentest" && settled());
   assert.ok($("#content").textContent.includes("渗透测试任务"));

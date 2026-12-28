@@ -112,7 +112,7 @@ const desc = {
   10: "接口请求记录、客户端地址核验、可信代理与 CDN 地址池",
   13: "授权台账、任务编排、复现验证、边界评估与发布配置",
   14: "项目批量接入、XFF 专项指标、可解释 CVE 匹配、复测处置、请求记录与导出、调度限额、真实探测与容量验收",
-  15: "授权绑定的分阶段渗透任务：信息收集、指纹识别、漏洞探测、PoC 验证与不可变报告；发现须证据支撑，复核独立",
+  15: "授权绑定的分阶段渗透任务：信息收集、指纹识别、漏洞探测、横向入侵、PoC 验证与不可变报告；发现须证据支撑",
 };
 const pageMoved = {
   2: [0, "overview"],
@@ -130,7 +130,7 @@ var pageViews = {
   9: ["layers", "domains", "tiers", "combo", "sched", "reports"],
   10: ["requests", "xff", "policy", "cdn", "trials", "lab"],
   14: ["onboard", "xff", "intel", "cases", "requests", "ops", "probe", "acceptance"],
-  15: ["engagements", "findings"],
+  15: ["engagements", "findings", "lateral"],
 };
 const navGroups = [
   ["nav.monitor", [0, 1, 3]],

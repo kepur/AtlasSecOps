@@ -3293,6 +3293,20 @@ def pentest_findings_list():
         )
 
 
+@app.get("/api/pentest/lateral")
+def pentest_lateral_list():
+    args = request.args
+    with database() as db:
+        return jsonify(
+            items=pentest_engine.lateral_list(
+                db,
+                str(args.get("project") or "").strip(),
+                str(args.get("engagement_id") or "").strip(),
+                str(args.get("state") or "").strip(),
+            )
+        )
+
+
 @app.get("/api/pentest/<engagement_id>")
 def pentest_detail(engagement_id):
     with database() as db:
