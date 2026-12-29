@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT_PREFIX = Path(os.getenv("ATLASEC_HOME", "/opt/atlasec"))
 _CLI_FILE = Path(__file__).resolve()
 _DEFAULT_APP_DIR = _CLI_FILE.parents[2] if _CLI_FILE.parent.name == "atlasec" and (_CLI_FILE.parent / "core").is_dir() else _CLI_FILE.parent

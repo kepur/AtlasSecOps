@@ -41,6 +41,7 @@ from atlasec.modules.notify.notifications import (
     supported,
     channel_config,
     channels,
+    delete_events,
     effective_webhook_token,
     enqueue,
     public_channel_config,
@@ -1746,6 +1747,13 @@ def state():
             identity=auth_directory.public(db) if g.role == "admin" else None,
             pentest=pentest_engine.state_summary(db),
         )
+
+
+@app.post("/api/alert-events")
+def alert_events_delete():
+    b = body()
+    with database(True) as db:
+        return jsonify(delete_events(db, g.actor, b.get("ids") if isinstance(b.get("ids"), list) else []))
 
 
 @app.get("/api/related/<key>")

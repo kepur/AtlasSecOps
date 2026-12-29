@@ -207,5 +207,56 @@ class NotifyPolicy(unittest.TestCase):
         self.assertEqual(due["critical"], fixed)  # 紧急立即推送
 
 
+class DeleteEventsTests(unittest.TestCase):
+    """单条指定删除，或一次批量删除多条，仍在告警中的记录保留。"""
+
+    setUp = NotifyPolicy.setUp
+
+    def ids_by_status(self, status):
+        with database() as db:
+            return [r["id"] for r in db.execute("SELECT id FROM events WHERE status=?", (status,)).fetchall()]
+
+    def test_deletes_one_resolved_event_and_its_plan(self):
+        with database(True) as db:
+            notifications.enqueue(db, [ev(status="resolved", fingerprint="r1")])
+        (eid,) = self.ids_by_status("resolved")
+        with database(True) as db:
+            db.execute("INSERT INTO plans(event_id,action,status,author) VALUES(?,?,?,?)", (eid, "a", "待复核", "x"))
+        with database(True) as db:
+            result = notifications.delete_events(db, "tester", [eid])
+        self.assertEqual(result, {"deleted": 1, "skipped": 0})
+        with database() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM events WHERE id=?", (eid,)).fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM plans WHERE event_id=?", (eid,)).fetchone())
+
+    def test_batch_delete_multiple_and_skips_missing(self):
+        with database(True) as db:
+            notifications.enqueue(db, [ev(status="resolved", fingerprint="r2")])
+            notifications.enqueue(db, [ev(status="resolved", fingerprint="r3")])
+        ids = self.ids_by_status("resolved")
+        with database(True) as db:
+            result = notifications.delete_events(db, "tester", ids + [10**9])
+        self.assertEqual(result, {"deleted": 2, "skipped": 1})
+        with database() as db:
+            self.assertEqual(db.execute("SELECT count(*) n FROM events").fetchone()["n"], 0)
+
+    def test_still_firing_event_cannot_be_deleted(self):
+        with database(True) as db:
+            notifications.enqueue(db, [ev(fingerprint="f1")])  # status defaults to firing
+        (eid,) = self.ids_by_status("firing")
+        with database(True) as db:
+            with self.assertRaises(notifications.InputError):
+                notifications.delete_events(db, "tester", [eid])
+        with database() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM events WHERE id=?", (eid,)).fetchone())
+
+    def test_rejects_empty_or_oversized_selection(self):
+        with database(True) as db:
+            with self.assertRaises(notifications.InputError):
+                notifications.delete_events(db, "tester", [])
+            with self.assertRaises(notifications.InputError):
+                notifications.delete_events(db, "tester", list(range(1, 202)))
+
+
 if __name__ == "__main__":
     unittest.main()

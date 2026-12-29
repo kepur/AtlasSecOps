@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from atlasec.core.db import clean, config, database, digest, dimensions, dump, get, now
+from atlasec.core.db import audit, clean, config, database, digest, dimensions, dump, get, now
+from atlasec.modules.assets.projects import InputError
 
 CHANNELS = ("whatsapp", "telegram")
 TZ = timezone(timedelta(hours=8))
@@ -895,3 +896,30 @@ def deliver(sender=send):
             (state, now() + 15 * 2 ** tries, oid),
         )
     return True
+
+
+def delete_events(db, actor, ids):
+    """Delete resolved alert-event records (and their remediation plan) by id.
+
+    A still-firing (unresolved) alert is never silently discarded here: it
+    must resolve first. Matching ``outbox`` deliveries cascade with the event
+    (schema FK); the one-off ``plans`` row has no cascade, so it is dropped
+    explicitly. Covers both a single specified record and a batch.
+    """
+    try:
+        wanted = sorted({int(i) for i in (ids or [])})
+    except (TypeError, ValueError):
+        raise InputError("清除条件不对")
+    if not 1 <= len(wanted) <= 200:
+        raise InputError("请选择 1 到 200 条告警记录")
+    marks = ",".join("?" * len(wanted))
+    found = db.execute(f"SELECT id,status FROM events WHERE id IN ({marks})", wanted).fetchall()
+    if not found:
+        return {"deleted": 0, "skipped": len(wanted)}
+    if any(row["status"] == "firing" for row in found):
+        raise InputError("仍在告警中（未恢复）的记录不能删除")
+    keep_ids = [row["id"] for row in found]
+    db.executemany("DELETE FROM plans WHERE event_id=?", [(i,) for i in keep_ids])
+    db.executemany("DELETE FROM events WHERE id=?", [(i,) for i in keep_ids])
+    audit(db, actor, f"删除告警记录 {len(keep_ids)} 条")
+    return {"deleted": len(keep_ids), "skipped": len(wanted) - len(keep_ids)}

@@ -15,7 +15,7 @@
 | --- | --- |
 | **资产与监控（L3–L7）** | 项目/环境/域名分组管理，支持 HTTP(S) 状态与耗时监控、SSL/TLS 证书有效期与链校验、TCP/DNS 探测与独立 Prometheus Exporter（`4187` 端口）。 |
 | **分层安全扫描** | 支持一键全局扫描及按层扫描（L3/L4 网络与 CDN、L5 系统与环境、Kubernetes/容器专项、L6 中间件与前后端框架 Vue/React/PHP/Python/Java、L7 Web 安全头与敏感文件暴露）。 |
-| **渗透测试管理** | 渗透测试任务：信息收集 → 指纹识别 → 漏洞探测 → 可选横向入侵 → PoC 验证（只读探测载荷、直接放行）分阶段推进，worker 按门禁认领执行、页面实时显示进度；横向阶段仅对任务与授权双重范围内的主机发只读 GET，记录可达/阻断/不可达/范围外证据，`reachable` 不自动等于已入侵；支持「一键复合」免审批直扫（waiver：跳过书面授权台账与 L3 双人审批，创建即启动，PoC 按指纹 × CVE 库自动组合）；发现以证据优先管理（confirmed 必须有非推断证据、同目标去重），完成后冻结不可变报告、无人工复核闸门，支持 CSV 导出。 |
+| **渗透测试管理** | 渗透测试任务：信息收集 → 指纹识别 → 漏洞探测 → 可选横向入侵 → PoC 验证（只读探测载荷、直接放行）分阶段推进，worker 按门禁认领执行、页面实时显示进度；横向阶段对任务与授权双重范围内的主机执行基线、IP/转发头伪造、边界 × 注入及已核准 CVE 载荷，并把 AtlasSec 证据写入目标（PUT/GET 双通道、非破坏）后回读验证——未落地则逐轮扩大边界×注入×CVE 交叉组合重试，落地并回读成功即直接判定「已入侵」高危（无人工确认），全程只读探测、不做破坏；支持「一键复合」免审批直扫（waiver：跳过书面授权台账与 L3 双人审批，创建即启动，PoC 按指纹 × CVE 库自动组合）；发现以证据优先管理（confirmed 必须有非推断证据、同目标去重），完成后冻结不可变报告、无人工复核闸门，支持 CSV 导出。 |
 | **防伪造 IP 与配置审计** | 支持 Elastic / Nginx 日志导入与 XFF 代理链核验、按项目/环境/入口版本化可信代理策略与离线复算、内置常见 CDN 厂商规则库及 `nginx.conf` / `ip.map` 静态安全审计。 |
 | **边界 × 载荷交叉扫描** | 基线 403/WAF 门控后生成 Host 主机头字典（www/api/h5/m/admin…）、CDN 节点绑定与内网段 XFF 代表地址（127.0.0.1 / 10/8 / 172.16/12 / 192.168/16）变体；仅对判定绕过的变体在同一请求上重放注入检查与已核准 CVE 只读载荷，逐变体留证并写入人工复核队列；深度跨层探测可选叠加。可选叠加**主动双身份越权差分**：环境变量引用的低/高权限凭据仅在内存解析，绕过变体上对同一资源做只读 GET 对比（基线被拒→变体开放、响应指纹/高权限可达性），命中入复核队列，明文凭据与解析后的值不入库不入日志。 |
 | **漏洞情报与 SBOM 匹配** | 同步公开 CVE / KEV / EPSS 与手工 0-day 预警，支持导入 CycloneDX / SPDX / `package.json` / `composer.json` / `requirements.txt`，输出可解释版本匹配结论与修复前后可比复测。 |
@@ -28,12 +28,12 @@
 
 #### 方式一：Linux 离线一键安装包（推荐，通用各发行版，支持纯内网）
 
-从 [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) 下载对应架构的离线压缩包及校验文件（以 `v1.0.1`、`x86_64` 为例）：
+从 [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) 下载对应架构的离线压缩包及校验文件（以 `v1.2.0`、`x86_64` 为例）：
 
 ```bash
 # 1. 下载离线包与 SHA256 校验文件（内网环境可直接上传至目标机）
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz.sha256
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz.sha256
 
 # 2. 校验完整性并解压
 sha256sum -c atlasec-linux-x86_64.tar.gz.sha256
@@ -110,7 +110,7 @@ systemctl restart atlasec  # 通过 systemd 重启服务
 | --- | --- |
 | **Asset & L3–L7 Monitoring** | Project/environment/domain inventory, HTTP(S) availability & latency checks, SSL/TLS expiry & chain validation, TCP/DNS probes, and a standalone Prometheus Exporter (`:4187`). |
 | **Layered Security Scanning** | One-click global scan or targeted per-layer scans across L3/L4 Network & CDN, L5 OS/Env, Kubernetes/Containers, L6 Middleware & Frontend/Backend Frameworks (Vue/React/PHP/Python/Java), and L7 Web Headers & Exposure Baseline. |
-| **Pentest Engagements** | Pentest tasks: recon → fingerprint → detect → optional lateral intrusion → PoC (read-only probes, direct pass) phases claimed and run by the worker under the graded gates, with live progress in the console; the lateral phase probes only hosts in both engagement and authorization scope and records reachable/blocked/unreachable/out-of-scope evidence without treating HTTP reachability as confirmed compromise; one-click composite (waiver: no written ledger, no L3 dual approval, started at creation, PoC composed fingerprint×CVE); evidence-first findings (confirmed requires non-inference evidence, deduplicated per target); immutable frozen reports without a human-review gate, with CSV export. |
+| **Pentest Engagements** | Pentest tasks: recon → fingerprint → detect → optional lateral intrusion → PoC (read-only probes, direct pass) phases claimed and run by the worker under the graded gates, with live progress in the console; the lateral phase probes only hosts in both engagement and authorization scope, runs baseline, IP/forwarding-header spoofing, boundary × injection and approved CVE payloads, then lands an AtlasSec proof on the target (PUT/GET dual channel, non-destructive) and reads it back — on a miss it escalates round by round through wider boundary × injection × CVE cross-combinations, and a landed read-back confirms the intrusion as high risk directly (no human gate), all with read-only probes and no destructive action; one-click composite (waiver: no written ledger, no L3 dual approval, started at creation, PoC composed fingerprint×CVE); evidence-first findings (confirmed requires non-inference evidence, deduplicated per target); immutable frozen reports without a human-review gate, with CSV export. |
 | **Anti-IP-Spoofing & Config Audit** | Elastic/Nginx log import for XFF proxy-chain verification, scoped versioned trusted-proxy policies with offline recomputation, built-in CDN vendor catalog, and static `nginx.conf` / `ip.map` security auditing. |
 | **Boundary × Payload Cross-Scan** | After a 403/WAF baseline gate, generates Host-header vhost variants (www/api/h5/m/admin…), CDN node bindings, and representative internal XFF segments (127.0.0.1 / 10/8 / 172.16/12 / 192.168/16). Only variants judged a bypass replay injection checks or approved CVE detect payloads on the SAME request, with per-variant evidence into the human review queue; optional for deep cross-layer sweeps. Optionally adds **active dual-identity authorization differentials**: env-referenced low/high credential headers are resolved in memory only, and the same authorized resources are compared with read-only GETs on bypass variants (blocked→open flip, response fingerprint / high-identity access), funneling candidates to review; plaintext credentials and resolved values are never persisted or logged. |
 | **Vulnerability Intel & SBOM Matching** | Public CVE/KEV/EPSS feed sync and manual 0-day advisories, CycloneDX / SPDX / `package.json` / `composer.json` / `requirements.txt` parsing, explainable version matching, and comparable pre/post-fix retests. |
@@ -123,12 +123,12 @@ systemctl restart atlasec  # 通过 systemd 重启服务
 
 #### Option 1: Linux Offline One-Click Bundle (Recommended, Air-Gapped Ready)
 
-Download the release tarball and checksum for your architecture from [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) (example: `v1.0.1`, `x86_64`):
+Download the release tarball and checksum for your architecture from [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) (example: `v1.2.0`, `x86_64`):
 
 ```bash
 # 1. Download tarball & SHA256 checksum (or copy to an air-gapped server)
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz.sha256
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz.sha256
 
 # 2. Verify integrity & extract
 sha256sum -c atlasec-linux-x86_64.tar.gz.sha256

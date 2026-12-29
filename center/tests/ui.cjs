@@ -68,6 +68,15 @@ for row in sys.stdin:
             access_audit.ingest(db,[dict(asset_id=target["id"],request_id="ui-"+str(n),ts=store.now()-30,status=403,upstream_status=403) for n in (1,2)],stage="gateway")
         print(json.dumps([200,{"id":target["id"]}]))
         continue
+    if url=="/test/alert-fixture":
+        import notifications
+        with store.database(True) as db:
+            notifications.enqueue(db,[dict(source="test",fingerprint="ui-alert-fp",project="example",category="http",
+                env="",severity="high",target="example.org:443",status="firing",summary="UI 测试告警")])
+            notifications.enqueue(db,[dict(source="test",fingerprint="ui-alert-fp",project="example",category="http",
+                env="",severity="high",target="example.org:443",status="resolved",summary="UI 测试告警")])
+        print(json.dumps([200,{}]))
+        continue
     if url=="/test/drain":
         pace=0
         drain()
@@ -581,7 +590,8 @@ const submit = (s) =>
   await until(() => $("#scanConsole .run progress")?.value > 2);
   assert.equal($("#scanConsole .run"), run);
   assert.match($("#scanConsole .runPct").textContent, /\d+%\d+ \/ \d+ 个请求/);
-  assert.equal(d.querySelectorAll("#scanConsole .stages li").length, 7);
+  // The current baseline includes the CORS Origin-reflection stage.
+  assert.equal(d.querySelectorAll("#scanConsole .stages li").length, 8);
   assert.match($("#scanPill").textContent, /%/);
   const firstRequest = $("#scanConsole [data-do=scanReq]");
   assert.match(firstRequest.textContent, /^\//);
@@ -903,6 +913,33 @@ const submit = (s) =>
   await until(() => $("#content").textContent.includes("已登记"));
   click("page", 1);
   assert.ok($("#list").textContent.includes("mock.example.org:8443"));
+  // 告警事件可按条指定删除：已恢复的记录能删，仍在告警中的那条保留。
+  await w.fetch("/test/alert-fixture");
+  visit("alerts");
+  click("refresh");
+  click("eventView", "all");
+  await until(() => $("#list").textContent.includes("UI 测试告警"));
+  const resolvedRow = [...d.querySelectorAll("#list tr")].find(
+    (tr) => tr.textContent.includes("UI 测试告警") && tr.querySelector(".eventPick"),
+  );
+  assert.ok(resolvedRow, "未找到可删除的已恢复告警行");
+  resolvedRow.querySelector(".eventPick").click();
+  click("eventClearPicked");
+  await until(() => $("dialog h2")?.textContent === "删除所选告警记录");
+  $("#fields [name=confirm]").click();
+  submit("#modal");
+  await until(
+    () =>
+      [...d.querySelectorAll("#list tr")].filter((tr) =>
+        tr.textContent.includes("UI 测试告警"),
+      ).length === 1,
+  );
+  assert.match($("#toast").textContent, /已删除 1 条告警记录/);
+  const keptEventRow = [...d.querySelectorAll("#list tr")].find((tr) =>
+    tr.textContent.includes("UI 测试告警"),
+  );
+  assert.ok(keptEventRow.textContent.includes("未恢复")); // 仍在告警中的那条没被删
+  assert.ok(!keptEventRow.querySelector(".eventPick"));
   visit("alerts/rules");
   await until(() => $("[data-do=route]"));
   click("route");
@@ -920,7 +957,7 @@ const submit = (s) =>
   assert.match($("dialog pre").textContent, /new-project/);
   assert.equal(w.location.hash, "#overview");
   console.log(
-    "PASS: login, rotation, preview, import, edit, 12 panels + layers / launch / journal / IP rules / trials / conditional reports / intel / asset assessment + project creation / custom health paths / 404 online / batch / reports / 9 monitoring views and access audit, discovery review, dual routing, detail, live scan progress, full request view, in-place refresh, v3 tabs, weekly channels, offline replay and comparison, CVSS scores, multi-CVE lab report and review, delivery v1 tabs/preview/export/probe forms, Nuclei template reuse/coverage",
+    "PASS: login, rotation, preview, import, edit, 12 panels + layers / launch / journal / IP rules / trials / conditional reports / intel / asset assessment + project creation / custom health paths / 404 online / batch / reports / 9 monitoring views and access audit, discovery review, dual routing, detail, live scan progress, full request view, in-place refresh, v3 tabs, weekly channels, offline replay and comparison, CVSS scores, multi-CVE lab report and review, delivery v1 tabs/preview/export/probe forms, Nuclei template reuse/coverage, alert-event single-record delete keeps firing alerts",
   );
 })()
   .catch((e) => {

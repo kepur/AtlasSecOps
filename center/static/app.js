@@ -489,6 +489,7 @@ const routeName = (v) =>
     : "未投递";
 function eventRows(rows) {
   const envs = rows.some((r) => r.env);
+  const pick = me.role === "admin";
   return rows.length
     ? table(
         [
@@ -502,6 +503,7 @@ function eventRows(rows) {
           "摘要",
           "投递渠道",
           "操作",
+          ...(pick ? ["选择"] : []),
         ],
         rows.map((r) => [
           tm(r.ts),
@@ -520,6 +522,15 @@ function eventRows(rows) {
           ["admin", "security_analyst"].includes(me.role)
             ? link("生成建议", "plan", r.id)
             : "—",
+          ...(pick
+            ? [
+                r.status === "firing"
+                  ? '<span class="muted">未恢复</span>'
+                  : '<input type="checkbox" class="eventPick" value="' +
+                    r.id +
+                    '" aria-label="选择这条告警记录">',
+              ]
+            : []),
         ]),
         rows.map((r) => r.id),
       )
@@ -720,6 +731,12 @@ function alertBody(s, view, admin) {
           .join("") +
         "</div>" +
         filterBox(s.events, ["project", "category", "env", "severity", "source"]) +
+        (me.role === "admin"
+          ? '<div class="line pad"><span>勾选右边「选择」列，可一次删除多条已恢复的历史告警；未恢复的记录不能删除。</span><span class="actions">' +
+            btn("全选", "eventPickAll") +
+            btn("删除所选", "eventClearPicked") +
+            "</span></div>"
+          : "") +
         keep("list"),
       link("漏洞情报库", "page", 8),
     );
@@ -1758,6 +1775,37 @@ document.addEventListener("click", async (e) => {
     if (action === "eventView") {
       eventView = id;
       render();
+    }
+    if (action === "eventPickAll" && me.role === "admin") {
+      const boxes = all(".eventPick");
+      const on = boxes.some((box) => !box.checked);
+      boxes.forEach((box) => {
+        box.checked = on;
+      });
+    }
+    if (action === "eventClearPicked" && me.role === "admin") {
+      const ids = all(".eventPick:checked").map((box) => +box.value);
+      if (!ids.length) throw Error("请先勾选要删除的告警记录");
+      modal(
+        "删除所选告警记录",
+        "<p>删除勾选的 <b>" +
+          ids.length +
+          "</b> 条已恢复的历史告警及其修复建议。仍在告警中（未恢复）的记录不能删除。</p>" +
+          '<label class="check"><input name="confirm" type="checkbox" required>我确认这些记录可以删除。</label>',
+        "删除",
+        async (v) => {
+          if (!v.confirm) throw Error("请先确认");
+          const res = await api("alert-events", { ids });
+          dlg.close();
+          toast(
+            "已删除 " +
+              (res.deleted || 0) +
+              " 条告警记录" +
+              (res.skipped ? "，跳过 " + res.skipped + " 条" : ""),
+          );
+          await reload();
+        },
+      );
     }
     if (["assetView", "todoAll", "eventRisk", "eventType", "pickProject"].includes(action))
       overviewAction(action, id);

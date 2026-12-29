@@ -904,7 +904,8 @@ def probe_ip(prober, profile, db_nodes=None):
     base = prober.send(dict(base_spec, stage="base", note="基线请求，用于对照"))
     findings = []
     checked = 0
-    for index, (key, header, template) in enumerate(IP_HEADERS):
+    header_limit = max(1, min(int(profile.get("ip_header_limit") or len(IP_HEADERS)), len(IP_HEADERS)))
+    for index, (key, header, template) in enumerate(IP_HEADERS[:header_limit]):
         sentinel = f"{SENTINEL}{10 + index}"
         response = prober.send(
             dict(
