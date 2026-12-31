@@ -26,12 +26,12 @@
 
 #### 方式一：Linux 离线一键安装包（推荐，通用各发行版，支持纯内网）
 
-从 [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) 下载对应架构的离线压缩包及校验文件（以 `v1.0.1`、`x86_64` 为例）：
+从 [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) 下载对应架构的离线压缩包及校验文件（以 `v1.2.0`、`x86_64` 为例）：
 
 ```bash
 # 1. 下载离线包与 SHA256 校验文件（内网环境可直接上传至目标机）
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz.sha256
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz.sha256
 
 # 2. 校验完整性并解压
 sha256sum -c atlasec-linux-x86_64.tar.gz.sha256
@@ -56,7 +56,7 @@ sudo ./install.sh --offline
 #### 方式二：Docker Compose 一键部署
 
 ```bash
-git clone https://github.com/kepur/AtlasSecOps.git
+git clone --branch v1.2.0 https://github.com/kepur/AtlasSecOps.git
 cd AtlasSecOps/center
 
 # 启动隔离/联动服务（暴露 127.0.0.1:4186 与 Exporter 127.0.0.1:4187）
@@ -119,12 +119,12 @@ systemctl restart atlasec  # 通过 systemd 重启服务
 
 #### Option 1: Linux Offline One-Click Bundle (Recommended, Air-Gapped Ready)
 
-Download the release tarball and checksum for your architecture from [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) (example: `v1.0.1`, `x86_64`):
+Download the release tarball and checksum for your architecture from [GitHub Releases](https://github.com/kepur/AtlasSecOps/releases) (example: `v1.2.0`, `x86_64`):
 
 ```bash
 # 1. Download tarball & SHA256 checksum (or copy to an air-gapped server)
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz
-curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.0.1/atlasec-linux-x86_64.tar.gz.sha256
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz
+curl -fLO https://github.com/kepur/AtlasSecOps/releases/download/v1.2.0/atlasec-linux-x86_64.tar.gz.sha256
 
 # 2. Verify integrity & extract
 sha256sum -c atlasec-linux-x86_64.tar.gz.sha256
@@ -147,7 +147,7 @@ What `install.sh` does automatically:
 #### Option 2: Docker Compose
 
 ```bash
-git clone https://github.com/kepur/AtlasSecOps.git
+git clone --branch v1.2.0 https://github.com/kepur/AtlasSecOps.git
 cd AtlasSecOps/center
 
 docker compose -f compose.yaml -f compose.connected.yaml up --build -d
