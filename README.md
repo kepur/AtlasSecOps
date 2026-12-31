@@ -58,7 +58,7 @@ sudo ./install.sh --offline
 #### 方式二：Docker Compose 一键部署
 
 ```bash
-git clone https://github.com/kepur/AtlasSecOps.git
+git clone --branch v1.2.0 https://github.com/kepur/AtlasSecOps.git
 cd AtlasSecOps/center
 
 # 启动隔离/联动服务（暴露 127.0.0.1:4186 与 Exporter 127.0.0.1:4187）
@@ -151,7 +151,7 @@ What `install.sh` does automatically:
 #### Option 2: Docker Compose
 
 ```bash
-git clone https://github.com/kepur/AtlasSecOps.git
+git clone --branch v1.2.0 https://github.com/kepur/AtlasSecOps.git
 cd AtlasSecOps/center
 
 docker compose -f compose.yaml -f compose.connected.yaml up --build -d
